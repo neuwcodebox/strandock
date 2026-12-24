@@ -22,6 +22,7 @@ import (
 	"github.com/neuwcodebox/strandock/internal/config"
 	"github.com/neuwcodebox/strandock/internal/protocol"
 	"github.com/neuwcodebox/strandock/internal/provider"
+	"github.com/neuwcodebox/strandock/internal/release"
 	"github.com/neuwcodebox/strandock/internal/store"
 )
 
@@ -40,21 +41,30 @@ type running struct {
 	cancel  context.CancelFunc
 	cmd     protocol.Command
 }
+
+var ErrUpdateReady = errors.New("verified worker update ready")
+
 type Worker struct {
-	cfg       config.Worker
-	db        *store.DB
-	engines   map[string]provider.Engine
-	log       *slog.Logger
-	version   string
-	mu        sync.Mutex
-	live      map[string]*running
-	providers []protocol.Provider
+	wg           sync.WaitGroup
+	update       *protocol.Release
+	updatePath   string
+	updateFailed map[string]time.Time
+	cfg          config.Worker
+	db           *store.DB
+	engines      map[string]provider.Engine
+	log          *slog.Logger
+	version      string
+	mu           sync.Mutex
+	live         map[string]*running
+	providers    []protocol.Provider
 }
 
 func New(cfg config.Worker, db *store.DB, engines map[string]provider.Engine, version string, l *slog.Logger) *Worker {
-	return &Worker{cfg: cfg, db: db, engines: engines, version: version, log: l, live: map[string]*running{}}
+	return &Worker{cfg: cfg, db: db, engines: engines, version: version, log: l, live: map[string]*running{}, updateFailed: map[string]time.Time{}}
 }
 func (w *Worker) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() { cancel(); w.wg.Wait() }()
 	if e := os.MkdirAll(w.cfg.WorkspaceRoot, 0700); e != nil {
 		return e
 	}
@@ -62,14 +72,18 @@ func (w *Worker) Run(ctx context.Context) error {
 	if err := w.reconcile(ctx); err != nil {
 		return err
 	}
-	go w.probeLoop(ctx)
-	go w.scheduleLoop(ctx)
+	w.wg.Add(2)
+	go func() { defer w.wg.Done(); w.probeLoop(ctx) }()
+	go func() { defer w.wg.Done(); w.scheduleLoop(ctx) }()
 	var delay = time.Second
 	for ctx.Err() == nil {
 		started := time.Now()
 		err := w.connect(ctx)
 		if ctx.Err() != nil {
 			break
+		}
+		if errors.Is(err, ErrUpdateReady) {
+			return err
 		}
 		w.log.Warn("server disconnected; reconnecting", "error", err)
 		if time.Since(started) > 10*time.Second {
@@ -102,14 +116,45 @@ func (w *Worker) reconcile(ctx context.Context) error {
 				continue
 			}
 			r.State = "done"
+			if r.Command.Kind == "start" || r.Command.Kind == "resume" {
+				var loc localThread
+				found := t.Get("local_threads", r.Command.Thread.ID, &loc) == nil
+				var cancelled bool
+				_ = t.Get("cancelled", r.Command.ExecutionID, &cancelled)
+				if found && loc.Thread.ExecutionID == r.Command.ExecutionID && !protocol.Active(loc.Thread.State) && loc.Thread.State != "queued" {
+					// A durable terminal result already exists. Only record uncertainty about surviving background work.
+					if loc.Thread.Background {
+						_, e = t.Append(protocol.NewEvent(w.cfg.ID, loc.Thread.ID, r.Command.ExecutionID, "", "thread.background_unknown", map[string]string{"reason": "worker restarted with background jobs"}))
+						if e != nil {
+							return e
+						}
+					}
+				} else if found && loc.Thread.NativeID != "" && loc.Thread.FilesAvailable && !cancelled {
+					if _, statErr := os.Stat(loc.Path); statErr == nil {
+						r.State = "pending"
+						r.Command.Kind = "resume"
+						r.Command.Recovery = true
+						r.Command.Thread = loc.Thread
+						r.Command.ExpiresAt = nil
+						_, e = t.Append(protocol.NewEvent(w.cfg.ID, loc.Thread.ID, r.Command.ExecutionID, "", "thread.execution.recovering", map[string]string{"reason": "worker restarting existing provider session; reconcile before continuation"}))
+						if e != nil {
+							return e
+						}
+					}
+				}
+				if r.State == "done" && (!found || protocol.Active(loc.Thread.State) || loc.Thread.State == "queued") {
+					kind := "thread.execution.blocked"
+					if cancelled {
+						kind = "thread.execution.interrupted"
+					}
+					_, e = t.Append(protocol.NewEvent(w.cfg.ID, r.Command.Thread.ID, r.Command.ExecutionID, "", kind, map[string]string{"reason": "worker restart; native session or workspace could not be safely recovered"}))
+					if e != nil {
+						return e
+					}
+				}
+			}
 			if e = t.Put("commands", r.Command.ID, r); e != nil {
 				return e
-			}
-			if r.Command.Kind == "start" || r.Command.Kind == "resume" {
-				ev := protocol.NewEvent(w.cfg.ID, r.Command.Thread.ID, r.Command.ExecutionID, "", "thread.execution.blocked", map[string]string{"reason": "worker restarted during provider execution; prior side effects not safely replayable; resume same thread after review"})
-				if _, e = t.Append(ev); e != nil {
-					return e
-				}
 			}
 		}
 		return nil
@@ -183,6 +228,12 @@ func (w *Worker) connect(ctx context.Context) error {
 		if err = w.accept(ctx, reply); err != nil {
 			return err
 		}
+		if home := os.Getenv("STRANDOCK_HOME"); home != "" {
+			_ = os.WriteFile(filepath.Join(home, "worker-ready"), []byte(w.version), 0600)
+		}
+		if err = w.checkUpdate(ctx, reply.Release); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -193,11 +244,23 @@ func (w *Worker) connect(ctx context.Context) error {
 func (w *Worker) poll(ctx context.Context) (protocol.Poll, error) {
 	w.mu.Lock()
 	info := protocol.Worker{ID: w.cfg.ID, Name: w.cfg.Name, Description: w.cfg.Description, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: w.version, Slots: w.cfg.Slots, Running: len(w.live), Providers: append([]protocol.Provider{}, w.providers...)}
+	info.Draining = w.update != nil
 	w.mu.Unlock()
 	p := protocol.Poll{Protocol: protocol.Version, Worker: info}
 	err := w.db.Update(ctx, func(t *store.Tx) error {
 		var e error
 		p.Events, e = t.Events("", 0, 30)
+		if e == nil {
+			size := 0
+			for i, ev := range p.Events {
+				b, _ := json.Marshal(ev)
+				if size+len(b) > 5<<20 {
+					p.Events = p.Events[:i]
+					break
+				}
+				size += len(b)
+			}
+		}
 		if e != nil {
 			return e
 		}
@@ -299,7 +362,7 @@ func (w *Worker) schedule(ctx context.Context) {
 		}
 		w.mu.Lock()
 		_, busy := w.live[r.Command.Thread.ID]
-		full := len(w.live) >= w.cfg.Slots
+		full := len(w.live) >= w.cfg.Slots || w.update != nil
 		if busy || full {
 			w.mu.Unlock()
 			continue
@@ -312,7 +375,8 @@ func (w *Worker) schedule(ctx context.Context) {
 		x := &running{cmd: r.Command, cancel: cancel}
 		w.live[r.Command.Thread.ID] = x
 		w.mu.Unlock()
-		go w.run(runCtx, x)
+		w.wg.Add(1)
+		go func() { defer w.wg.Done(); w.run(runCtx, x) }()
 	}
 }
 func (w *Worker) claim(ctx context.Context, id string) bool {
@@ -426,10 +490,20 @@ func (w *Worker) run(ctx context.Context, x *running) {
 		_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": err.Error()})
 		return
 	}
+	if e := writeAttachments(loc.Path, cmd.Files); e != nil {
+		_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": e.Error()})
+		return
+	}
 	th := loc.Thread
 	th.ExecutionID = cmd.ExecutionID
 	th.Model = cmd.Thread.Model
 	th.Effort = cmd.Thread.Effort
+	th.Persistent = cmd.Thread.Persistent
+	_ = w.db.Update(ctx, func(t *store.Tx) error {
+		loc.Thread = th
+		loc.Thread.State = "starting"
+		return t.Put("local_threads", th.ID, loc)
+	})
 	var s provider.Session
 	var e error
 	for attempt := 0; attempt < 4; attempt++ {
@@ -454,7 +528,7 @@ func (w *Worker) run(ctx context.Context, x *running) {
 	w.mu.Lock()
 	x.session = s
 	w.mu.Unlock()
-	if e = s.Run(ctx, provider.Run{Thread: th, Prompt: cmd.Prompt, Dir: loc.Path}, func(k, t string, v any) error { return w.emit(cmd, k, t, v) }); e != nil {
+	if e = s.Run(ctx, provider.Run{Thread: th, Prompt: cmd.Prompt, Dir: loc.Path, Recovery: cmd.Recovery}, func(k, t string, v any) error { return w.emit(cmd, k, t, v) }); e != nil {
 		typ := "thread.execution.blocked"
 		if errors.Is(e, context.Canceled) {
 			typ = "thread.execution.interrupted"
@@ -510,6 +584,10 @@ func (w *Worker) space(ctx context.Context, cmd protocol.Command) (localThread, 
 }
 func (w *Worker) handleControl(ctx context.Context, cmd protocol.Command) {
 	defer w.done(context.Background(), cmd.ID)
+	if cmd.Kind == "artifact" {
+		w.artifact(ctx, cmd)
+		return
+	}
 	defer func() {
 		if recover() != nil {
 			_ = w.emit(cmd, "thread.control_failed", "", map[string]string{"reason": "control panic"})
@@ -522,6 +600,9 @@ func (w *Worker) handleControl(ctx context.Context, cmd protocol.Command) {
 		s = live.session
 	}
 	w.mu.Unlock()
+	if cmd.Kind == "interrupt" && cmd.Control.Scope == "execution" {
+		_ = w.db.Update(ctx, func(t *store.Tx) error { return t.Put("cancelled", cmd.ExecutionID, true) })
+	}
 	if live == nil && cmd.Kind == "interrupt" {
 		// Cancel a queued start/resume, including a delayed duplicate queue delivery.
 		_ = w.db.Update(ctx, func(t *store.Tx) error {
@@ -593,4 +674,63 @@ func Register(ctx context.Context, cfg config.Worker, code string) (config.Worke
 	cfg.ID = cred.ID
 	cfg.Token = cred.Token
 	return cfg, cfg.Validate()
+}
+
+func (w *Worker) checkUpdate(ctx context.Context, r *protocol.Release) error {
+	if !w.cfg.AutoUpdate || w.cfg.ReleasePublicKey == "" || r == nil || !release.Newer(r.Version, w.version) {
+		return nil
+	}
+	if home := os.Getenv("STRANDOCK_HOME"); home != "" {
+		if b, e := os.ReadFile(filepath.Join(home, "update-retry-after")); e == nil {
+			if until, e := time.Parse(time.RFC3339, string(b)); e == nil && time.Now().Before(until) {
+				return nil
+			}
+		}
+	}
+	w.mu.Lock()
+	if until := w.updateFailed[r.Version]; time.Now().Before(until) {
+		w.mu.Unlock()
+		return nil
+	}
+	if w.update == nil {
+		w.update = r
+	}
+	active := len(w.live)
+	candidate := w.update
+	w.mu.Unlock()
+	if active > 0 {
+		return nil
+	}
+	dir, e := config.Dir()
+	if e != nil {
+		return e
+	} // explicit worker home is passed to supervisor via environment
+	if home := os.Getenv("STRANDOCK_HOME"); home != "" {
+		dir = home
+	}
+	stage, e := release.StageWorker(ctx, *candidate, w.cfg.ReleasePublicKey, filepath.Join(dir, "updates"), w.cfg.Server, w.cfg.ID, w.cfg.Token)
+	if e != nil {
+		w.log.Error("worker update rejected", "error", e)
+		w.mu.Lock()
+		w.updateFailed[candidate.Version] = time.Now().Add(10 * time.Minute)
+		w.update = nil
+		w.mu.Unlock()
+		_ = w.db.Update(ctx, func(t *store.Tx) error {
+			_, err := t.Append(protocol.NewEvent(w.cfg.ID, "", "", "", "worker.update_failed", map[string]string{"reason": e.Error(), "version": candidate.Version}))
+			return err
+		})
+		return nil
+	}
+	b, _ := json.Marshal(struct {
+		Path    string           `json:"path"`
+		Release protocol.Release `json:"release"`
+	}{stage, *candidate})
+	if e = os.WriteFile(filepath.Join(dir, "update-candidate.json"), b, 0600); e != nil {
+		os.Remove(stage)
+		w.mu.Lock()
+		w.update = nil
+		w.mu.Unlock()
+		return nil
+	}
+	return ErrUpdateReady
 }

@@ -51,17 +51,25 @@ type Worker struct {
 	StorageBytes int64      `json:"storage_bytes,omitempty"`
 	Reason       string     `json:"reason,omitempty"`
 }
+type FileInput struct {
+	Path string `json:"path"`
+	Data []byte `json:"data"`
+}
 type Start struct {
-	WorkerID     string     `json:"worker_id"`
-	Provider     string     `json:"provider"`
-	Prompt       string     `json:"prompt"`
-	Model        string     `json:"model,omitempty"`
-	Effort       string     `json:"reasoning_effort,omitempty"`
-	RequestID    string     `json:"request_id"`
-	Notify       string     `json:"notification_target_id,omitempty"`
-	OfflineUntil *time.Time `json:"offline_until,omitempty"`
+	Persistent   bool        `json:"persistent,omitempty"`
+	Files        []FileInput `json:"files,omitempty"`
+	WorkerID     string      `json:"worker_id"`
+	Provider     string      `json:"provider"`
+	Prompt       string      `json:"prompt"`
+	Model        string      `json:"model,omitempty"`
+	Effort       string      `json:"reasoning_effort,omitempty"`
+	RequestID    string      `json:"request_id"`
+	Notify       string      `json:"notification_target_id,omitempty"`
+	OfflineUntil *time.Time  `json:"offline_until,omitempty"`
 }
 type Control struct {
+	Persistent        *bool           `json:"persistent,omitempty"`
+	FilePath          string          `json:"file_path,omitempty"`
 	ThreadID          string          `json:"thread_id"`
 	RequestID         string          `json:"request_id"`
 	ExecutionID       string          `json:"execution_id,omitempty"`
@@ -76,6 +84,7 @@ type Control struct {
 	AllowMissingFiles bool            `json:"allow_missing_files,omitempty"`
 }
 type Question struct {
+	ReviewURL   string          `json:"review_url,omitempty"`
 	ID          string          `json:"id"`
 	ExecutionID string          `json:"execution_id"`
 	TurnID      string          `json:"turn_id,omitempty"`
@@ -84,6 +93,7 @@ type Question struct {
 	Params      json.RawMessage `json:"params"`
 }
 type Thread struct {
+	Persistent     bool       `json:"persistent,omitempty"`
 	ID             string     `json:"id"`
 	WorkerID       string     `json:"worker_id"`
 	Provider       string     `json:"provider"`
@@ -112,15 +122,17 @@ type Execution struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 type Command struct {
-	ID          string     `json:"id"`
-	Thread      Thread     `json:"thread"`
-	Kind        string     `json:"kind"`
-	ExecutionID string     `json:"execution_id"`
-	Prompt      string     `json:"prompt,omitempty"`
-	Control     Control    `json:"control,omitempty"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	Delivered   bool       `json:"delivered"`
+	Recovery    bool        `json:"recovery,omitempty"`
+	Files       []FileInput `json:"files,omitempty"`
+	ID          string      `json:"id"`
+	Thread      Thread      `json:"thread"`
+	Kind        string      `json:"kind"`
+	ExecutionID string      `json:"execution_id"`
+	Prompt      string      `json:"prompt,omitempty"`
+	Control     Control     `json:"control,omitempty"`
+	ExpiresAt   *time.Time  `json:"expires_at,omitempty"`
+	CreatedAt   time.Time   `json:"created_at"`
+	Delivered   bool        `json:"delivered"`
 }
 type Event struct {
 	ID          string          `json:"id"`

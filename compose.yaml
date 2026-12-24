@@ -1,0 +1,15 @@
+services:
+  strandock:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      STRANDOCK_PUBLIC_URL: ${STRANDOCK_PUBLIC_URL:-http://127.0.0.1:8080}
+      STRANDOCK_ADMIN_TOKEN: ${STRANDOCK_ADMIN_TOKEN:?Set an operator credential}
+      STRANDOCK_CLIENT_TOKEN: ${STRANDOCK_CLIENT_TOKEN:?Set a direct execution credential}
+      STRANDOCK_DRAFT_TOKEN: ${STRANDOCK_DRAFT_TOKEN:?Set a draft credential}
+    volumes:
+      - strandock-data:/data
+volumes:
+  strandock-data:

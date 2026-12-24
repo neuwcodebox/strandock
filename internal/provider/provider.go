@@ -8,9 +8,10 @@ import (
 )
 
 type Run struct {
-	Thread protocol.Thread
-	Prompt string
-	Dir    string
+	Recovery bool
+	Thread   protocol.Thread
+	Prompt   string
+	Dir      string
 }
 type Emit func(kind, turn string, payload any) error
 type Engine interface {

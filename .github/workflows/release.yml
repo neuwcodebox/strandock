@@ -1,0 +1,56 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+  packages: write
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - name: Build and sign Worker artifacts
+        shell: bash
+        env:
+          STRANDOCK_SIGNING_KEY: ${{ secrets.STRANDOCK_SIGNING_KEY }}
+        run: |
+          test -n "$STRANDOCK_SIGNING_KEY" || { echo "Configure STRANDOCK_SIGNING_KEY before publishing."; exit 1; }
+          go build -trimpath -o /tmp/strandock-sign ./cmd/strandock
+          mkdir -p releases
+          for pair in linux/amd64 linux/arm64 windows/amd64; do
+            os=${pair%/*}
+            arch=${pair#*/}
+            name="strandock-${os}-${arch}"
+            if [ "$os" = windows ]; then name="$name.exe"; fi
+            GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME" -o "releases/$name" ./cmd/strandock
+            /tmp/strandock-sign release manifest --file "releases/$name" --version "$GITHUB_REF_NAME" --os "$os" --arch "$arch" --url "/v1/releases/$name" >> /tmp/strandock-manifests.jsonl
+          done
+          jq -s . /tmp/strandock-manifests.jsonl > releases/manifest.json
+          (cd releases && sha256sum strandock-* > SHA256SUMS)
+      - name: Publish binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" releases/strandock-* releases/manifest.json releases/SHA256SUMS --verify-tag --generate-notes
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: VERSION=${{ github.ref_name }}
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:latest

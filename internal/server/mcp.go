@@ -33,17 +33,28 @@ func (h *HTTP) mcp(draftOnly bool) http.Handler {
 	tool(s, "list_workers", "List registered workers and available providers, models and effort", func(ctx context.Context, _ empty) ([]protocol.Worker, error) { return h.core.workers(ctx) })
 	tool(s, "list_threads", "List threads and execution status", h.core.threads)
 	tool(s, "read_thread", "Get thread, execution outcome, pending requests and paginated events", func(ctx context.Context, in readArgs) (ThreadView, error) {
-		return h.core.read(ctx, in.ThreadID, in.ExecutionID, in.After, in.Limit)
+		v, e := h.core.read(ctx, in.ThreadID, in.ExecutionID, in.After, in.Limit)
+		h.addReviewURLs(&v)
+		return v, e
 	})
 	tool(s, "create_thread_draft", "Prepare inert start or resume draft for operator review; never executes", func(ctx context.Context, in draftArgs) (map[string]any, error) {
 		v, e := h.core.createDraft(ctx, Draft{Start: in.Start, Resume: in.Resume})
 		return map[string]any{"draft": v, "review_url": h.cfg.PublicURL + "/approve/" + v.ID}, e
 	})
 	tool(s, "read_thread_draft", "Read draft and execution linkage", func(ctx context.Context, in draftRead) (Draft, error) { return h.core.draft(ctx, in.ID, false) })
+	tool(s, "request_artifact", "Request retrieval of a relative regular file from an inactive thread (1 MiB max)", func(ctx context.Context, in protocol.Control) (map[string]string, error) {
+		e := h.core.Control(ctx, "artifact", in, false)
+		return map[string]string{"artifact_id": in.RequestID}, e
+	})
+	tool(s, "read_artifact", "Read a completed artifact response", func(ctx context.Context, in draftRead) (protocol.Event, error) { return h.core.artifact(ctx, in.ID) })
+	tool(s, "answer_question", "Answer a non-approval pending question", func(ctx context.Context, in protocol.Control) (map[string]bool, error) {
+		e := h.core.Control(ctx, "answer", in, false)
+		return map[string]bool{"accepted": e == nil}, e
+	})
 	if !draftOnly {
 		tool(s, "start_thread", "Start an authorized thread asynchronously", h.core.Start)
 		tool(s, "resume_thread", "Resume a stored thread with a new prompt", h.core.Resume)
-		for _, x := range []struct{ name, kind, desc string }{{"steer_thread", "steer", "Send additional instructions to active turn"}, {"interrupt_thread", "interrupt", "Interrupt selected execution or turn"}, {"answer_question", "answer", "Answer a non-approval pending question"}} {
+		for _, x := range []struct{ name, kind, desc string }{{"steer_thread", "steer", "Send additional instructions to active turn"}, {"interrupt_thread", "interrupt", "Interrupt selected execution or turn"}} {
 			x := x
 			tool(s, x.name, x.desc, func(ctx context.Context, in protocol.Control) (map[string]bool, error) {
 				e := h.core.Control(ctx, x.kind, in, false)

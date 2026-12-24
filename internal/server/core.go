@@ -148,6 +148,13 @@ func (c *Core) revoke(ctx context.Context, id string) error {
 	})
 }
 func validateStart(x protocol.Start) error {
+	total := 0
+	for _, f := range x.Files {
+		total += len(f.Data)
+		if !safeRelative(f.Path) || len(f.Data) > 1<<20 || total > 2<<20 {
+			return problem("invalid", "unsafe or oversized thread attachment")
+		}
+	}
 	if x.WorkerID == "" || x.Provider == "" || strings.TrimSpace(x.Prompt) == "" || len(x.Prompt) > 1<<20 || x.RequestID == "" || len(x.RequestID) > 128 {
 		return problem("invalid", "worker_id, provider, prompt and request_id are required")
 	}
@@ -223,8 +230,9 @@ func (c *Core) startTx(t *store.Tx, x protocol.Start) (StartResult, error) {
 	if utf8.RuneCountInString(title) > 100 {
 		title = string([]rune(title)[:100])
 	}
-	th := protocol.Thread{ID: id, WorkerID: x.WorkerID, Provider: x.Provider, Title: title, Model: x.Model, Effort: x.Effort, State: "queued", ExecutionID: exec, CreatedAt: now, UpdatedAt: now}
-	return c.queue(t, th, x.RequestID, fp, x.Prompt, "start", protocol.Control{}, x.Notify, x.OfflineUntil)
+	th := protocol.Thread{ID: id, WorkerID: x.WorkerID, Provider: x.Provider, Persistent: x.Persistent, Title: title, Model: x.Model, Effort: x.Effort, State: "queued", ExecutionID: exec, CreatedAt: now, UpdatedAt: now}
+	ctl := protocol.Control{}
+	return c.queue(t, th, x.RequestID, fp, x.Prompt, "start", ctl, x.Notify, x.OfflineUntil, x.Files)
 }
 func validateModel(p protocol.Provider, model, effort string) error {
 	if model == "" && effort == "" {
@@ -256,9 +264,15 @@ func validateModel(p protocol.Provider, model, effort string) error {
 	}
 	return nil
 }
-func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind string, ctl protocol.Control, notify string, expires *time.Time) (StartResult, error) {
+func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind string, ctl protocol.Control, notify string, expires *time.Time, files []protocol.FileInput) (StartResult, error) {
+	if notify == "" {
+		var h Hook
+		if t.Get("hooks", "default", &h) == nil {
+			notify = "default"
+		}
+	}
 	ex := protocol.Execution{ID: th.ExecutionID, ThreadID: th.ID, State: "queued", Notify: notify, UpdatedAt: c.now()}
-	cmd := protocol.Command{ID: protocol.ID(), Thread: th, Kind: kind, ExecutionID: ex.ID, Prompt: prompt, Control: ctl, ExpiresAt: expires, CreatedAt: c.now()}
+	cmd := protocol.Command{ID: protocol.ID(), Thread: th, Kind: kind, ExecutionID: ex.ID, Prompt: prompt, Control: ctl, ExpiresAt: expires, CreatedAt: c.now(), Files: files}
 	for _, x := range []struct {
 		k, id string
 		v     any
@@ -306,6 +320,9 @@ func (c *Core) resumeTx(t *store.Tx, x protocol.Control) (StartResult, error) {
 			return StartResult{}, problem("invalid", "notification target not configured")
 		}
 	}
+	if x.Persistent != nil {
+		th.Persistent = *x.Persistent
+	}
 	if x.Model != "" {
 		th.Model = x.Model
 	}
@@ -326,7 +343,7 @@ func (c *Core) resumeTx(t *store.Tx, x protocol.Control) (StartResult, error) {
 	th.Result = ""
 	th.Reason = ""
 	th.UpdatedAt = c.now()
-	return c.queue(t, th, x.RequestID, fp, x.Prompt, "resume", x, x.Notify, nil)
+	return c.queue(t, th, x.RequestID, fp, x.Prompt, "resume", x, x.Notify, nil, nil)
 }
 func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, owner bool) error {
 	if x.ThreadID == "" || x.RequestID == "" {
@@ -369,6 +386,10 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 				return problem("conflict", "no active execution")
 			}
 		// A not-yet-acknowledged start may have been sent; cancellation is an ordered command, not a blind rewrite.
+		case "artifact":
+			if !safeRelative(x.FilePath) || protocol.Active(th.State) || th.Background || !th.FilesAvailable {
+				return problem("invalid", "artifact requires an existing inactive thread and safe relative file path")
+			}
 		case "answer", "approve":
 			var q *protocol.Question
 			for i := range th.Questions {
@@ -516,6 +537,7 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 			}
 			return cs[i].CreatedAt.Before(cs[j].CreatedAt)
 		})
+		commandBytes := 0
 		for _, cmd := range cs {
 			if cmd.Delivered || cmd.Thread.WorkerID != id {
 				continue
@@ -537,6 +559,11 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 			if p.Worker.Draining && (cmd.Kind == "start" || cmd.Kind == "resume") {
 				continue
 			}
+			b, _ := json.Marshal(cmd)
+			if commandBytes+len(b) > 5<<20 {
+				break
+			}
+			commandBytes += len(b)
 			rep.Commands = append(rep.Commands, cmd)
 			if len(rep.Commands) >= 20 {
 				break
@@ -548,6 +575,10 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 }
 func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 	if e.ThreadID == "" {
+		var hook Hook
+		if t.Get("hooks", "default", &hook) == nil && e.Type == "worker.update_failed" {
+			return t.Put("outbox", e.ID, Delivery{ID: e.ID, HookID: "default", Event: e, Next: c.now()})
+		}
 		return nil
 	}
 	var th protocol.Thread
@@ -558,6 +589,16 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 	if e.ExecutionID != "" {
 		if err := t.Get("executions", e.ExecutionID, &ex); err != nil || ex.ThreadID != th.ID {
 			return problem("invalid", "execution event mismatch")
+		}
+	}
+	if e.Type == "thread.artifact_ready" || e.Type == "thread.artifact_failed" {
+		var a struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(e.Data, &a) == nil && a.ID != "" {
+			if err := t.Put("artifacts", a.ID, e); err != nil {
+				return err
+			}
 		}
 	}
 	current := e.ExecutionID == th.ExecutionID
@@ -579,6 +620,8 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 		state = "running"
 	case "thread.execution.recovering":
 		state = "recovering"
+	case "thread.execution.retry_wait":
+		state = "retry_wait"
 	case "thread.execution.completed":
 		state = "completed"
 	case "thread.execution.failed":
@@ -716,3 +759,20 @@ func (c *Core) draft(ctx context.Context, id string, execute bool) (Draft, error
 	return d, e
 }
 func (c *Core) String() string { return fmt.Sprintf("Strandock protocol %d", protocol.Version) }
+
+func safeRelative(s string) bool {
+	if s == "" || strings.HasPrefix(s, "/") || strings.ContainsAny(s, "\\:\x00") {
+		return false
+	}
+	for _, x := range strings.Split(s, "/") {
+		if x == "" || x == "." || x == ".." {
+			return false
+		}
+	}
+	return true
+}
+func (c *Core) artifact(ctx context.Context, id string) (protocol.Event, error) {
+	var e protocol.Event
+	err := c.db.Update(ctx, func(t *store.Tx) error { return t.Get("artifacts", id, &e) })
+	return e, err
+}

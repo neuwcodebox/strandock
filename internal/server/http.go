@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,6 +22,8 @@ import (
 )
 
 type HTTPConfig struct {
+	Context                                        context.Context
+	ReleaseDir                                     string
 	AdminToken, ClientToken, DraftToken, PublicURL string
 	Release                                        func(protocol.Worker) *protocol.Release
 }
@@ -44,6 +48,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("GET /readyz", h.ready)
 	mux.HandleFunc("POST /v1/register", h.register)
 	mux.HandleFunc("GET /v1/worker/connect", h.connect)
+	mux.HandleFunc("GET /v1/releases/{file}", h.releaseFile)
 	mux.HandleFunc("POST /v1/admin/codes", h.only("admin", h.code))
 	mux.HandleFunc("POST /v1/admin/revoke", h.only("admin", h.revoke))
 	mux.HandleFunc("POST /v1/admin/hooks", h.only("admin", h.hook))
@@ -55,13 +60,17 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("POST /v1/threads/{id}/resume", h.only("execute", h.resume))
 	mux.HandleFunc("POST /v1/threads/{id}/steer", h.only("execute", h.control("steer")))
 	mux.HandleFunc("POST /v1/threads/{id}/interrupt", h.only("execute", h.control("interrupt")))
-	mux.HandleFunc("POST /v1/threads/{id}/answer", h.only("execute", h.control("answer")))
+	mux.HandleFunc("POST /v1/threads/{id}/answer", h.only("read", h.control("answer")))
+	mux.HandleFunc("POST /v1/threads/{id}/artifact", h.only("read", h.control("artifact")))
+	mux.HandleFunc("GET /v1/artifacts/{id}", h.only("read", h.artifact))
 	mux.HandleFunc("POST /v1/threads/{id}/approve", h.only("admin", h.control("approve")))
 	mux.HandleFunc("POST /v1/drafts", h.only("read", h.createDraft))
 	mux.HandleFunc("GET /v1/drafts/{id}", h.only("read", h.getDraft))
 	mux.HandleFunc("POST /v1/drafts/{id}/execute", h.only("admin", h.executeDraft))
 	mux.HandleFunc("GET /approve/{id}", h.approvalPage)
 	mux.HandleFunc("POST /approve/{id}", h.approvalSubmit)
+	mux.HandleFunc("GET /requests/{thread}/{question}", h.requestPage)
+	mux.HandleFunc("POST /requests/{thread}/{question}", h.requestSubmit)
 	mux.Handle("/mcp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch h.role(r) {
 		case "admin", "client":
@@ -221,6 +230,7 @@ func (h *HTTP) read(w http.ResponseWriter, r *http.Request) {
 	fmt.Sscan(q.Get("after"), &after)
 	fmt.Sscan(q.Get("limit"), &limit)
 	v, e := h.core.read(r.Context(), r.PathValue("id"), q.Get("execution_id"), after, limit)
+	h.addReviewURLs(&v)
 	reply(w, v, e)
 }
 func (h *HTTP) resume(w http.ResponseWriter, r *http.Request) {
@@ -312,6 +322,10 @@ func (h *HTTP) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
+	if h.cfg.Context != nil {
+		stop := context.AfterFunc(h.cfg.Context, func() { _ = conn.CloseNow() })
+		defer stop()
+	}
 	conn.SetReadLimit(protocol.MaxMessage)
 	for {
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
@@ -336,4 +350,91 @@ func (h *HTTP) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func (h *HTTP) releaseFile(w http.ResponseWriter, r *http.Request) {
+	id := r.Header.Get("X-Worker-ID")
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if h.role(r) != "admin" {
+		if e := h.core.AuthenticateWorker(r.Context(), id, token); e != nil {
+			reply(w, nil, e)
+			return
+		}
+	}
+	name := r.PathValue("file")
+	if h.cfg.ReleaseDir == "" || name == "" || filepath.Base(name) != name || strings.ContainsAny(name, "/\\") {
+		reply(w, nil, problem("not_found", "release not found"))
+		return
+	}
+	path := filepath.Join(h.cfg.ReleaseDir, name)
+	info, e := os.Lstat(path)
+	if e != nil || !info.Mode().IsRegular() {
+		reply(w, nil, problem("not_found", "release not found"))
+		return
+	}
+	http.ServeFile(w, r, path)
+}
+
+func (h *HTTP) artifact(w http.ResponseWriter, r *http.Request) {
+	v, e := h.core.artifact(r.Context(), r.PathValue("id"))
+	reply(w, v, e)
+}
+
+func (h *HTTP) addReviewURLs(view *ThreadView) {
+	for i := range view.Thread.Questions {
+		q := &view.Thread.Questions[i]
+		if q.Kind == "approval" {
+			q.ReviewURL = h.cfg.PublicURL + "/requests/" + url.PathEscape(view.Thread.ID) + "/" + url.PathEscape(q.ID)
+		}
+	}
+}
+
+var requestReview = template.Must(template.New("request").Parse(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Review provider request</h1><pre style="white-space:pre-wrap">{{.Details}}</pre><form method="post"><input type="hidden" name="execution" value="{{.Execution}}"><input type="hidden" name="turn" value="{{.Turn}}"><input type="hidden" name="request" value="{{.Request}}"><label>Operator token <input name="token" type="password" required></label><br><label>Decision or provider response JSON <textarea name="answer" required>{"decision":"decline"}</textarea></label><button name="action" value="approve">Submit decision</button></form>`))
+
+func (h *HTTP) requestPage(w http.ResponseWriter, r *http.Request) {
+	if h.role(r) == "admin" {
+		h.renderRequest(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
+	_ = template.Must(template.New("requestLogin").Parse(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Strandock provider request</h1><form method="post"><input type="password" name="token" placeholder="Operator access token" required><button name="action" value="review">Review</button></form>`)).Execute(w, nil)
+}
+func (h *HTTP) renderRequest(w http.ResponseWriter, r *http.Request) {
+	v, e := h.core.read(r.Context(), r.PathValue("thread"), "", 0, 1)
+	if e != nil {
+		reply(w, nil, e)
+		return
+	}
+	for _, q := range v.Thread.Questions {
+		if q.ID == r.PathValue("question") && q.Kind == "approval" {
+			details, _ := json.MarshalIndent(q, "", "  ")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'")
+			_ = requestReview.Execute(w, map[string]string{"Details": string(details), "Execution": v.Thread.ExecutionID, "Turn": q.TurnID, "Request": protocol.ID()})
+			return
+		}
+	}
+	reply(w, nil, problem("not_found", "approval request no longer pending"))
+}
+func (h *HTTP) requestSubmit(w http.ResponseWriter, r *http.Request) {
+	if origin := r.Header.Get("Origin"); origin != "" && strings.TrimSuffix(origin, "/") != strings.TrimSuffix(h.cfg.PublicURL, "/") {
+		reply(w, nil, problem("forbidden", "origin mismatch"))
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 65536)
+	if e := r.ParseForm(); e != nil || !same(r.PostForm.Get("token"), h.cfg.AdminToken) {
+		reply(w, nil, problem("unauthorized", "operator token required"))
+		return
+	}
+	if r.PostForm.Get("action") == "review" {
+		h.renderRequest(w, r)
+		return
+	}
+	if r.PostForm.Get("action") != "approve" {
+		reply(w, nil, problem("invalid", "decision required"))
+		return
+	}
+	x := protocol.Control{ThreadID: r.PathValue("thread"), QuestionID: r.PathValue("question"), ExecutionID: r.PostForm.Get("execution"), TurnID: r.PostForm.Get("turn"), RequestID: r.PostForm.Get("request"), Answer: json.RawMessage(r.PostForm.Get("answer"))}
+	reply(w, map[string]bool{"accepted": true}, h.core.Control(r.Context(), "approve", x, true))
 }

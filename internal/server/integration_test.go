@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -257,5 +258,95 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	if e != nil || string(b) != "parallel\n" {
 		t.Fatalf("independent workspace: %q %v", b, e)
 	}
+	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads/"+ret.ThreadID+"/artifact", protocol.Control{FilePath: "result.txt", RequestID: "artifact1"}, nil); status != 200 {
+		t.Fatal(status)
+	}
+	var artifact protocol.Event
+	until(t, ctx, func() bool {
+		return call(t, ctx, srv.URL, clientToken, "GET", "/v1/artifacts/artifact1", nil, &artifact) == 200 && artifact.Type == "thread.artifact_ready"
+	})
+	var content struct {
+		Data []byte `json:"data"`
+	}
+	if e := json.Unmarshal(artifact.Data, &content); e != nil || string(content.Data) != "question please\nresume\n" {
+		t.Fatalf("artifact mismatch %s %v", string(content.Data), e)
+	}
 	fmt.Fprintln(io.Discard, result)
+}
+
+func TestWorkerReconnectAfterServerStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db, e := store.Open(filepath.Join(t.TempDir(), "server.sqlite"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	core := server.NewCore(db)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	firstCtx, stopFirst := context.WithCancel(ctx)
+	handler, e := server.NewHTTP(core, server.HTTPConfig{Context: firstCtx, AdminToken: admin, ClientToken: clientToken, DraftToken: draftToken, PublicURL: "http://localhost:8080"}, logger)
+	if e != nil {
+		t.Fatal(e)
+	}
+	first := httptest.NewServer(handler)
+	base := first.URL
+	addr := first.Listener.Addr().String()
+	var reg map[string]string
+	if status := call(t, ctx, base, admin, "POST", "/v1/admin/codes", nil, &reg); status != 200 {
+		t.Fatal(status)
+	}
+	dir := t.TempDir()
+	cfg := config.Defaults(dir)
+	cfg.Server = base
+	cfg.Name = "reconnect"
+	cfg.Description = "reconnect test"
+	cfg, e = worker.Register(ctx, cfg, reg["code"])
+	if e != nil {
+		t.Fatal(e)
+	}
+	stopFirst()
+	first.Close()
+	wdb, e := store.Open(filepath.Join(dir, "worker.sqlite"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	wctx, wcancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.New(cfg, wdb, map[string]provider.Engine{"codex": fake{}}, "test", logger).Run(wctx)
+	}()
+	defer func() { wcancel(); <-done; wdb.Close() }()
+	// Give the worker an actual failed connection attempt before listening again.
+	select {
+	case e := <-done:
+		t.Fatalf("offline worker exited: %v", e)
+	case <-time.After(350 * time.Millisecond):
+	}
+	listener, e := net.Listen("tcp", addr)
+	if e != nil {
+		t.Fatal(e)
+	}
+	secondCtx, stopSecond := context.WithCancel(ctx)
+	defer stopSecond()
+	handler, e = server.NewHTTP(core, server.HTTPConfig{Context: secondCtx, AdminToken: admin, ClientToken: clientToken, DraftToken: draftToken, PublicURL: base}, logger)
+	if e != nil {
+		listener.Close()
+		t.Fatal(e)
+	}
+	second := &http.Server{Handler: handler}
+	go second.Serve(listener)
+	defer second.Close()
+	until(t, ctx, func() bool {
+		var ws []protocol.Worker
+		return call(t, ctx, base, clientToken, "GET", "/v1/workers", nil, &ws) == 200 && len(ws) == 1 && ws[0].Online && len(ws[0].Providers) > 0
+	})
+	var ret server.StartResult
+	if status := call(t, ctx, base, clientToken, "POST", "/v1/threads", protocol.Start{WorkerID: cfg.ID, Provider: "codex", Prompt: "after reconnect", RequestID: "reconnect-task"}, &ret); status != 200 {
+		t.Fatal(status)
+	}
+	until(t, ctx, func() bool {
+		var v server.ThreadView
+		return call(t, ctx, base, clientToken, "GET", "/v1/threads/"+ret.ThreadID, nil, &v) == 200 && v.Thread.State == "completed"
+	})
 }

@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,12 +42,18 @@ func Verify(r protocol.Release, key string) error {
 	if e != nil || !ed25519.Verify(ed25519.PublicKey(k), payload(r), sig) {
 		return errors.New("invalid release signature")
 	}
-	if r.Protocol != protocol.Version || r.OS != runtime.GOOS || r.Arch != runtime.GOARCH || r.Version == "" || !config.SecureURL(r.URL) || len(r.SHA256) != 64 {
+	if r.Protocol != protocol.Version || r.OS != runtime.GOOS || r.Arch != runtime.GOARCH || r.Version == "" || !validURL(r.URL) || len(r.SHA256) != 64 {
 		return errors.New("incompatible release manifest")
 	}
 	return nil
 }
 func Stage(ctx context.Context, r protocol.Release, key, dir string) (string, error) {
+	return stage(ctx, r, key, dir, "", "", "")
+}
+func StageWorker(ctx context.Context, r protocol.Release, key, dir, server, id, token string) (string, error) {
+	return stage(ctx, r, key, dir, server, id, token)
+}
+func stage(ctx context.Context, r protocol.Release, key, dir, server, id, token string) (string, error) {
 	if e := Verify(r, key); e != nil {
 		return "", e
 	}
@@ -64,9 +72,20 @@ func Stage(ctx context.Context, r protocol.Release, key, dir string) (string, er
 			os.Remove(n)
 		}
 	}()
-	req, e := http.NewRequestWithContext(ctx, "GET", r.URL, nil)
+	target := r.URL
+	if strings.HasPrefix(target, "/v1/releases/") {
+		if !config.SecureURL(server) {
+			return "", errors.New("release server URL required")
+		}
+		target = strings.TrimRight(server, "/") + target
+	}
+	req, e := http.NewRequestWithContext(ctx, "GET", target, nil)
 	if e != nil {
 		return "", e
+	}
+	if server != "" && sameOrigin(server, target) && id != "" {
+		req.Header.Set("X-Worker-ID", id)
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	cl := &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, e := cl.Do(req)
@@ -117,10 +136,61 @@ func LoadDirectory(dir string) ([]protocol.Release, error) {
 		return nil, nil
 	}
 	b, e := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if os.IsNotExist(e) {
+		return nil, nil
+	}
 	if e != nil {
 		return nil, e
 	}
 	var r []protocol.Release
 	e = json.Unmarshal(b, &r)
 	return r, e
+}
+
+func validURL(s string) bool {
+	if strings.HasPrefix(s, "/v1/releases/") {
+		name := strings.TrimPrefix(s, "/v1/releases/")
+		return name != "" && filepath.Base(name) == name && !strings.ContainsAny(name, "/\\?%#")
+	}
+	return config.SecureURL(s)
+}
+func sameOrigin(a, b string) bool {
+	x, e := url.Parse(a)
+	if e != nil {
+		return false
+	}
+	y, e := url.Parse(b)
+	return e == nil && x.Scheme == y.Scheme && strings.EqualFold(x.Host, y.Host)
+}
+func Newer(candidate, current string) bool {
+	parse := func(s string) ([3]int, bool) {
+		var a [3]int
+		s = strings.TrimPrefix(s, "v")
+		parts := strings.Split(s, ".")
+		if len(parts) != 3 {
+			return a, false
+		}
+		for i, x := range parts {
+			n, e := strconv.Atoi(x)
+			if e != nil || n < 0 {
+				return a, false
+			}
+			a[i] = n
+		}
+		return a, true
+	}
+	x, ok := parse(candidate)
+	if !ok {
+		return false
+	}
+	y, ok := parse(current)
+	if !ok {
+		return current == "dev"
+	}
+	for i := range x {
+		if x[i] != y[i] {
+			return x[i] > y[i]
+		}
+	}
+	return false
 }

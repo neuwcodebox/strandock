@@ -100,7 +100,7 @@ func (e Engine) Open(ctx context.Context) (provider.Session, error) {
 		r.close()
 		return nil, err
 	}
-	return &session{rpc: r, engine: e, requests: map[string]provider.NativeRequest{}}, nil
+	return &session{rpc: r, engine: e, requests: map[string]provider.NativeRequest{}, ownedItems: map[string]bool{}}, nil
 }
 
 type session struct {
@@ -109,6 +109,7 @@ type session struct {
 	mu               sync.Mutex
 	nativeID, turnID string
 	requests         map[string]provider.NativeRequest
+	ownedItems       map[string]bool
 }
 
 func (s *session) Close() error { return s.rpc.close() }
@@ -158,7 +159,35 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	if err = emit("thread.execution.started", "", map[string]string{"native_id": th.Thread.ID, "model": th.Model, "effort": th.Effort}); err != nil {
 		return err
 	}
-	prompt := r.Prompt + "\n\nComplete the requested outcome and verify it when possible. Resolve routine decisions within the user's scope; ask only for truly necessary information or permission. Report what was done, evidence and any remaining blocker. Do not claim completion of unfinished work."
+	if r.Recovery && r.Thread.NativeID != "" {
+		qctx, qcancel := context.WithTimeout(ctx, 10*time.Second)
+		var live struct {
+			Thread struct {
+				Status struct {
+					Type string `json:"type"`
+				} `json:"status"`
+				Turns []struct {
+					ID     string `json:"id"`
+					Status string `json:"status"`
+				} `json:"turns"`
+			} `json:"thread"`
+		}
+		err := s.rpc.call(qctx, "thread/read", map[string]any{"threadId": th.Thread.ID, "includeTurns": true}, &live)
+		qcancel()
+		if err != nil {
+			return fmt.Errorf("cannot reconcile recovered thread: %w", err)
+		}
+		if live.Thread.Status.Type == "active" {
+			if len(live.Thread.Turns) == 0 {
+				return errors.New("active native turn cannot be identified safely")
+			}
+			id := live.Thread.Turns[len(live.Thread.Turns)-1].ID
+			s.setTurn(id)
+			return s.observe(ctx, th.Thread.ID, emit)
+		}
+		r.Prompt = "Recover the previous authorized task. Inspect the existing workspace and existing external effects before doing anything; NEVER repeat a potentially committed side effect if its state is uncertain. Continue safe remaining work, or report a genuine blocker. Original request:\n" + r.Prompt
+	}
+	prompt := r.Prompt + "\n\nComplete the requested outcome and verify it when possible. Resolve routine decisions within the user's scope; ask only for truly necessary information or permission. Report what was done, evidence and any remaining blocker. Do not claim completion of unfinished work. The final report must include status, summary (return the requested actual answer here), evidence (what was actually verified), and retained_background (true only when the user requested a continuing service and you verified readiness)."
 	turnParams := map[string]any{"threadId": th.Thread.ID, "cwd": r.Dir, "input": []map[string]string{{"type": "text", "text": prompt}}, "clientUserMessageId": r.Thread.ExecutionID}
 	if r.Thread.Model != "" {
 		turnParams["model"] = r.Thread.Model
@@ -166,6 +195,7 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	if r.Thread.Effort != "" {
 		turnParams["effort"] = r.Thread.Effort
 	}
+	turnParams["outputSchema"] = completionSchema()
 	var tr struct {
 		Turn struct {
 			ID string `json:"id"`
@@ -183,6 +213,11 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	s.setTurn(tr.Turn.ID)
 	if err = emit("turn.started", tr.Turn.ID, map[string]string{"native_id": th.Thread.ID}); err != nil {
 		return err
+	}
+	if r.Thread.Persistent && len([]rune(r.Prompt)) <= 4000 {
+		gctx, gcancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = s.rpc.call(gctx, "thread/goal/set", map[string]any{"threadId": th.Thread.ID, "objective": r.Prompt, "status": "active", "origin": "automatic"}, nil)
+		gcancel()
 	}
 	return s.observe(ctx, th.Thread.ID, emit)
 }
@@ -202,21 +237,38 @@ type notice struct {
 		Type   string `json:"type"`
 		Status string `json:"status"`
 		Text   string `json:"text"`
+		Phase  string `json:"phase"`
+		Agents map[string]struct {
+			Status string `json:"status"`
+		} `json:"agentsStates"`
 	} `json:"item"`
 	Goal struct {
 		Status string `json:"status"`
 	} `json:"goal"`
 }
 
+type completionReport struct {
+	Status             string `json:"status"`
+	Summary            string `json:"summary"`
+	Evidence           string `json:"evidence"`
+	RetainedBackground bool   `json:"retained_background"`
+}
+
+func completionSchema() map[string]any {
+	return map[string]any{"type": "object", "additionalProperties": false, "required": []string{"status", "summary", "evidence", "retained_background"}, "properties": map[string]any{
+		"status":  map[string]any{"type": "string", "enum": []string{"completed", "blocked", "incomplete"}},
+		"summary": map[string]string{"type": "string"}, "evidence": map[string]string{"type": "string"}, "retained_background": map[string]string{"type": "boolean"}}}
+}
 func (s *session) observe(ctx context.Context, thread string, emit provider.Emit) error {
-	var result string
-	var terminal string
-	var goal string
+	var result, terminal, goal string
 	var terminalAt time.Time
+	var lastIncomplete string
 	outstanding := map[string]bool{}
+	children := map[string]bool{}
+	backgroundReported, finishedReported := false, false
+	var retryAt time.Time
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
-	// The same event stream is authoritative even after turn completion.
 	for {
 		select {
 		case <-ctx.Done():
@@ -234,6 +286,12 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				continue
 			}
 			if n.ThreadID != "" && n.ThreadID != thread {
+				if !children[n.ThreadID] {
+					continue
+				}
+				if m.Method == "turn/completed" {
+					delete(children, n.ThreadID)
+				}
 				continue
 			}
 			_, active := s.native()
@@ -242,31 +300,42 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				if n.Turn.ID != "" {
 					s.setTurn(n.Turn.ID)
 					terminal = ""
+					result = ""
 					terminalAt = time.Time{}
 					if err := emit("turn.started", n.Turn.ID, map[string]string{}); err != nil {
 						return err
 					}
 				}
-			case "item/started":
-				if n.Item.Type == "commandExecution" || n.Item.Type == "mcpToolCall" || n.Item.Type == "collabAgentToolCall" {
+			case "item/started", "item/completed":
+				if m.Method == "item/started" && (n.Item.Type == "commandExecution" || n.Item.Type == "mcpToolCall" || n.Item.Type == "collabAgentToolCall") {
 					outstanding[n.Item.ID] = true
+					s.mu.Lock()
+					s.ownedItems[n.Item.ID] = true
+					s.mu.Unlock()
 				}
-			case "item/completed":
-				delete(outstanding, n.Item.ID)
-				if n.Item.Type == "agentMessage" && n.Item.Text != "" {
-					result = n.Item.Text
-					if len(result) > 512*1024 {
-						result = result[:512*1024]
+				if m.Method == "item/completed" {
+					delete(outstanding, n.Item.ID)
+				}
+				if n.Item.Type == "collabAgentToolCall" {
+					for id, a := range n.Item.Agents {
+						if a.Status == "running" || a.Status == "pendingInit" {
+							children[id] = true
+						} else {
+							delete(children, id)
+						}
 					}
 				}
-				if n.Item.Type == "agentMessage" {
-					if err := emit("message.completed", n.TurnID, map[string]string{"text": n.Item.Text}); err != nil {
+				if m.Method == "item/completed" && n.Item.Type == "agentMessage" && n.Item.Text != "" {
+					if n.Item.Phase == "" || n.Item.Phase == "final_answer" {
+						result = n.Item.Text
+					}
+					if err := emit("message.completed", n.TurnID, map[string]string{"text": bounded(n.Item.Text)}); err != nil {
 						return err
 					}
 				}
-			case "item/agentMessage/delta": // progress without rewriting final outcome; bounded event chunks.
+			case "item/agentMessage/delta": // final text is retained; deltas are best-effort progress.
 				if n.Delta != "" {
-					if err := emit("message.delta", n.TurnID, map[string]string{"text": n.Delta}); err != nil {
+					if err := emit("message.delta", n.TurnID, map[string]string{"text": bounded(n.Delta)}); err != nil {
 						return err
 					}
 				}
@@ -294,6 +363,12 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				continue
 			}
 			_, active := s.native()
+			s.mu.Lock()
+			pending := len(s.requests)
+			s.mu.Unlock()
+			if pending > 0 {
+				continue
+			}
 			qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			var g struct {
 				Goal *struct {
@@ -304,48 +379,139 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				goal = g.Goal.Status
 			}
 			cancel()
-			if goal == "active" {
+			if terminal != "interrupted" && goal == "active" {
 				continue
 			}
+			if goal == "usageLimited" {
+				if retryAt.IsZero() {
+					var limits struct {
+						RateLimits struct {
+							Primary *struct {
+								ResetsAt *int64 `json:"resetsAt"`
+							} `json:"primary"`
+						} `json:"rateLimits"`
+					}
+					qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					err := s.rpc.call(qctx, "account/rateLimits/read", map[string]string{"threadId": thread}, &limits)
+					cancel()
+					if err == nil && limits.RateLimits.Primary != nil && limits.RateLimits.Primary.ResetsAt != nil {
+						retryAt = time.Unix(*limits.RateLimits.Primary.ResetsAt, 0)
+						if retryAt.After(time.Now()) {
+							_ = emit("thread.execution.retry_wait", active, map[string]string{"reason": "provider usage limit; waiting for reset", "retry_at": retryAt.UTC().Format(time.RFC3339)})
+						}
+					}
+				}
+				if retryAt.After(time.Now()) {
+					continue
+				}
+				if !retryAt.IsZero() {
+					qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					err := s.rpc.call(qctx, "thread/goal/set", map[string]any{"threadId": thread, "status": "active", "origin": "automatic"}, nil)
+					cancel()
+					if err == nil {
+						goal = "active"
+						retryAt = time.Time{}
+						continue
+					}
+				}
+			}
 			if goal == "usageLimited" || goal == "budgetLimited" || goal == "paused" || goal == "blocked" {
-				return emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": result})
+				return emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": bounded(result)})
+			}
+			for id := range children {
+				var state struct {
+					Thread struct {
+						Status struct {
+							Type string `json:"type"`
+						} `json:"status"`
+					} `json:"thread"`
+				}
+				qctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+				err := s.rpc.call(qctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &state)
+				cancel()
+				if err == nil && state.Thread.Status.Type == "idle" {
+					delete(children, id)
+				}
 			}
 			qctx, cancel = context.WithTimeout(ctx, 5*time.Second)
 			var bg struct {
-				Data []json.RawMessage `json:"data"`
+				Data []struct {
+					ItemID    string `json:"itemId"`
+					ProcessID string `json:"processId"`
+				} `json:"data"`
 			}
 			be := s.rpc.call(qctx, "thread/backgroundTerminals/list", map[string]string{"threadId": thread}, &bg)
 			cancel()
-			if len(outstanding) > 0 || be == nil && len(bg.Data) > 0 {
-				if err := emit("thread.background_active", active, map[string]any{"background_active": true}); err != nil {
-					return err
+			var report completionReport
+			structured := json.Unmarshal([]byte(result), &report) == nil && report.Status != ""
+			running := len(outstanding) > 0 || len(children) > 0 || be == nil && len(bg.Data) > 0
+			if running {
+				if !backgroundReported {
+					if err := emit("thread.background_active", active, map[string]any{"background_active": true}); err != nil {
+						return err
+					}
+					backgroundReported = true
+				}
+				// Intentionally retained services stay supervised, with a distinct execution result.
+				if !finishedReported && structured && report.Status == "completed" && report.RetainedBackground && report.Evidence != "" && be == nil && len(bg.Data) > 0 && len(children) == 0 {
+					if err := emit("thread.execution.completed", active, map[string]string{"result": bounded(report.Summary + "\nVerification: " + report.Evidence)}); err != nil {
+						return err
+					}
+					finishedReported = true
 				}
 				continue
 			}
-			// On older app-server versions an item lifecycle can still establish finite completion.
-			// A supported query returned empty or there are no observed unfinished items.
-			if err := emit("thread.background_finished", active, map[string]bool{"background_active": false}); err != nil {
-				return err
-			}
-			kind := "thread.execution.completed"
-			switch terminal {
-			case "completed":
-				if strings.TrimSpace(result) == "" {
-					kind = "thread.execution.blocked"
+			if backgroundReported {
+				if err := emit("thread.background_finished", active, map[string]bool{"background_active": false}); err != nil {
+					return err
 				}
-			case "interrupted":
-				kind = "thread.execution.interrupted"
-			default:
-				kind = "thread.execution.failed"
 			}
-			return emit(kind, active, map[string]string{"result": result, "reason": func() string {
-				if kind == "thread.execution.completed" {
-					return ""
+			if finishedReported {
+				return nil
+			}
+			if terminal == "interrupted" {
+				return emit("thread.execution.interrupted", active, map[string]string{"result": bounded(result)})
+			}
+			if terminal != "completed" {
+				return emit("thread.execution.failed", active, map[string]string{"result": bounded(result), "reason": "provider terminal state: " + terminal})
+			}
+			if !structured {
+				return emit("thread.execution.blocked", active, map[string]string{"result": bounded(result), "reason": "provider did not return structured outcome; completion unverified"})
+			}
+			if report.Status == "incomplete" {
+				if report.Summary == lastIncomplete {
+					return emit("thread.execution.blocked", active, map[string]string{"result": bounded(report.Summary), "reason": "repeated identical incomplete outcome"})
 				}
-				return "provider terminal state: " + terminal
-			}()})
+				lastIncomplete = report.Summary
+				var next struct {
+					Turn struct {
+						ID string `json:"id"`
+					} `json:"turn"`
+				}
+				msg := "Continue the original request, using existing work and avoiding duplicate side effects. Finish remaining work or report a real blocker. Return the same result schema."
+				qctx, cancel = context.WithTimeout(ctx, 60*time.Second)
+				err := s.rpc.call(qctx, "turn/start", map[string]any{"threadId": thread, "input": []map[string]string{{"type": "text", "text": msg}}, "outputSchema": completionSchema()}, &next)
+				cancel()
+				if err != nil {
+					return fmt.Errorf("continuation failed: %w", err)
+				}
+				s.setTurn(next.Turn.ID)
+				terminal = ""
+				result = ""
+				continue
+			}
+			if report.Status != "completed" || report.Evidence == "" {
+				return emit("thread.execution.blocked", active, map[string]string{"result": bounded(report.Summary), "reason": "provider reported blocked or unverified outcome"})
+			}
+			return emit("thread.execution.completed", active, map[string]string{"result": bounded(report.Summary + "\nVerification: " + report.Evidence)})
 		}
 	}
+}
+func bounded(s string) string {
+	if len(s) > 128*1024 {
+		return strings.ToValidUTF8(s[:128*1024], "") + " [truncated]"
+	}
+	return s
 }
 func (s *session) handleNativeRequest(m message, n notice, emit provider.Emit) error {
 	// Approval-like prompts are always routed to the authenticated operator, including MCP elicitation and
@@ -417,7 +583,27 @@ func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 			}
 		}
 		if x.Scope == "execution" {
-			return s.rpc.call(ctx, "thread/backgroundTerminals/clean", map[string]string{"threadId": native}, nil)
+			_ = s.rpc.call(ctx, "thread/goal/clear", map[string]string{"threadId": native}, nil)
+			var bg struct {
+				Data []struct {
+					ItemID    string `json:"itemId"`
+					ProcessID string `json:"processId"`
+				} `json:"data"`
+			}
+			if e := s.rpc.call(ctx, "thread/backgroundTerminals/list", map[string]string{"threadId": native}, &bg); e != nil {
+				return e
+			}
+			for _, item := range bg.Data {
+				s.mu.Lock()
+				owned := s.ownedItems[item.ItemID]
+				s.mu.Unlock()
+				if owned {
+					if e := s.rpc.call(ctx, "thread/backgroundTerminals/terminate", map[string]string{"threadId": native, "processId": item.ProcessID}, nil); e != nil {
+						return e
+					}
+				}
+			}
+			return nil
 		}
 		return nil
 	case "answer", "approve":

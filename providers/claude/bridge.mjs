@@ -1,0 +1,97 @@
+// Thin local adapter for the official Agent SDK; stdout is Strandock JSONL only.
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { createInterface } from "node:readline";
+import { randomUUID } from "node:crypto";
+
+const send = (type, payload) => process.stdout.write(JSON.stringify({type,...payload})+"\n");
+const mode = process.argv[2];
+if (mode === "probe") {
+  // Do not use a paid model request for discovery. Initialization is empty.
+  const empty = async function*(){};
+  const session = query({prompt:empty(), options:{cwd:process.cwd(), settingSources:["user","project","local"]}});
+  try {
+    const models = await session.supportedModels();
+    send("probe",{models,ready:models.length>0});
+  } finally {session.close();}
+} else if (mode === "run") {
+  const lines=createInterface({input:process.stdin, crlfDelay:Infinity});
+  let q, initial, terminal, interrupted=false, open=true;
+  const pending=new Map(), tasks=new Map(), messages=[];
+  let wake;
+  async function* input(){
+    while(open||messages.length){
+      if(!messages.length){await new Promise(resolve=>wake=resolve);continue;}
+      const text=messages.shift();
+      yield {type:"user",message:{role:"user",content:[{type:"text",text}]},parent_tool_use_id:null,session_id:""};
+    }
+  }
+  const enqueue=text=>{messages.push(text);wake?.();wake=null;};
+  const stopInput=()=>{open=false;wake?.();wake=null;};
+  const maybeFinish=()=>{
+    if(!terminal||[...tasks.values()].some(x=>x==="running")||pending.size)return;
+    send("event",{kind:interrupted?"thread.execution.interrupted":terminal.is_error?"thread.execution.failed":"thread.execution.completed",data:{result:terminal.result??"",reason:terminal.stop_reason??""}});
+    terminal=null;
+    stopInput();
+  };
+  lines.on("line",async line=>{
+    let x;
+    try{x=JSON.parse(line);}catch{return;}
+    if(!initial){
+      if(x.type!=="start")return;
+      initial=x;
+      enqueue(x.prompt+"\nComplete the requested task, resolve routine decisions within scope, verify and report the actual result.");
+      const options={cwd:x.cwd,settingSources:["user","project","local"],permissionMode:"default",
+        canUseTool:async(name,toolInput,context)=>{
+          const id=randomUUID(),kind=name==="AskUserQuestion"?"question":"approval";
+          send("event",{kind:kind==="question"?"thread.input_required":"thread.approval_required",data:{question:{id,kind,method:name,params:toolInput}}});
+          const a=await new Promise(resolve=>{
+            pending.set(id,resolve);
+            context.signal?.addEventListener("abort",()=>{pending.delete(id);resolve(null);send("event",{kind:"thread.request_resolved",data:{question_id:id}});},{once:true});
+          });
+          if(!a)return {behavior:"deny",message:"Request cancelled"};
+          if(kind==="question"){
+            if(!a.answers||typeof a.answers!=="object")return {behavior:"deny",message:"No valid answers"};
+            return {behavior:"allow",updatedInput:{...toolInput,answers:a.answers}};
+          }
+          return a.decision==="accept"?{behavior:"allow",updatedInput:toolInput}:{behavior:"deny",message:"Operator declined"};
+        }};
+      if(x.native_id)options.resume=x.native_id;
+      if(x.model)options.model=x.model;
+      if(x.effort)options.effort=x.effort;
+      try{
+        q=query({prompt:input(),options});
+        for await (const event of q){
+          if(event.type==="system"&&event.subtype==="init")send("event",{kind:"thread.execution.started",data:{native_id:event.session_id,model:event.model}});
+          if(event.type==="assistant"){
+            const text=event.message.content.filter(x=>x.type==="text").map(x=>x.text).join("\n");
+            if(text)send("event",{kind:"message.completed",data:{text}});
+          }
+          if(event.type==="system"&&event.subtype==="task_started"){
+            tasks.set(event.task_id,"running");
+            send("event",{kind:"thread.background_active",data:{background_active:true}});
+          }
+          if(event.type==="system"&&event.subtype==="task_notification"){
+            tasks.delete(event.task_id);
+            if(tasks.size===0)send("event",{kind:"thread.background_finished",data:{background_active:false}});
+            maybeFinish();
+          }
+          if(event.type==="result"){
+            terminal=event;
+            if(event.stop_reason==="tool_deferred"){send("event",{kind:"thread.execution.blocked",data:{reason:"Claude deferred tool requires provider-specific resume"}});stopInput();break;}
+            maybeFinish();
+          }
+        }
+      }catch(err){send("event",{kind:"thread.execution.blocked",data:{reason:"Claude SDK: "+String(err.message??err)}});}
+      finally{stopInput();q?.close();lines.close();}
+    } else if(x.type==="answer"){
+      const resolve=pending.get(x.id);if(resolve){pending.delete(x.id);resolve(x.answer);send("event",{kind:"thread.request_resolved",data:{question_id:x.id}});}
+    } else if(x.type==="steer"){enqueue(x.prompt);}
+    else if(x.type==="interrupt"){
+      interrupted=true;
+      try{
+        await q?.interrupt();
+        if(x.scope==="execution")for(const id of tasks.keys())await q?.stopTask(id);
+      }catch(err){send("event",{kind:"thread.control_failed",data:{reason:String(err.message??err)}});}
+    }
+  });
+}

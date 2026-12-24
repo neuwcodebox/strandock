@@ -23,6 +23,7 @@ import (
 	"github.com/neuwcodebox/strandock/internal/config"
 	"github.com/neuwcodebox/strandock/internal/protocol"
 	"github.com/neuwcodebox/strandock/internal/provider"
+	"github.com/neuwcodebox/strandock/internal/provider/claude"
 	"github.com/neuwcodebox/strandock/internal/provider/codex"
 	"github.com/neuwcodebox/strandock/internal/release"
 	"github.com/neuwcodebox/strandock/internal/server"
@@ -91,7 +92,7 @@ func serve(ctx context.Context, args []string) error {
 	if e != nil {
 		return e
 	}
-	h, e := server.NewHTTP(core, server.HTTPConfig{AdminToken: os.Getenv("STRANDOCK_ADMIN_TOKEN"), ClientToken: os.Getenv("STRANDOCK_CLIENT_TOKEN"), DraftToken: os.Getenv("STRANDOCK_DRAFT_TOKEN"), PublicURL: *public, Release: func(w protocol.Worker) *protocol.Release {
+	h, e := server.NewHTTP(core, server.HTTPConfig{Context: ctx, ReleaseDir: *relDir, AdminToken: os.Getenv("STRANDOCK_ADMIN_TOKEN"), ClientToken: os.Getenv("STRANDOCK_CLIENT_TOKEN"), DraftToken: os.Getenv("STRANDOCK_DRAFT_TOKEN"), PublicURL: *public, Release: func(w protocol.Worker) *protocol.Release {
 		for _, r := range releases {
 			if r.OS == w.OS && r.Arch == w.Arch && r.Version != w.Version {
 				x := r
@@ -148,6 +149,10 @@ func workerCmd(ctx context.Context, args []string) error {
 	name := f.String("name", "", "worker name")
 	description := f.String("description", "", "worker description")
 	slots := f.Int("slots", 0, "worker slots")
+	capacity := f.Int64("capacity-bytes", 0, "workspace capacity bytes")
+	retention := f.Int("retention-days", 0, "inactive thread retention")
+	threadID := f.String("thread-id", "", "thread ID")
+	pin := f.Bool("pin", true, "preserve thread files")
 	providerName := f.String("provider", "codex", "provider")
 	model := f.String("model", "", "default model")
 	effort := f.String("effort", "", "default effort")
@@ -184,6 +189,12 @@ func workerCmd(ctx context.Context, args []string) error {
 		if *slots > 0 {
 			cfg.Slots = *slots
 		}
+		if *capacity > 0 {
+			cfg.CapacityBytes = *capacity
+		}
+		if *retention > 0 {
+			cfg.RetentionDays = *retention
+		}
 		cfg.ReleasePublicKey = *key
 		code := os.Getenv("STRANDOCK_REGISTRATION_CODE")
 		if code == "" {
@@ -212,6 +223,12 @@ func workerCmd(ctx context.Context, args []string) error {
 		}
 		if *slots > 0 {
 			cfg.Slots = *slots
+		}
+		if *capacity > 0 {
+			cfg.CapacityBytes = *capacity
+		}
+		if *retention > 0 {
+			cfg.RetentionDays = *retention
 		}
 		if *name != "" {
 			cfg.Name = *name
@@ -256,7 +273,22 @@ func workerCmd(ctx context.Context, args []string) error {
 			return service.Install(ctx, exe, *home)
 		}
 		return usage()
-	case "start", "doctor":
+	case "pin":
+		cfg, e := config.Load(*home)
+		if e != nil {
+			return e
+		}
+		db, e := store.Open(filepath.Join(*home, "worker.sqlite"))
+		if e != nil {
+			return e
+		}
+		defer db.Close()
+		return worker.New(cfg, db, nil, version, slog.New(slog.NewJSONHandler(os.Stderr, nil))).Pin(ctx, *threadID, *pin)
+	case "start", "run", "doctor":
+		if op == "start" {
+			return supervise(ctx, *home)
+		}
+		_ = os.Setenv("STRANDOCK_HOME", *home)
 		cfg, e := config.Load(*home)
 		if e != nil {
 			return e
@@ -265,6 +297,8 @@ func workerCmd(ctx context.Context, args []string) error {
 		for n, p := range cfg.Providers {
 			if n == "codex" {
 				engines[n] = codex.Engine{Binary: p.Binary, Model: p.Model, Effort: p.Effort}
+			} else if n == "claude" {
+				engines[n] = claude.Engine{Bridge: p.Binary, Model: p.Model, Effort: p.Effort}
 			}
 		}
 		if op == "doctor" {
@@ -281,7 +315,11 @@ func workerCmd(ctx context.Context, args []string) error {
 			return e
 		}
 		defer db.Close()
-		return worker.New(cfg, db, engines, version, slog.New(slog.NewJSONHandler(os.Stderr, nil))).Run(ctx)
+		e = worker.New(cfg, db, engines, version, slog.New(slog.NewJSONHandler(os.Stderr, nil))).Run(ctx)
+		if errors.Is(e, worker.ErrUpdateReady) {
+			os.Exit(75)
+		}
+		return e
 	}
 	return usage()
 }
@@ -302,6 +340,10 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 	turn := f.String("turn", "", "turn ID")
 	hookURL := f.String("url", "", "webhook URL")
 	notify := f.String("notify", "", "notification target ID")
+	persistent := f.Bool("persistent", false, "use provider durable goal if supported")
+	question := f.String("question", "", "pending request ID")
+	answerFile := f.String("answer-file", "", "JSON answer or decision file")
+	filePath := f.String("file", "", "thread relative artifact path")
 	if e := f.Parse(args[1:]); e != nil {
 		return e
 	}
@@ -340,10 +382,33 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 		path = "/v1/threads/" + *id
 	case "thread/start":
 		path = "/v1/threads"
-		data = protocol.Start{WorkerID: *workerID, Provider: *prov, Prompt: *promptText, Model: *model, Effort: *effort, RequestID: protocol.ID(), Notify: *notify}
+		data = protocol.Start{WorkerID: *workerID, Provider: *prov, Prompt: *promptText, Model: *model, Effort: *effort, RequestID: protocol.ID(), Notify: *notify, Persistent: *persistent}
 	case "thread/resume":
 		path = "/v1/threads/" + *id + "/resume"
 		data = protocol.Control{Prompt: *promptText, Model: *model, Effort: *effort, RequestID: protocol.ID(), Notify: *notify}
+	case "thread/answer", "admin/approve":
+		b, e := os.ReadFile(*answerFile)
+		if e != nil {
+			return e
+		}
+		if !json.Valid(b) {
+			return errors.New("invalid JSON answer")
+		}
+		verb := "answer"
+		if group == "admin" {
+			verb = "approve"
+		}
+		path = "/v1/threads/" + *id + "/" + verb
+		data = protocol.Control{ExecutionID: *execution, TurnID: *turn, QuestionID: *question, RequestID: protocol.ID(), Answer: b}
+	case "thread/request-file":
+		path = "/v1/threads/" + *id + "/artifact"
+		data = protocol.Control{FilePath: *filePath, RequestID: protocol.ID()}
+	case "thread/read-file":
+		method = "GET"
+		path = "/v1/artifacts/" + *id
+	case "thread/steer":
+		path = "/v1/threads/" + *id + "/steer"
+		data = protocol.Control{ExecutionID: *execution, TurnID: *turn, RequestID: protocol.ID(), Prompt: *promptText}
 	case "thread/interrupt":
 		path = "/v1/threads/" + *id + "/interrupt"
 		data = protocol.Control{ExecutionID: *execution, TurnID: *turn, Scope: "execution", RequestID: protocol.ID()}
