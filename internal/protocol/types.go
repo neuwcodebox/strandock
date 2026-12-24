@@ -11,6 +11,7 @@ import (
 const Version = 1
 const DefaultSlots = 32
 const MaxMessage = 8 << 20
+const MaxCommandBytes = 5 << 20
 
 func ID() string {
 	var b [16]byte

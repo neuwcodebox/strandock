@@ -278,7 +278,13 @@ func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind stri
 		}
 	}
 	ex := protocol.Execution{ID: th.ExecutionID, ThreadID: th.ID, State: "queued", Notify: notify, UpdatedAt: c.now()}
-	cmd := protocol.Command{ID: protocol.ID(), Thread: th, Kind: kind, ExecutionID: ex.ID, Prompt: prompt, Control: ctl, ExpiresAt: expires, CreatedAt: c.now(), Files: files}
+	if kind == "resume" {
+		ctl = protocol.Control{AllowMissingFiles: ctl.AllowMissingFiles}
+	}
+	cmd := protocol.Command{ID: protocol.ID(), Thread: commandThread(th), Kind: kind, ExecutionID: ex.ID, Prompt: prompt, Control: ctl, ExpiresAt: expires, CreatedAt: c.now(), Files: files}
+	if e := validateCommandSize(cmd); e != nil {
+		return StartResult{}, e
+	}
 	for _, x := range []struct {
 		k, id string
 		v     any
@@ -358,7 +364,8 @@ func (c *Core) resumeTx(t *store.Tx, x protocol.Control) (StartResult, error) {
 	return c.queue(t, th, x.RequestID, fp, x.Prompt, "resume", x, x.Notify, nil, nil)
 }
 func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, owner bool) error {
-	if x.ThreadID == "" || x.RequestID == "" {
+	if x.ThreadID == "" || x.RequestID == "" || len(x.RequestID) > 128 ||
+		len(x.Prompt) > 1<<20 || len(x.Answer) > 1<<20 || len(x.FilePath) > 4096 {
 		return problem("invalid", "thread_id and request_id required")
 	}
 	return c.db.Update(ctx, func(t *store.Tx) error {
@@ -437,7 +444,16 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 		default:
 			return problem("invalid", "unknown control")
 		}
-		cmd := protocol.Command{ID: protocol.ID(), Thread: th, Kind: kind, ExecutionID: th.ExecutionID, Control: x, CreatedAt: c.now()}
+		x = relevantControl(kind, x)
+		cmd := protocol.Command{ID: protocol.ID(), Thread: commandThread(th), Kind: kind, ExecutionID: th.ExecutionID, Control: x, CreatedAt: c.now()}
+		if e := validateCommandSize(cmd); e != nil {
+			return e
+		}
+		if kind == "artifact" {
+			if e := t.Put("artifact_requests", x.RequestID, artifactRequest{WorkerID: th.WorkerID, ThreadID: th.ID, ExecutionID: th.ExecutionID, Path: x.FilePath}); e != nil {
+				return e
+			}
+		}
 		if e := t.Put("control_requests", x.RequestID, fp); e != nil {
 			return e
 		}
@@ -593,7 +609,13 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 				continue
 			}
 			b, _ := json.Marshal(cmd)
-			if commandBytes+len(b) > 5<<20 {
+			if len(b) > protocol.MaxCommandBytes {
+				if e := c.rejectOversizedCommand(t, cmd); e != nil {
+					return e
+				}
+				continue
+			}
+			if commandBytes+len(b) > protocol.MaxCommandBytes {
 				break
 			}
 			commandBytes += len(b)
@@ -692,13 +714,8 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 		}
 	}
 	if e.Type == "thread.artifact_ready" || e.Type == "thread.artifact_failed" {
-		var a struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(e.Data, &a) == nil && a.ID != "" {
-			if err := t.Put("artifacts", a.ID, e); err != nil {
-				return err
-			}
+		if err := c.storeArtifactEvent(t, e); err != nil {
+			return err
 		}
 	}
 	current := e.ExecutionID == th.ExecutionID
