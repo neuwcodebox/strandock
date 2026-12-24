@@ -65,6 +65,7 @@ type Worker struct {
 	queueReason        string
 	queueLimits        map[string]queueBudget
 	storageMu          sync.Mutex
+	workspaceSizes     map[string]int64
 }
 
 func New(cfg config.Worker, db *store.DB, engines map[string]provider.Engine, version string, l *slog.Logger) *Worker {

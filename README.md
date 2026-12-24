@@ -12,7 +12,7 @@
 
 ## 시작하기
 
-서버의 설정과 DB는 Docker 볼륨에 보존합니다. 먼저 `.env.example`을 `.env`로 복사하고 세 개의 서로 다른 충분히 긴 무작위 토큰을 설정합니다. 외부 접속 시 HTTPS 역방향 프록시를 사용하고 `STRANDOCK_PUBLIC_URL`을 실제 HTTPS 주소로 설정합니다.
+서버의 설정과 DB는 Docker 볼륨에 보존합니다. 먼저 `.env.example`을 `.env`로 복사하고 세 개의 서로 다른 충분히 긴 무작위 토큰을 설정합니다(각각 `openssl rand -hex 32`로 생성). 비어 있거나 기존 예시 문자열을 사용하면 서버가 기동하지 않습니다. 외부 접속 시 HTTPS 역방향 프록시를 사용하고 `STRANDOCK_PUBLIC_URL`을 실제 HTTPS 주소로 설정합니다.
 
 ```sh
 docker compose up -d --build

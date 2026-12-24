@@ -33,9 +33,14 @@ type HTTP struct {
 	log  *slog.Logger
 }
 
+func validAccessToken(token string) bool {
+	// Previous example values were public and long enough to pass the old
+	// length check. Never accept these shipped placeholder credentials.
+	return len(token) >= 32 && len(token) <= 512 && strings.TrimSpace(token) == token && !strings.HasPrefix(token, "replace-me-")
+}
 func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
-	if len(cfg.AdminToken) < 32 || len(cfg.ClientToken) < 32 || len(cfg.DraftToken) < 32 || same(cfg.AdminToken, cfg.ClientToken) || same(cfg.AdminToken, cfg.DraftToken) || same(cfg.DraftToken, cfg.ClientToken) {
-		return nil, errors.New("three distinct credentials of at least 32 bytes required")
+	if !validAccessToken(cfg.AdminToken) || !validAccessToken(cfg.ClientToken) || !validAccessToken(cfg.DraftToken) || same(cfg.AdminToken, cfg.ClientToken) || same(cfg.AdminToken, cfg.DraftToken) || same(cfg.DraftToken, cfg.ClientToken) {
+		return nil, errors.New("three distinct non-placeholder credentials of at least 32 bytes required")
 	}
 	u, e := url.Parse(cfg.PublicURL)
 	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"))) {

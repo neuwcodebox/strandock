@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -393,6 +394,36 @@ func TestThreadDeliverySummariesUseBoundedPages(t *testing.T) {
 		}
 		return nil
 	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServerRejectsDocumentedPlaceholderCredentials(t *testing.T) {
+	c, _ := newLimitedCore(t)
+	valid := HTTPConfig{PublicURL: "https://example.invalid", AdminToken: strings.Repeat("a", 32), ClientToken: strings.Repeat("b", 32), DraftToken: strings.Repeat("c", 32)}
+	placeholders := []string{
+		"replace-me-with-random-at-least-32-characters",
+		"replace-me-with-different-random-token",
+		"replace-me-with-another-random-token",
+		"",
+	}
+	for _, placeholder := range placeholders {
+		for role := 0; role < 3; role++ {
+			cfg := valid
+			switch role {
+			case 0:
+				cfg.AdminToken = placeholder
+			case 1:
+				cfg.ClientToken = placeholder
+			case 2:
+				cfg.DraftToken = placeholder
+			}
+			if _, err := NewHTTP(c, cfg, slog.Default()); err == nil {
+				t.Fatalf("accepted example credential for role %d", role)
+			}
+		}
+	}
+	if _, err := NewHTTP(c, valid, slog.Default()); err != nil {
 		t.Fatal(err)
 	}
 }
