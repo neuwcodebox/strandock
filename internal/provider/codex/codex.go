@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,9 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 	s, err := e.Open(ctx)
 	if err != nil {
 		p.Reason = "app server initialization failed"
+		if errors.Is(err, errTrustGuard) {
+			p.Reason = errTrustGuard.Error()
+		}
 		return p
 	}
 	defer s.Close()
@@ -90,7 +94,14 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 	return p
 }
 func (e Engine) Open(ctx context.Context) (provider.Session, error) {
-	r, err := openRPC(ctx, e.Binary)
+	binary, err := exec.LookPath(e.Binary)
+	if err != nil {
+		return nil, err
+	}
+	if err = verifyTrustGuard(ctx, binary); err != nil {
+		return nil, err
+	}
+	r, err := openRPC(ctx, binary)
 	if err != nil {
 		return nil, err
 	}
@@ -164,11 +175,13 @@ func (s *session) activeChildren() []string {
 }
 
 type recoveredItem struct {
-	ID     string                     `json:"id"`
-	Type   string                     `json:"type"`
-	Text   string                     `json:"text"`
-	Phase  string                     `json:"phase"`
-	Agents map[string]json.RawMessage `json:"agentsStates"`
+	ID       string                     `json:"id"`
+	Type     string                     `json:"type"`
+	Text     string                     `json:"text"`
+	Phase    string                     `json:"phase"`
+	Status   string                     `json:"status"`
+	ExitCode *int                       `json:"exitCode"`
+	Agents   map[string]json.RawMessage `json:"agentsStates"`
 }
 type recoveredTurn struct {
 	ID     string          `json:"id"`
@@ -214,12 +227,25 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	}
 
 	setup, cancel := context.WithTimeout(ctx, 60*time.Second)
-	params := map[string]any{"cwd": r.Dir}
+	workspace, err := filepath.EvalSymlinks(r.Dir)
+	if err != nil {
+		cancel()
+		return err
+	}
+	workspace, err = filepath.Abs(workspace)
+	if err != nil {
+		cancel()
+		return err
+	}
+	// Even previously trusted parent paths cannot authorize workspace-local
+	// configuration. Apply explicit untrusted scope to both start and resume.
+	overrides := map[string]any{"projects": map[string]any{workspace: map[string]string{"trust_level": "untrusted"}}}
+	params := map[string]any{"cwd": workspace, "config": overrides}
 	if r.Thread.Model != "" {
 		params["model"] = r.Thread.Model
 	}
 	if r.Thread.Effort != "" {
-		params["config"] = map[string]any{"model_reasoning_effort": r.Thread.Effort}
+		overrides["model_reasoning_effort"] = r.Thread.Effort
 	}
 	// Preserve configured native policy. Only the local worker's default working directory is provided.
 	var th rawThread
@@ -228,8 +254,10 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		method = "thread/resume"
 		params["threadId"] = r.Thread.NativeID
 		params["excludeTurns"] = true
+	} else {
+		params["disableImplicitProjectTrust"] = true
 	}
-	err := s.rpc.call(setup, method, params, &th)
+	err = s.rpc.call(setup, method, params, &th)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("native thread %s: %w", method, err)
@@ -342,12 +370,13 @@ type notice struct {
 		Error  json.RawMessage `json:"error"`
 	} `json:"turn"`
 	Item struct {
-		ID     string `json:"id"`
-		Type   string `json:"type"`
-		Status string `json:"status"`
-		Text   string `json:"text"`
-		Phase  string `json:"phase"`
-		Agents map[string]struct {
+		ID       string `json:"id"`
+		Type     string `json:"type"`
+		Status   string `json:"status"`
+		Text     string `json:"text"`
+		Phase    string `json:"phase"`
+		ExitCode *int   `json:"exitCode"`
+		Agents   map[string]struct {
 			Status string `json:"status"`
 		} `json:"agentsStates"`
 	} `json:"item"`
@@ -368,8 +397,23 @@ func completionSchema() map[string]any {
 		"status":  map[string]any{"type": "string", "enum": []string{"completed", "blocked", "incomplete"}},
 		"summary": map[string]string{"type": "string"}, "evidence": map[string]string{"type": "string"}, "retained_background": map[string]string{"type": "boolean"}}}
 }
+func lateCommandFailure(id, kind, status string, exitCode *int) string {
+	if kind != "commandExecution" && kind != "mcpToolCall" {
+		return ""
+	}
+	if status != "failed" && status != "interrupted" && status != "declined" && (exitCode == nil || *exitCode == 0) {
+		return ""
+	}
+	reason := fmt.Sprintf("background %s %s ended with status %s", kind, id, status)
+	if exitCode != nil {
+		reason += fmt.Sprintf(" (exit %d)", *exitCode)
+	}
+	return bounded(reason)
+}
+
 func (s *session) observe(ctx context.Context, thread string, emit provider.Emit, initial *recoveredTurn) error {
 	var result, terminal, goal string
+	_, announcedTurn := s.native()
 	var terminalAt time.Time
 	if initial != nil && (initial.Status == "completed" || initial.Status == "failed" || initial.Status == "interrupted") {
 		terminal = initial.Status
@@ -377,11 +421,18 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 		terminalAt = time.Now()
 	}
 	var lastIncomplete string
+	var failures []string
+	reconciledFailure := false
 	outstanding := map[string]bool{}
 	// A known descendant remains tracked until its thread and terminals are
 	// independently quiescent. Turn completion alone is not a process exit.
 	if initial != nil {
 		for _, item := range initial.Items {
+			if reason := lateCommandFailure(item.ID, item.Type, item.Status, item.ExitCode); reason != "" && len(failures) < 16 {
+				// The recovered item list does not preserve completion timing.
+				// Reconcile any failed command against a saved final report.
+				failures = append(failures, reason)
+			}
 			for id := range item.Agents {
 				s.trackChild(id)
 			}
@@ -408,10 +459,22 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				}
 				continue
 			}
-			if n.ThreadID != "" && n.ThreadID != thread {
-				if !s.knownChild(n.ThreadID) {
-					continue
+			if n.ThreadID != "" && n.ThreadID != thread && !s.knownChild(n.ThreadID) {
+				continue
+			}
+			if m.Method == "item/completed" && (result != "" || terminal != "") && !s.wasCancelled() {
+				if reason := lateCommandFailure(n.Item.ID, n.Item.Type, n.Item.Status, n.Item.ExitCode); reason != "" {
+					_, active := s.native()
+					if finishedReported {
+						if err := emit("thread.background_failed", active, map[string]string{"reason": reason}); err != nil {
+							return err
+						}
+					} else if len(failures) < 16 {
+						failures = append(failures, reason)
+					}
 				}
+			}
+			if n.ThreadID != "" && n.ThreadID != thread {
 				if m.Method == "turn/started" || m.Method == "item/started" {
 					s.trackChild(n.ThreadID)
 				}
@@ -429,8 +492,9 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			_, active := s.native()
 			switch m.Method {
 			case "turn/started":
-				if n.Turn.ID != "" {
+				if n.Turn.ID != "" && n.Turn.ID != announcedTurn {
 					s.setTurn(n.Turn.ID)
+					announcedTurn = n.Turn.ID
 					terminal = ""
 					result = ""
 					terminalAt = time.Time{}
@@ -608,6 +672,11 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					continue
 				}
 			}
+			// The RPC reader queues notifications preceding the status reply.
+			// Apply them before deriving a final result from an empty terminal list.
+			if len(s.rpc.events) > 0 {
+				continue
+			}
 			running := len(outstanding) > 0 || len(s.activeChildren()) > 0 || be == nil && len(bg.Data) > 0
 			if running {
 				if !backgroundReported {
@@ -625,7 +694,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					finishedReported = true
 				}
 				// Intentionally retained services stay supervised, with a distinct execution result.
-				if !s.wasCancelled() && !finishedReported && structured && report.Status == "completed" && report.RetainedBackground && report.Evidence != "" && be == nil && len(bg.Data) > 0 && len(s.activeChildren()) == 0 {
+				if !s.wasCancelled() && !finishedReported && structured && report.Status == "completed" && report.RetainedBackground && report.Evidence != "" && len(failures) == 0 && be == nil && len(bg.Data) > 0 && len(s.activeChildren()) == 0 {
 					if err := emit("thread.execution.completed", active, map[string]string{"result": bounded(report.Summary + "\nVerification: " + report.Evidence)}); err != nil {
 						return err
 					}
@@ -655,8 +724,14 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			if !structured {
 				return emit("thread.execution.blocked", active, map[string]string{"result": bounded(result), "reason": "provider did not return structured outcome; completion unverified"})
 			}
-			if report.Status == "incomplete" {
-				if report.Summary == lastIncomplete {
+			if len(failures) > 0 && report.Status == "blocked" {
+				return emit("thread.execution.blocked", active, map[string]string{"result": bounded(report.Summary), "reason": bounded(strings.Join(failures, "\n"))})
+			}
+			if len(failures) > 0 && reconciledFailure {
+				return emit("thread.execution.failed", active, map[string]string{"result": bounded(report.Summary), "reason": bounded(strings.Join(failures, "\n"))})
+			}
+			if report.Status == "incomplete" || len(failures) > 0 {
+				if len(failures) == 0 && report.Summary == lastIncomplete {
 					return emit("thread.execution.blocked", active, map[string]string{"result": bounded(report.Summary), "reason": "repeated identical incomplete outcome"})
 				}
 				lastIncomplete = report.Summary
@@ -666,6 +741,11 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					} `json:"turn"`
 				}
 				msg := "Continue the original request, using existing work and avoiding duplicate side effects. Finish remaining work or report a real blocker. Return the same result schema."
+				if len(failures) > 0 {
+					msg += " A background command failed after the earlier report. Inspect its outcome and reconcile the actual result before claiming success:\n" + bounded(strings.Join(failures, "\n"))
+					failures = nil
+					reconciledFailure = true
+				}
 				s.launchMu.Lock()
 				if s.wasCancelled() {
 					s.launchMu.Unlock()
@@ -684,8 +764,13 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				if next.Turn.ID == "" {
 					return errors.New("provider omitted continuation turn ID")
 				}
+				announcedTurn = next.Turn.ID
+				if err := emit("turn.started", announcedTurn, map[string]string{}); err != nil {
+					return err
+				}
 				terminal = ""
 				result = ""
+				terminalAt = time.Time{}
 				continue
 			}
 			if report.Status != "completed" || report.Evidence == "" {

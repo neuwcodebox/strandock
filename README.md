@@ -30,7 +30,7 @@ go build -o strandock ./cmd/strandock
 ./strandock admin code --server https://your-server.example
 ```
 
-Worker에서 Codex CLI를 설치하고 해당 OS 사용자로 로그인한 뒤 실행합니다. Windows의 경우 빌드 파일 이름은 `strandock.exe`입니다.
+Worker에서 프로젝트 자동 신뢰 방지 기능(`disableImplicitProjectTrust`)을 지원하는 Codex CLI를 설치하고 해당 OS 사용자로 로그인한 뒤 실행합니다. `0.181.0-alpha.18`에서 공식 스키마와 Thread 시작을 확인했습니다. 지원 여부는 `worker doctor`에서 표시하며, 해당 기능이 없는 구버전에서는 작업을 실행하지 않습니다. Windows의 경우 빌드 파일 이름은 `strandock.exe`입니다.
 
 ```sh
 ./strandock worker register --server https://your-server.example --name home-pc --description "개발 PC"
@@ -55,7 +55,7 @@ strandock thread resume --id THREAD_ID --prompt "오류의 원인을 수정해 �
 
 MCP를 사용하는 클라이언트에는 서버의 `/mcp` Streamable HTTP 주소 및 Bearer 인증 토큰을 설정합니다. 초안 전용 토큰은 실행 요청을 검토용으로 등록하고, 운영자가 인증된 검토 페이지에서 직접 실행합니다. 승인 및 질문은 Thread 상태에서 조회하며, 작업 파일의 산출물 조회는 직접 실행 또는 운영자 권한에 한정됩니다.
 
-Claude는 선택적 로컬 Provider입니다. [Claude 브리지](providers/claude)의 패키지 설치 후 해당 파일 경로를 Worker 설정에 등록할 수 있습니다. Thread 작업 폴더의 자동 실행 설정·훅·MCP 설정은 로드하지 않습니다. 실제 Claude Code 인증 및 SDK 버전별 기능 검증은 별도 환경에서 필요합니다.
+Claude는 선택적 로컬 Provider입니다. [Claude 브리지](providers/claude)의 패키지 설치 후 해당 파일 경로를 Worker 설정에 등록할 수 있습니다. 실제 Claude Code 인증 및 SDK 버전별 기능 검증은 별도 환경에서 필요합니다.
 
 ## 운영
 

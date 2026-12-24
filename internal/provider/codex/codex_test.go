@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +22,25 @@ func init() {
 	if os.Getenv("STRANDOCK_FAKE_CODEX") != "1" || len(os.Args) < 2 || os.Args[1] != "app-server" {
 		return
 	}
+	if len(os.Args) > 2 && os.Args[2] == "generate-json-schema" {
+		var dir string
+		for i, arg := range os.Args {
+			if arg == "--out" && i+1 < len(os.Args) {
+				dir = os.Args[i+1]
+			}
+		}
+		if dir == "" {
+			os.Exit(1)
+		}
+		_ = os.MkdirAll(filepath.Join(dir, "v2"), 0700)
+		params := `{"properties":{"disableImplicitProjectTrust":{"type":"boolean"}}}`
+		if os.Getenv("STRANDOCK_FAKE_NO_TRUST_GUARD") == "1" {
+			params = `{"properties":{}}`
+		}
+		_ = os.WriteFile(filepath.Join(dir, "v2", "ThreadStartParams.json"), []byte(params), 0600)
+		_ = os.WriteFile(filepath.Join(dir, "ClientRequest.json"), []byte(`{"definitions":{"ThreadStartParams":`+params+`},"oneOf":[{"properties":{"method":{"enum":["thread/start"]},"params":{"$ref":"#/definitions/ThreadStartParams"}}}]}`), 0600)
+		os.Exit(0)
+	}
 	enc := json.NewEncoder(os.Stdout)
 	scan := bufio.NewScanner(os.Stdin)
 	bg := 0
@@ -34,6 +54,7 @@ func init() {
 	childPolls := 0
 	childCancel := os.Getenv("STRANDOCK_FAKE_CHILD_CANCEL") == "1"
 	childTerminated := false
+	lateFailure := os.Getenv("STRANDOCK_FAKE_LATE_FAILURE") == "1"
 	turnNo := 0
 	var cwd string
 	reply := func(id json.RawMessage, v any) { _ = enc.Encode(map[string]any{"id": id, "result": v}) }
@@ -51,10 +72,18 @@ func init() {
 			reply(m.ID, map[string]any{"account": map[string]string{"type": "chatgpt"}})
 		case "thread/start", "thread/resume":
 			var params struct {
-				Model  string            `json:"model"`
-				Config map[string]string `json:"config"`
+				Model                       string         `json:"model"`
+				CWD                         string         `json:"cwd"`
+				DisableImplicitProjectTrust bool           `json:"disableImplicitProjectTrust"`
+				Config                      map[string]any `json:"config"`
 			}
 			_ = json.Unmarshal(m.Params, &params)
+			projects, _ := params.Config["projects"].(map[string]any)
+			project, _ := projects[params.CWD].(map[string]any)
+			if project["trust_level"] != "untrusted" || (m.Method == "thread/start") != params.DisableImplicitProjectTrust {
+				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "unsafe workspace trust"}})
+				continue
+			}
 			if params.Model != "example" || params.Config["model_reasoning_effort"] != "medium" {
 				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "configured model/effort missing"}})
 				continue
@@ -75,6 +104,21 @@ func init() {
 			}
 		case "turn/start":
 			turnNo++
+			if lateFailure {
+				bg = 0
+				id := fmt.Sprintf("turn-%d", turnNo)
+				if turnNo > 1 && !strings.Contains(string(m.Params), "background command failed") {
+					_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "missing reconciliation context"}})
+					continue
+				}
+				reply(m.ID, map[string]any{"turn": map[string]string{"id": id, "status": "inProgress"}})
+				event("turn/started", map[string]any{"threadId": "native", "turn": map[string]string{"id": id}})
+				event("item/started", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": fmt.Sprintf("build-%d", turnNo), "type": "commandExecution", "status": "inProgress"}})
+				event("item/completed", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": fmt.Sprintf("build-%d", turnNo), "type": "commandExecution", "status": "completed"}})
+				event("item/completed", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"premature success","evidence":"fixture","retained_background":false}`}})
+				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": id, "status": "completed"}})
+				continue
+			}
 			if childBackground {
 				var params struct {
 					CWD string `json:"cwd"`
@@ -156,7 +200,12 @@ func init() {
 			reply(m.ID, map[string]bool{"terminated": true})
 		case "thread/backgroundTerminals/list":
 			bg++
-			if childBackground {
+			if lateFailure {
+				if bg == 1 {
+					event("item/completed", map[string]any{"threadId": "native", "turnId": fmt.Sprintf("turn-%d", turnNo), "item": map[string]any{"id": fmt.Sprintf("build-%d", turnNo), "type": "commandExecution", "status": "failed", "exitCode": 1}})
+				}
+				reply(m.ID, map[string]any{"data": []any{}})
+			} else if childBackground {
 				var params struct {
 					ThreadID string `json:"threadId"`
 				}
@@ -611,5 +660,61 @@ func TestExecutionInterruptStopsDescendantBackground(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestTrustGuardRequiredBeforeOpeningNativeProcess(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_NO_TRUST_GUARD", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := (Engine{Binary: exe}).Open(context.Background())
+	if s != nil {
+		s.Close()
+		t.Fatal("unsupported App Server was opened")
+	}
+	if !errors.Is(err, errTrustGuard) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestLateCommandFailureRequiresReconciliation(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_LATE_FAILURE", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	turns := 0
+	failed := false
+	err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "fixture", Dir: t.TempDir()}, func(k, _ string, v any) error {
+		if k == "turn.started" {
+			turns++
+		}
+		if k == "thread.execution.completed" {
+			return fmt.Errorf("failed command reported as success")
+		}
+		if k == "thread.execution.failed" {
+			failed = true
+			if !strings.Contains(v.(map[string]string)["reason"], "exit 1") {
+				return fmt.Errorf("failure details absent: %v", v)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !failed || turns != 2 {
+		t.Fatalf("reconciliation failed: turns=%d failed=%v", turns, failed)
 	}
 }
