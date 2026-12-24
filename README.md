@@ -7,7 +7,7 @@ Strandock은 여러 PC와 서버의 AI 에이전트에 작업을 위임하고 �
 - 중앙 서버에 Windows·Linux Worker를 등록하고 사용 가능한 실행 환경을 탐색
 - MCP와 CLI에서 원하는 Worker·Provider를 선택해 Thread 시작 및 재개
 - 스레드별 독립 작업 공간과 용량·보존 정책
-- 장시간 실행, 상태·이벤트 조회, 질문·승인 처리, 연결 복구
+- 무인 실행 및 재시작·연결 장애 복구, 결과와 필요한 조치 알림
 - 간편한 Worker 설치·등록, 자동 시작 및 호환 버전 자동 업데이트
 - Codex App Server 연동을 시작으로 다른 에이전트 Provider로 확장
 
