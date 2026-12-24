@@ -19,6 +19,21 @@ func commandThread(th protocol.Thread) protocol.Thread {
 	return th
 }
 
+// A full execution queue must not starve the controls that can release
+// occupied slots. Preserve FIFO ordering within each priority lane.
+func commandPriority(kind string) int {
+	switch kind {
+	case "interrupt":
+		return 0
+	case "answer", "approve":
+		return 1
+	case "start", "resume":
+		return 3
+	default:
+		return 2
+	}
+}
+
 func validateCommandSize(cmd protocol.Command) error {
 	payload, err := json.Marshal(cmd)
 	if err != nil {

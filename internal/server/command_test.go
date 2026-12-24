@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/neuwcodebox/strandock/internal/store"
 	"strings"
@@ -242,6 +243,92 @@ func TestEmergencyInterruptQueueIsBoundedAndCoalesces(t *testing.T) {
 			t.Fatalf("retained interrupt records=%d", n)
 		}
 		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInputControlSurvivesFullExecutionQueue(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.limits.pendingCommands = 1
+	cred := registeredWorker(t, c, ctx, "worker")
+	poll := func(acks []string, events ...protocol.Event) protocol.Reply {
+		now = now.Add(time.Second)
+		rep, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}, CommandAcks: acks, Events: events})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	poll(nil)
+	first, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "question", RequestID: "question-task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := poll(nil)
+	if len(rep.Commands) != 1 {
+		t.Fatal(rep.Commands)
+	}
+	q := protocol.Question{ID: "q", Kind: "question", Method: "test", Params: json.RawMessage(`{"question":"Continue?"}`)}
+	poll([]string{rep.Commands[0].ID}, protocol.NewEvent(cred.ID, first.ThreadID, first.ExecutionID, "turn", "turn.started", nil),
+		protocol.NewEvent(cred.ID, first.ThreadID, first.ExecutionID, "turn", "thread.input_required", map[string]any{"question": q}))
+	_, err = c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "queued", RequestID: "queued-task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := protocol.Control{ThreadID: first.ThreadID, ExecutionID: first.ExecutionID, TurnID: "turn", QuestionID: "q", RequestID: "answer", Answer: json.RawMessage(`{"answer":"yes"}`)}
+	if err = c.Control(ctx, "answer", answer, false); err != nil {
+		t.Fatal(err)
+	}
+	rep = poll(nil)
+	if len(rep.Commands) != 2 || rep.Commands[0].Kind != "answer" || rep.Commands[1].Kind != "start" {
+		t.Fatalf("input control not prioritized: %+v", rep.Commands)
+	}
+}
+
+func TestRetainedBackgroundFailureNotifiesWithoutRewritingOutcome(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	cred := registeredWorker(t, c, ctx, "worker")
+	if err := c.saveHook(ctx, Hook{ID: "default", URL: "https://example.invalid/hooks", Secret: strings.Repeat("s", 32)}); err != nil {
+		t.Fatal(err)
+	}
+	poll := func(events ...protocol.Event) {
+		now = now.Add(time.Second)
+		_, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "claude", Ready: true}}}, Events: events})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll()
+	r, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "claude", Prompt: "start service", RequestID: "service", Notify: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := func(kind string, data any) protocol.Event {
+		return protocol.NewEvent(cred.ID, r.ThreadID, r.ExecutionID, "turn", kind, data)
+	}
+	failed := ev("thread.background_failed", map[string]string{"reason": "service exited with error"})
+	poll(ev("thread.execution.started", map[string]string{"native_id": "native"}), ev("thread.background_active", map[string]bool{"background_active": true}), ev("thread.execution.completed", map[string]string{"result": "service ready"}), failed, ev("thread.background_finished", map[string]bool{"background_active": false}))
+	view, err := c.read(ctx, r.ThreadID, r.ExecutionID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Execution.State != "completed" || view.Execution.Result != "service ready" || view.Thread.Background || view.Thread.Reason != "service exited with error" {
+		t.Fatalf("unexpected retained service state: %+v", view)
+	}
+	if err := c.db.Update(ctx, func(tx *store.Tx) error {
+		var d Delivery
+		if err := tx.Get("outbox", failed.ID, &d); err != nil {
+			return err
+		}
+		if d.Event.Type != "thread.background_failed" || d.HookID != "default" {
+			t.Fatalf("unexpected notification: %+v", d)
+		}
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}

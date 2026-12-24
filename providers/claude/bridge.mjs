@@ -14,10 +14,14 @@ const outcomeSchema = {
   }
 };
 const bound = (text) => String(text ?? "").slice(0, 128 * 1024);
+// A Thread workspace, including attached files and cloned repositories, is
+// untrusted configuration. SDK isolation disables implicit hooks/settings and
+// strict MCP prevents workspace-defined executable servers from autostarting.
+const isolatedOptions = cwd => ({cwd, settingSources:[], strictMcpConfig:true, skills:[]});
 if (mode === "probe") {
   // Do not use a paid model request for discovery. Initialization is empty.
   const empty = async function*(){};
-  const session = query({prompt:empty(), options:{cwd:process.cwd(), settingSources:["user","project","local"]}});
+  const session = query({prompt:empty(), options:isolatedOptions(process.cwd())});
   try {
     const models = await session.supportedModels();
     const account = await session.accountInfo();
@@ -27,7 +31,22 @@ if (mode === "probe") {
 } else if (mode === "run") {
   const lines=createInterface({input:process.stdin, crlfDelay:Infinity});
   let q, initial, terminal, interrupted=false, executionStopped=false, inFlight=false, open=true, lastIncomplete="", resultReported=false;
-  const pending=new Map(), tasks=new Map(), messages=[];
+  const pending=new Map(), tasks=new Map(), messages=[], failures=[];
+  let backgroundActive=false, reconciledFailure=false;
+  const syncBackground=()=>{
+    const active=tasks.size>0;
+    if(active!==backgroundActive){
+      backgroundActive=active;
+      send("event",{kind:active?"thread.background_active":"thread.background_finished",data:{background_active:active}});
+    }
+  };
+  const recordFailure=(event,status)=>{
+    if(interrupted)return;
+    const reason=String(event.summary??event.reason??status).slice(0,2048);
+    const detail=`Background task ${event.task_id}: ${status}: ${reason}`;
+    if(resultReported)send("event",{kind:"thread.background_failed",data:{reason:detail}});
+    else if(failures.length<16)failures.push(detail);
+  };
   let wake;
   async function* input(){
     while(open&&!executionStopped){
@@ -44,15 +63,31 @@ if (mode === "probe") {
   const maybeFinish=()=>{
     if(!terminal || pending.size || (!executionStopped&&(terminal.queued_turn_count ?? 0)>0)) return;
     const report = terminal.structured_output;
-    const running = [...tasks.values()].some(x=>x==="running");
+    const running = tasks.size>0;
     if (running) {
-      if (!resultReported && !interrupted && report?.status==="completed" && report.retained_background && report.evidence) {
+      if (!resultReported && !interrupted && report?.status==="completed" && report.retained_background && report.evidence && !failures.length) {
         send("event",{kind:"thread.execution.completed",data:{result:bound(report.summary+"\nVerification: "+report.evidence)}});
         resultReported=true;
       }
       return;
     }
     if (resultReported) { stopInput(); terminal=null; return; }
+    if (!interrupted && failures.length) {
+      const details=failures.join("\n");
+      if(!executionStopped&&!terminal.is_error&&!reconciledFailure){
+        reconciledFailure=true;
+        failures.length=0;
+        terminal=null;
+        inFlight=false;
+        messages.unshift({text:"A background task did not finish successfully. Inspect its actual outcome and reconcile the original request before claiming completion. Recover safe remaining work without duplicating side effects, or report the blocker.\n"+details,continuation:true});
+        signalInput();
+        return;
+      }
+      send("event",{kind:"thread.execution.failed",data:{reason:details,result:bound(report?.summary??terminal.result)}});
+      terminal=null;
+      stopInput();
+      return;
+    }
     if (!executionStopped && messages.length){
       terminal=null;interrupted=false;inFlight=false;signalInput();return;
     }
@@ -76,7 +111,7 @@ if (mode === "probe") {
       if(x.type!=="start")return;
       initial=x;
       enqueue(x.prompt+"\nComplete the requested task, resolve routine decisions within scope, verify and report the actual result as structured status, summary, evidence and retained_background.");
-      const options={cwd:x.cwd,settingSources:["user","project","local"],permissionMode:"default",outputFormat:{type:"json_schema",schema:outcomeSchema},
+      const options={...isolatedOptions(x.cwd),permissionMode:"default",outputFormat:{type:"json_schema",schema:outcomeSchema},
         canUseTool:async(name,toolInput,context)=>{
           if(executionStopped)return {behavior:"deny",message:"Execution interrupted"};
           const id=randomUUID(),kind="approval";
@@ -104,12 +139,29 @@ if (mode === "probe") {
             if(text)send("event",{kind:"message.completed",data:{text:bound(text)}});
           }
           if(event.type==="system"&&event.subtype==="task_started"){
-            tasks.set(event.task_id,"running");
-            send("event",{kind:"thread.background_active",data:{background_active:true}});
+            tasks.set(event.task_id,event.run_id??"");
+            syncBackground();
           }
           if(event.type==="system"&&event.subtype==="task_notification"){
+            const current=tasks.get(event.task_id);
+            // A delayed notification from an earlier run must not remove a
+            // newer run with the same task ID.
+            if(current&&event.run_id&&event.run_id<current)continue;
             tasks.delete(event.task_id);
-            if(tasks.size===0)send("event",{kind:"thread.background_finished",data:{background_active:false}});
+            if(event.status!=="completed")recordFailure(event,event.status??"unverified");
+            syncBackground();
+            maybeFinish();
+          }
+          if(event.type==="system"&&event.subtype==="background_tasks_changed"){
+            const live=new Map(event.tasks.map(task=>[task.task_id,task.run_id??""]));
+            for(const [id,run] of tasks){
+              if(!live.has(id)&&!interrupted){
+                recordFailure({task_id:id,run_id:run},"ended without a terminal result");
+              }
+            }
+            tasks.clear();
+            for(const [id,run] of live)tasks.set(id,run);
+            syncBackground();
             maybeFinish();
           }
           if(event.type==="result"){

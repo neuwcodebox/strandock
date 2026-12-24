@@ -194,7 +194,7 @@ func (t *Tx) PendingCommandCount(worker string) (int, error) {
 
 func (t *Tx) PendingRegularCommandCount(worker string) (int, error) {
 	var n int
-	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.thread.worker_id')=? AND json_extract(CAST(data AS TEXT),'$.delivered')=0 AND json_extract(CAST(data AS TEXT),'$.kind')<>'interrupt'", worker).Scan(&n)
+	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.thread.worker_id')=? AND json_extract(CAST(data AS TEXT),'$.delivered')=0 AND json_extract(CAST(data AS TEXT),'$.kind') NOT IN ('interrupt','answer','approve')", worker).Scan(&n)
 	return n, err
 }
 
@@ -208,9 +208,19 @@ func (t *Tx) PendingInterrupts(worker string) ([]protocol.Command, error) {
 	return collect[protocol.Command](rows)
 }
 
+func (t *Tx) PendingInputCommandCount(worker string) (int, error) {
+	var n int
+	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.thread.worker_id')=? AND json_extract(CAST(data AS TEXT),'$.delivered')=0 AND json_extract(CAST(data AS TEXT),'$.kind') IN ('answer','approve')", worker).Scan(&n)
+	return n, err
+}
+func (t *Tx) RetainedInputControlCount(worker string) (int, error) {
+	var n int
+	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='control_requests' AND json_extract(CAST(data AS TEXT),'$.WorkerID')=? AND json_extract(CAST(data AS TEXT),'$.Kind') IN ('answer','approve')", worker).Scan(&n)
+	return n, err
+}
 func (t *Tx) RetainedControlCount(worker string, interrupt bool) (int, error) {
 	var n int
-	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='control_requests' AND json_extract(CAST(data AS TEXT),'$.WorkerID')=? AND (json_extract(CAST(data AS TEXT),'$.Kind')='interrupt')=?", worker, interrupt).Scan(&n)
+	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='control_requests' AND json_extract(CAST(data AS TEXT),'$.WorkerID')=? AND json_extract(CAST(data AS TEXT),'$.Kind') NOT IN ('answer','approve') AND (json_extract(CAST(data AS TEXT),'$.Kind')='interrupt')=?", worker, interrupt).Scan(&n)
 	return n, err
 }
 

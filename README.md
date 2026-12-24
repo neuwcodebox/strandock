@@ -55,7 +55,7 @@ strandock thread resume --id THREAD_ID --prompt "오류의 원인을 수정해 �
 
 MCP를 사용하는 클라이언트에는 서버의 `/mcp` Streamable HTTP 주소 및 Bearer 인증 토큰을 설정합니다. 초안 전용 토큰은 실행 요청을 검토용으로 등록하고, 운영자가 인증된 검토 페이지에서 직접 실행합니다. 승인 및 질문은 Thread 상태에서 조회하며, 작업 파일의 산출물 조회는 직접 실행 또는 운영자 권한에 한정됩니다.
 
-Claude는 선택적 로컬 Provider입니다. [Claude 브리지](providers/claude)의 패키지 설치 후 해당 파일 경로를 Worker 설정에 등록할 수 있습니다. 실제 Claude Code 인증 및 SDK 버전별 기능 검증은 별도 환경에서 필요합니다.
+Claude는 선택적 로컬 Provider입니다. [Claude 브리지](providers/claude)의 패키지 설치 후 해당 파일 경로를 Worker 설정에 등록할 수 있습니다. Thread 작업 폴더의 자동 실행 설정·훅·MCP 설정은 로드하지 않습니다. 실제 Claude Code 인증 및 SDK 버전별 기능 검증은 별도 환경에서 필요합니다.
 
 ## 운영
 

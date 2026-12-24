@@ -13,6 +13,8 @@ type resourceLimits struct {
 	controlCount      int
 	interruptCount    int
 	pendingInterrupts int
+	pendingInputs     int
+	inputCount        int
 	pendingCommands   int
 	artifactCount     int
 	artifactRate      int
@@ -25,7 +27,7 @@ type resourceLimits struct {
 }
 
 func defaultResourceLimits() resourceLimits {
-	return resourceLimits{eventBytes: 256 << 20, eventCount: 100000, draftBytes: 32 << 20, draftCount: 64, draftRate: 30, pendingCommands: 256, artifactCount: 1024, artifactRate: 30, controlRate: 120, controlCount: 4096, interruptCount: 4096, pendingInterrupts: 1024}
+	return resourceLimits{eventBytes: 256 << 20, eventCount: 100000, draftBytes: 32 << 20, draftCount: 64, draftRate: 30, pendingCommands: 256, artifactCount: 1024, artifactRate: 30, controlRate: 120, controlCount: 4096, interruptCount: 4096, pendingInterrupts: 1024, pendingInputs: 256, inputCount: 4096}
 }
 
 // Registered workers can submit only bounded lifecycle events they actually own.
@@ -142,7 +144,7 @@ func allowedThreadEvent(kind string) bool {
 	switch kind {
 	case "thread.execution.started", "thread.execution.recovering", "thread.execution.retry_wait",
 		"thread.execution.completed", "thread.execution.failed", "thread.execution.blocked", "thread.execution.interrupted",
-		"thread.input_required", "thread.approval_required", "thread.request_resolved", "thread.background_active", "thread.background_finished", "thread.background_unknown",
+		"thread.input_required", "thread.approval_required", "thread.request_resolved", "thread.background_active", "thread.background_finished", "thread.background_unknown", "thread.background_failed",
 		"thread.workspace_cleaned", "thread.artifact_ready", "thread.artifact_failed", "thread.control_accepted", "thread.control_failed",
 		"turn.started", "message.completed", "message.delta", "message.progress_truncated":
 		return true

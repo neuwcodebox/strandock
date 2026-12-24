@@ -500,7 +500,19 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 				return problem("capacity", "worker emergency control retention limit reached")
 			}
 		}
-		if kind != "interrupt" && kind != "approve" {
+		if kind == "answer" || kind == "approve" {
+			pending, err := t.PendingInputCommandCount(th.WorkerID)
+			if err != nil {
+				return err
+			}
+			retained, err := t.RetainedInputControlCount(th.WorkerID)
+			if err != nil {
+				return err
+			}
+			if pending >= c.limits.pendingInputs || retained >= c.limits.inputCount {
+				return problem("capacity", "worker input control queue is full")
+			}
+		} else if kind != "interrupt" {
 			if e := c.checkPending(t, th.WorkerID); e != nil {
 				return e
 			}
@@ -508,7 +520,7 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 		if e := c.checkRate(t, "control:"+th.WorkerID+":"+kind, c.limits.controlRate); e != nil {
 			return e
 		}
-		if kind == "artifact" || kind == "answer" || kind == "steer" {
+		if kind == "artifact" || kind == "steer" {
 			count, e := t.RetainedControlCount(th.WorkerID, false)
 			if e != nil {
 				return e
@@ -679,11 +691,9 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 			return e
 		}
 		sort.SliceStable(cs, func(i, j int) bool {
-			if cs[i].Kind == "interrupt" && cs[j].Kind != "interrupt" {
-				return true
-			}
-			if cs[j].Kind == "interrupt" && cs[i].Kind != "interrupt" {
-				return false
+			a, b := commandPriority(cs[i].Kind), commandPriority(cs[j].Kind)
+			if a != b {
+				return a < b
 			}
 			return cs[i].CreatedAt.Before(cs[j].CreatedAt)
 		})
@@ -875,6 +885,9 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 			th.Background = true
 			th.Reason = v.Reason
 		}
+		if e.Type == "thread.background_failed" {
+			th.Reason = v.Reason
+		}
 		if v.Question != nil && (state == "waiting_input" || state == "waiting_approval") {
 			v.Question.ExecutionID = e.ExecutionID
 			v.Question.TurnID = e.TurnID
@@ -922,7 +935,7 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 			return err
 		}
 	}
-	if ex.Notify != "" && (state == "completed" || state == "failed" || state == "blocked" || state == "interrupted" || state == "waiting_input" || state == "waiting_approval" || e.Type == "thread.background_unknown" || e.Type == "thread.control_failed") {
+	if ex.Notify != "" && (state == "completed" || state == "failed" || state == "blocked" || state == "interrupted" || state == "waiting_input" || state == "waiting_approval" || e.Type == "thread.background_unknown" || e.Type == "thread.background_failed" || e.Type == "thread.control_failed") {
 		return t.Put("outbox", e.ID, Delivery{ID: e.ID, HookID: ex.Notify, Event: e, Next: c.now()})
 	}
 	return nil

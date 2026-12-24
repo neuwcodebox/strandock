@@ -5,7 +5,7 @@
 - Go 1.27.5 Linux에서 `go test ./...`, `go vet ./...`, `gofmt` 확인. 공식 MCP Go SDK의 클라이언트→HTTP 서버→WebSocket Worker 통합 테스트, 별도 subprocess를 구동하는 App Server JSON-RPC fixture를 사용했다.
 - Codex CLI 0.172.0-alpha.2의 App Server 공식 JSON schema를 생성하고 시작/재개/중단/goal/질문 및 experimental background terminal 메서드를 대조했다. 별도 테스트 홈으로 실제 initialize, model/list(11개 모델), account/read가 응답했다. 인증이 없는 별도 테스트 홈은 작업 수행이 불가능했고 실제 thread/start는 실행 환경의 sandbox helper socket 제약으로 실패했다. 사용자의 기존 세션/인증 저장소는 변경하지 않았다.
 - Linux의 실제 빌드된 CLI와 별도 Server/Worker 프로세스를 구동해 일회용 등록, supervisor, 32 슬롯, Provider 목록 조회를 확인했다(Codex 11개 모델·로그인 필요, Claude 5개 모델·준비 상태). 실제 사용자 권한으로 모델을 호출한 결과는 없다. Windows/ARM64 실제 Worker 서비스 및 Claude 구독/인증 환경은 이 검증 시 연결되어 있지 않았다.
-- Claude 공식 SDK를 실제 설치하고 의존성·브리지 문법·초기화 및 5개 모델의 목록/계정 준비 조회를 확인했다. 실제 모델 호출은 하지 않았다. 실행 권한이 있는 환경에서 실제 question/permission, resume, background 상태를 검증해야 한다.
+- Claude 공식 SDK를 실제 설치하고 의존성·브리지 문법·초기화 및 5개 모델의 목록/계정 준비 조회를 확인했다. 작업 폴더 설정을 비활성화하고 strict MCP를 적용한 상태에서도 실제 probe 조회가 성공했다. 실제 모델 호출은 하지 않았다. 실행 권한이 있는 환경에서 실제 question/permission, resume, background 상태를 검증해야 한다.
 
 ## 자동 검증 범위
 
@@ -17,10 +17,10 @@
 - `TestAttachmentBoundary`, `TestWorkspaceRootCannotBeReplacedBySymlink`, `TestQueuedWorkspaceWorkSurvivesCleanup`, `TestSignedRelease`: 상대 경로/워크스페이스 경계/크기/서명/무결성 및 슬롯 대기 중인 재개·파일 조회가 있을 때 보존 기간/용량 정리로부터 폴더 보호.
 - `TestQueueQuotaDefersUnacceptedCommandsAndReservesControls`: Worker의 내구 대기열 개수·바이트 한도, 재시작 지속 및 중단 제어 분리, 초과 명령의 ACK 유예와 재수용.\n- `TestDraftQuotasAndExpiry`, `TestWorkerEventRateOwnershipAndIndependentQuotas`, `TestProgressQuotaPreservesTerminalOutcome`: 만료, 권한·저장용량·요청률 제한, 필수 결과 보존 검증.
 - `TestArtifactResponseMustMatchIssuedCommand`, `TestOversizedControlCannotBlockOtherCommands`: 다른 Worker의 파일 응답 위조 방지, 과대 명령 차단 및 뒤따르는 명령의 정상 전달.
-- `TestEventQuotaBackpressureDoesNotPreventInterrupt`, `TestEmergencyInterruptQueueIsBoundedAndCoalesces`, `TestFollowupTurnRestoresRunningState`: 이벤트 적체 중에도 실행 중단 제어 전달 및 오프라인 중복 중단 병합·한도, 후속 Turn의 running 상태·추가 지시 검증.
+- `TestEventQuotaBackpressureDoesNotPreventInterrupt`, `TestEmergencyInterruptQueueIsBoundedAndCoalesces`, `TestInputControlSurvivesFullExecutionQueue`, `TestFollowupTurnRestoresRunningState`: 이벤트 및 실행 대기열 적체 중에도 중단·입력 제어 전달 및 오프라인 중복 중단 병합·한도, 후속 Turn의 running 상태·추가 지시 검증.
 - `TestArtifactQuotaOfflineAndReclamation`, `TestCommandAcknowledgementsReclaimRecords`: 오프라인 파일 요청 거부, 보존량·속도·만료 및 명령 ACK 이후 회수/중복 ACK.
 - `TestBackgroundIntervalsAcrossFollowup`, `TestRecoveredBackgroundOwnershipCanBeInterrupted`, `TestModelResumeAcceptsProviderResolvedID`: 후속 배경 작업의 상태 재게시, 복구한 Native Turn에서 명시적 소유 작업만 중단, 실제 모델 ID로 재개.
-- `TestInterruptFailureRequiresTerminalConfirmation`, `TestBlockedGoalKeepsBackgroundSupervised`, `TestCompletedChildTurnKeepsBackgroundSupervised`, `TestExecutionInterruptStopsDescendantBackground`, `bridge.test.mjs`: Native 중단 실패를 숨기지 않고, 차단된 goal이나 하위 에이전트의 배경 작업이 남으면 감독을 유지하고 실행 단위 중단 시 해당 작업도 중단한다. Claude 후속 Turn을 명시적으로 시작 상태로 전환하며 중단 시 대기 중 추가 지시를 폐기한다. 도구 보류 후 기존 배경 작업도 계속 감독한다.
+- `TestInterruptFailureRequiresTerminalConfirmation`, `TestBlockedGoalKeepsBackgroundSupervised`, `TestCompletedChildTurnKeepsBackgroundSupervised`, `TestExecutionInterruptStopsDescendantBackground`, `bridge.test.mjs`: Native 중단 실패를 숨기지 않고, 차단된 goal이나 하위 에이전트의 배경 작업이 남으면 감독을 유지하고 실행 단위 중단 시 해당 작업도 중단한다. Claude 후속 Turn을 명시적으로 시작 상태로 전환하며 중단 시 대기 중 추가 지시를 폐기한다. 도구 보류 후 기존 배경 작업도 계속 감독한다. 실제 SDK 배경 작업 상태 계약으로 뒤늦은 실패를 재검증하며 반복 실패를 성공으로 보고하지 않는다. `TestRetainedBackgroundFailureNotifiesWithoutRewritingOutcome`은 서비스 준비 보고 이후 실패 이벤트와 통지를 검증한다.
 - `TestNativeInputDefaultsToOwnerAndBindsExactAnswers`, `TestOfficialApprovalSchemasRestrictOneTimeGrants`, `TestPendingQuestionsBounded`, `TestMaterializedQuestionsCountTowardWorkerStorage`: 모델 입력의 운영자 검토, 공식 응답 스키마, 질문/파생 상태 용량 한도와 초안 자격 증명의 후속 응답 금지를 검증.
 - 임시 키로 서명한 Linux v0.1.1 바이너리를 별도 서버에서 배포해 v0.1.0 Worker 자동 갱신 및 실 heartbeat 성공을 확인했다. 이어서 실패하도록 만든 임시 v0.1.2 아티팩트를 서명·배포하고, v0.1.1로 롤백되어 이전 서명 실행 파일의 활성 포인터가 복원됨을 확인했다. 실제 운영 키·서버는 변경하지 않았다.
 - CI: Linux/Windows 실제 러너의 테스트, Linux amd64/arm64·Windows amd64 cross-build, Claude 브리지 문법과 의존성, Docker 이미지 준비 상태. 최초 Windows CI의 포맷 확인은 checkout의 CRLF 차이로 실패하여 Go 파일의 LF를 명시했고, 이후 CI 7개 작업(Windows 및 Linux 테스트, 3개 cross-build, Claude 브리지, Docker readiness)이 모두 통과했다. 추가로 Linux race detector와 로컬 OS 잠금 및 복구 시 파일 보존 테스트를 진행했다.
