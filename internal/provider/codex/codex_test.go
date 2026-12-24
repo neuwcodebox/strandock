@@ -1069,3 +1069,89 @@ func TestRecoveredCancellationStopsNativeBackgroundWithoutStartingTurn(t *testin
 		})
 	}
 }
+
+func TestExecutionStopChecksNativeTurnBeforeDurableAcceptance(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_RECOVERED_NEW_TURN", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	opened, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	s := opened.(*session)
+	s.mu.Lock()
+	s.nativeID, s.turnID = "native", "old-turn"
+	s.mu.Unlock()
+	accepted := false
+	err = s.InterruptExecution(ctx, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution", TurnID: "old-turn"}}, func() error { accepted = true; return nil })
+	if !errors.Is(err, provider.ErrTurnChanged) || accepted || s.wasCancelled() {
+		t.Fatalf("native precondition rejected but stop accepted: %v %v", err, accepted)
+	}
+}
+
+func TestRecoveredConditionalStopDoesNotStopDifferentNativeTurn(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_RECOVERED_NEW_TURN", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	accepted := false
+	err = s.Run(ctx, provider.Run{Recovery: true, CancelOnly: true, CancelTurnID: "old-turn", AcceptCancellation: func() error { accepted = true; return nil }, Thread: protocol.Thread{ID: "thread", ExecutionID: "exec", NativeID: "native", TurnID: "old-turn", Model: "example", Effort: "medium"}, Dir: t.TempDir()}, func(k, _ string, _ any) error {
+		if k == "thread.execution.interrupted" || k == "thread.background_finished" {
+			t.Fatal("recovered stop interrupted different turn")
+		}
+		return nil
+	})
+	if !errors.Is(err, provider.ErrTurnChanged) || accepted {
+		t.Fatalf("unexpected recovered stop: %v accepted=%v", err, accepted)
+	}
+}
+
+func TestRejectedConditionalStopObservesExistingNewTurnWithoutReopen(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_RECOVERED_NEW_TURN", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rejected, completed := false, false
+	err = s.Run(ctx, provider.Run{Recovery: true, CancelOnly: true, CancelTurnID: "old-turn", AcceptCancellation: func() error { t.Fatal("stale stop accepted"); return nil }, RejectCancellation: func() (string, error) { rejected = true; return "original prompt", nil }, Thread: protocol.Thread{ID: "thread", ExecutionID: "exec", NativeID: "native", TurnID: "old-turn", Model: "example", Effort: "medium"}, Dir: t.TempDir()}, func(k, turn string, v any) error {
+		switch k {
+		case "thread.approval_required":
+			if !rejected || turn != "new-turn" {
+				return errors.New("stale stop did not yield to recovered turn")
+			}
+			q := v.(map[string]any)["question"].(protocol.Question)
+			return s.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{TurnID: turn, QuestionID: q.ID, Answer: json.RawMessage(`{"answers":{"q":{"answers":["yes"]}}}`)}})
+		case "thread.execution.completed":
+			completed = true
+		case "thread.execution.interrupted":
+			return errors.New("new turn interrupted")
+		}
+		return nil
+	})
+	if err != nil || !rejected || !completed {
+		t.Fatalf("could not observe recovered turn after rejected stop: %v %v %v", err, rejected, completed)
+	}
+}

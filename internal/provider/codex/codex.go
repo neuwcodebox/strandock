@@ -136,7 +136,12 @@ func (s *session) native() (string, string) {
 	defer s.mu.Unlock()
 	return s.nativeID, s.turnID
 }
-func (s *session) setTurn(id string)  { s.mu.Lock(); s.turnID = id; s.mu.Unlock() }
+func (s *session) setTurn(id string) { s.mu.Lock(); s.turnID = id; s.mu.Unlock() }
+func (s *session) setObservedTurn(id string) {
+	s.launchMu.Lock()
+	s.setTurn(id)
+	s.launchMu.Unlock()
+}
 func (s *session) wasCancelled() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.cancelled }
 func (s *session) cancelExecution()   { s.mu.Lock(); s.cancelled = true; s.mu.Unlock() }
 
@@ -258,7 +263,9 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		if !r.Recovery || r.Thread.NativeID == "" {
 			return fmt.Errorf("%w: no owned native session", provider.ErrCancellationUnconfirmed)
 		}
-		s.cancelExecution()
+		if r.CancelTurnID == "" {
+			s.cancelExecution()
+		}
 	}
 	if r.Thread.NativeID == "" {
 		if r.Thread.Model == "" {
@@ -335,7 +342,30 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 				latest = t
 			}
 		}
+		if r.CancelOnly && r.CancelTurnID != "" && (latest == nil || latest.ID != r.CancelTurnID) {
+			if r.RejectCancellation == nil {
+				return provider.ErrTurnChanged
+			}
+			prompt, err := r.RejectCancellation()
+			if err != nil {
+				return err
+			}
+			if prompt == "" {
+				return provider.ErrTurnChanged // no authority to launch a continuation
+			}
+			r.CancelOnly, r.CancelTurnID, r.Prompt = false, "", prompt
+			// The original active Turn can be observed on this connection;
+			// closing the app server just to reject a stop would risk losing it.
+		}
 		if r.CancelOnly {
+			if r.CancelTurnID != "" {
+				if r.AcceptCancellation != nil {
+					if err := r.AcceptCancellation(); err != nil {
+						return err
+					}
+				}
+				s.cancelExecution()
+			}
 			// This mode is recovered from a durable stop marker. It must
 			// never issue turn/start or wait for a model-generated report.
 			if live.Thread.Status.Type == "active" && latest == nil {
@@ -343,7 +373,7 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 			}
 			if latest != nil && (live.Thread.Status.Type == "active" || latest.ID == r.Thread.TurnID) {
 				s.restoreOwnedItems(*latest)
-				s.setTurn(latest.ID)
+				s.setObservedTurn(latest.ID)
 				if latest.ID != r.Thread.TurnID {
 					if err := emit("turn.started", latest.ID, map[string]string{"native_id": th.Thread.ID}); err != nil {
 						return err
@@ -359,7 +389,7 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 			if latest.ID == r.Thread.TurnID {
 				s.restoreOwnedItems(*latest)
 			}
-			s.setTurn(latest.ID)
+			s.setObservedTurn(latest.ID)
 			if latest.ID != r.Thread.TurnID {
 				// A native start may have succeeded just before the Worker
 				// lost its transport. Persist its identity before forwarding
@@ -376,11 +406,14 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		// A persisted completed Turn may still own a background job. Recover
 		// its recorded result rather than launching the original request again.
 		if latest != nil && latest.ID == r.Thread.TurnID && latest.Status == "completed" && latest.finalText() != "" {
-			s.setTurn(latest.ID)
+			s.setObservedTurn(latest.ID)
 			if err := s.applyRecoveredCancellation(ctx); err != nil {
 				return err
 			}
 			return s.observe(ctx, th.Thread.ID, emit, latest)
+		}
+		if strings.TrimSpace(r.Prompt) == "" {
+			return errors.New("original recovery request unavailable; native continuation not authorized")
 		}
 		r.Prompt = "Recover the previous authorized task. Inspect the existing workspace and existing external effects before doing anything; NEVER repeat a potentially committed side effect if its state is uncertain. Continue safe remaining work, or report a genuine blocker. Original request:\n" + r.Prompt
 	}
@@ -590,7 +623,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			switch m.Method {
 			case "turn/started":
 				if n.Turn.ID != "" && n.Turn.ID != announcedTurn {
-					s.setTurn(n.Turn.ID)
+					s.setObservedTurn(n.Turn.ID)
 					announcedTurn = n.Turn.ID
 					terminal = ""
 					result = ""
@@ -1124,7 +1157,7 @@ func (s *session) cancelledQuiescent(ctx context.Context, id string, child bool)
 		if turns := state.Thread.Turns; state.Thread.Status.Type == "active" && len(turns) > 0 {
 			latest := turns[len(turns)-1]
 			if latest.Status == "inProgress" && latest.ID != active {
-				s.setTurn(latest.ID)
+				s.setObservedTurn(latest.ID)
 				s.restoreOwnedItems(latest)
 			}
 		}
@@ -1160,67 +1193,96 @@ func (s *session) applyRecoveredCancellation(ctx context.Context) error {
 	return nil
 }
 
+func (s *session) InterruptExecution(ctx context.Context, cmd protocol.Command, accept func() error) error {
+	s.launchMu.Lock()
+	native, turn := s.native()
+	if expected := cmd.Control.TurnID; expected != "" {
+		if expected != turn || native == "" {
+			s.launchMu.Unlock()
+			return provider.ErrTurnChanged
+		}
+		// A provider-driven continuation may have started before its
+		// notification was consumed. Verify the authoritative native turn.
+		var live recoveredThread
+		err := s.rpc.call(ctx, "thread/read", map[string]any{"threadId": native, "includeTurns": true}, &live)
+		if err != nil {
+			s.launchMu.Unlock()
+			return err
+		}
+		turns := live.Thread.Turns
+		if len(turns) == 0 || turns[len(turns)-1].ID != expected {
+			s.launchMu.Unlock()
+			return provider.ErrTurnChanged
+		}
+	}
+	if accept != nil {
+		if err := accept(); err != nil {
+			s.launchMu.Unlock()
+			return err
+		}
+	}
+	s.cancelExecution()
+	s.launchMu.Unlock()
+	if native == "" {
+		return nil
+	}
+	return s.interruptNative(ctx, native, turn, true)
+}
+
+func (s *session) interruptNative(ctx context.Context, native, turn string, execution bool) error {
+	var interruptErr error
+	if turn != "" {
+		if e := s.rpc.call(ctx, "turn/interrupt", map[string]string{"threadId": native, "turnId": turn}, nil); e != nil && !s.turnEnded(ctx, native, turn) {
+			interruptErr = fmt.Errorf("native turn interruption failed: %w", e)
+			if !execution {
+				return interruptErr
+			}
+		}
+	}
+	if execution {
+		interruptErr = errors.Join(interruptErr, s.clearGoal(ctx, native), s.stopBackground(ctx, native, false))
+		visited := map[string]bool{}
+		for {
+			advanced := false
+			for _, child := range s.activeChildren() {
+				if visited[child] {
+					continue
+				}
+				if ctx.Err() != nil {
+					return errors.Join(interruptErr, ctx.Err())
+				}
+				visited[child] = true
+				advanced = true
+				interruptErr = errors.Join(interruptErr, s.interruptChild(ctx, child))
+			}
+			if !advanced {
+				break
+			}
+		}
+	}
+	return interruptErr
+}
+
 func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 	x := cmd.Control
 	if cmd.Kind == "interrupt" && x.Scope == "execution" {
-		s.launchMu.Lock()
-		_, currentTurn := s.native()
-		if x.TurnID != "" && x.TurnID != currentTurn {
-			s.launchMu.Unlock()
-			return errors.New("turn changed")
-		}
-		s.cancelExecution()
-		s.launchMu.Unlock()
+		return s.InterruptExecution(ctx, cmd, nil)
 	}
 	native, turn := s.native()
 	if native == "" {
-		if cmd.Kind == "interrupt" && x.Scope == "execution" {
-			return nil
-		}
 		return errors.New("native thread is not ready")
 	}
 	switch cmd.Kind {
 	case "steer":
 		if turn == "" || x.TurnID != turn {
-			return errors.New("turn changed")
+			return provider.ErrTurnChanged
 		}
 		return s.rpc.call(ctx, "turn/steer", map[string]any{"threadId": native, "expectedTurnId": turn, "input": []map[string]string{{"type": "text", "text": x.Prompt}}}, nil)
 	case "interrupt":
 		if x.TurnID != "" && x.TurnID != turn {
-			return errors.New("turn changed")
+			return provider.ErrTurnChanged
 		}
-
-		var interruptErr error
-		if turn != "" {
-			if e := s.rpc.call(ctx, "turn/interrupt", map[string]string{"threadId": native, "turnId": turn}, nil); e != nil && !s.turnEnded(ctx, native, turn) {
-				interruptErr = fmt.Errorf("native turn interruption failed: %w", e)
-				if x.Scope != "execution" {
-					return interruptErr
-				}
-			}
-		}
-		if x.Scope == "execution" {
-			interruptErr = errors.Join(interruptErr, s.clearGoal(ctx, native), s.stopBackground(ctx, native, false))
-			visited := map[string]bool{}
-			for {
-				advanced := false
-				for _, child := range s.activeChildren() {
-					if visited[child] {
-						continue
-					}
-					if ctx.Err() != nil {
-						return errors.Join(interruptErr, ctx.Err())
-					}
-					visited[child] = true
-					advanced = true
-					interruptErr = errors.Join(interruptErr, s.interruptChild(ctx, child))
-				}
-				if !advanced {
-					break
-				}
-			}
-		}
-		return interruptErr
+		return s.interruptNative(ctx, native, turn, false)
 	case "answer", "approve":
 		s.mu.Lock()
 		r, ok := s.requests[x.QuestionID]

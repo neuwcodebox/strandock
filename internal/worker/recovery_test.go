@@ -552,3 +552,238 @@ func TestPersistedCancellationRecoversBeforeRetiringNativeExecution(t *testing.T
 		})
 	}
 }
+
+func (s *recoverySession) InterruptExecution(ctx context.Context, c protocol.Command, accept func() error) error {
+	if accept != nil {
+		if err := accept(); err != nil {
+			return err
+		}
+	}
+	return s.Control(ctx, c)
+}
+
+func (s shutdownSession) InterruptExecution(ctx context.Context, c protocol.Command, accept func() error) error {
+	if accept != nil {
+		if err := accept(); err != nil {
+			return err
+		}
+	}
+	return s.Control(ctx, c)
+}
+
+func (s cancelledRecoverySession) InterruptExecution(ctx context.Context, c protocol.Command, accept func() error) error {
+	if accept != nil {
+		if err := accept(); err != nil {
+			return err
+		}
+	}
+	return s.Control(ctx, c)
+}
+
+type turnBindingSession struct {
+	turns            chan provider.Run
+	valid            bool
+	commitBeforeLoss bool
+	rejectInPlace    bool
+}
+
+func (s turnBindingSession) Close() error                                    { return nil }
+func (s turnBindingSession) Control(context.Context, protocol.Command) error { return nil }
+func (s turnBindingSession) InterruptExecution(_ context.Context, _ protocol.Command, accept func() error) error {
+	if !s.valid {
+		return provider.ErrTurnChanged
+	}
+	return accept()
+}
+func (s turnBindingSession) Run(_ context.Context, r provider.Run, emit provider.Emit) error {
+	s.turns <- r
+	if r.CancelOnly {
+		if r.Prompt != "" {
+			return errors.New("cancel-only leaked original prompt")
+		}
+		if s.commitBeforeLoss {
+			if r.CancelTurnID != "" {
+				if r.AcceptCancellation == nil {
+					return errors.New("missing conditional acceptance")
+				}
+				if err := r.AcceptCancellation(); err != nil {
+					return err
+				}
+				return provider.ErrSessionLost
+			}
+			if err := emit("thread.background_finished", "turn-A", map[string]bool{"background_active": false}); err != nil {
+				return err
+			}
+			return emit("thread.execution.interrupted", "turn-A", map[string]string{"reason": "verified native stop"})
+		}
+		if r.CancelTurnID != "turn-A" {
+			return errors.New("missing expected turn binding")
+		}
+		if s.rejectInPlace {
+			if r.RejectCancellation == nil {
+				return errors.New("missing stale-stop recovery callback")
+			}
+			prompt, err := r.RejectCancellation()
+			if err != nil || prompt != "original prompt" {
+				return fmt.Errorf("original request recovery: %q %v", prompt, err)
+			}
+			if err := emit("turn.started", "turn-B", nil); err != nil {
+				return err
+			}
+			return emit("thread.execution.completed", "turn-B", map[string]string{"result": "continued on original session"})
+		}
+		return provider.ErrTurnChanged
+	}
+	if r.Prompt != "original prompt" {
+		return errors.New("original recovery prompt lost")
+	}
+	if err := emit("turn.started", "turn-B", nil); err != nil {
+		return err
+	}
+	return emit("thread.execution.completed", "turn-B", map[string]string{"result": "continued existing native turn"})
+}
+
+type turnBindingEngine struct{ session turnBindingSession }
+
+func (e turnBindingEngine) Probe(context.Context) protocol.Provider {
+	return protocol.Provider{Name: "codex", Ready: true}
+}
+func (e turnBindingEngine) Open(context.Context) (provider.Session, error) { return e.session, nil }
+
+func TestRejectedNativeInterruptNeverPersistsCancellation(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Defaults(root)
+	cfg.ID = "worker"
+	db, err := store.Open(filepath.Join(root, "worker.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	th := protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID, ExecutionID: "exec", NativeID: "native", TurnID: "turn-A", State: "running"}
+	w := New(cfg, db, nil, "test", slog.Default())
+	if err := db.Update(ctx, func(tx *store.Tx) error { return tx.Put("local_threads", th.ID, localThread{Thread: th}) }); err != nil {
+		t.Fatal(err)
+	}
+	// The durable Worker state is still A, but the native adapter has B.
+	w.live[th.ID] = &running{cmd: protocol.Command{Thread: th, ExecutionID: th.ExecutionID}, session: turnBindingSession{valid: false}}
+	cmd := protocol.Command{ID: "stop", Kind: "interrupt", Thread: th, ExecutionID: th.ExecutionID, Control: protocol.Control{Scope: "execution", TurnID: "turn-A"}}
+	w.handleControl(ctx, cmd)
+	if err := db.Update(ctx, func(tx *store.Tx) error {
+		requested, _, err := readCancellation(tx, th.ExecutionID)
+		if err != nil {
+			return err
+		}
+		if requested {
+			t.Error("rejected live stop persisted cancellation")
+		}
+		loc := localThread{Thread: th}
+		loc.Thread.TurnID = "turn-B"
+		return tx.Put("local_threads", th.ID, loc)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delete(w.live, th.ID)
+	w.handleControl(ctx, cmd) // stale no-live stop
+	if err := db.Update(ctx, func(tx *store.Tx) error {
+		requested, _, err := readCancellation(tx, th.ExecutionID)
+		if err != nil {
+			return err
+		}
+		if requested {
+			t.Error("rejected no-live stop persisted cancellation")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConditionalCancellationReconcilesTurnBeforeStopOrContinuation(t *testing.T) {
+	for _, variant := range []struct {
+		name              string
+		accepted, inPlace bool
+	}{
+		{"stale fallback", false, false}, {"stale same session", false, true}, {"accepted across loss", true, false},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			accepted := variant.accepted
+			root := t.TempDir()
+			cfg := config.Defaults(root)
+			cfg.ID = "worker"
+			th := protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID, ExecutionID: "exec", Provider: "codex", NativeID: "native", TurnID: "turn-A", State: "running", FilesAvailable: true}
+			dir := filepath.Join(cfg.WorkspaceRoot, th.ID)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			db, err := store.Open(filepath.Join(root, "worker.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := protocol.Command{ID: "work", Kind: "start", Thread: th, ExecutionID: th.ExecutionID, Prompt: "original prompt"}
+			stop := protocol.Command{ID: "stop", Kind: "interrupt", Thread: th, ExecutionID: th.ExecutionID, Control: protocol.Control{Scope: "execution", TurnID: "turn-A"}}
+			if err := db.Update(ctx, func(tx *store.Tx) error {
+				if err := tx.Put("local_threads", th.ID, localThread{Thread: th, Path: dir}); err != nil {
+					return err
+				}
+				if err := persistCancellation(tx, stop, true); err != nil {
+					return err
+				}
+				return tx.Put("commands", cmd.ID, record{Command: cmd, State: "running"})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			runs := make(chan provider.Run, 4)
+			w := New(cfg, db, map[string]provider.Engine{"codex": turnBindingEngine{turnBindingSession{turns: runs, commitBeforeLoss: accepted, rejectInPlace: variant.inPlace}}}, "test", slog.Default())
+			if err := w.reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			w.schedule(ctx)
+			w.wg.Wait()
+			wantRuns := 2
+			if variant.inPlace {
+				wantRuns = 1
+			}
+			if len(runs) != wantRuns {
+				t.Fatalf("wanted %d native recovery runs, got %d", wantRuns, len(runs))
+			}
+			first := <-runs
+			if !first.CancelOnly || first.CancelTurnID != "turn-A" || first.Prompt != "" {
+				t.Fatalf("first recovery lacks exact stop precondition %+v", first)
+			}
+			if !variant.inPlace {
+				second := <-runs
+				if accepted {
+					if !second.CancelOnly || second.CancelTurnID != "" || second.Prompt != "" {
+						t.Fatalf("accepted stop lost durable scope %+v", second)
+					}
+				} else if second.CancelOnly || second.Prompt != "original prompt" {
+					t.Fatalf("stale stop cancelled original task %+v", second)
+				}
+			}
+			var loc localThread
+			if err := db.Update(ctx, func(tx *store.Tx) error {
+				requested, expected, err := readCancellation(tx, th.ExecutionID)
+				if err != nil {
+					return err
+				}
+				if requested != accepted || expected != "" {
+					t.Errorf("incorrect durable marker: %v %q", requested, expected)
+				}
+				return tx.Get("local_threads", th.ID, &loc)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			want := "completed"
+			if accepted {
+				want = "interrupted"
+			}
+			if loc.Thread.State != want {
+				t.Fatalf("got state %s want %s", loc.Thread.State, want)
+			}
+		})
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 	"sync"
 
 	"github.com/neuwcodebox/strandock/internal/protocol"
@@ -97,6 +98,9 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		}
 	}
 	if r.Recovery {
+		if strings.TrimSpace(r.Prompt) == "" {
+			return errors.New("original recovery request unavailable; native continuation not authorized")
+		}
 		r.Prompt = "Recover the previous authorized task. Inspect existing state and avoid duplicating side effects. Continue safe remaining work, or report a genuine blocker. Original request:\n" + r.Prompt
 	}
 	turn := r.Thread.ExecutionID
@@ -179,18 +183,35 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	}
 	return nil
 }
+func (s *session) InterruptExecution(ctx context.Context, c protocol.Command, accept func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c.Control.TurnID != "" && (!s.started || c.Control.TurnID != s.turnID) {
+		return provider.ErrTurnChanged
+	}
+	if accept != nil {
+		if err := accept(); err != nil {
+			return err
+		}
+	}
+	if !s.started {
+		s.cancelledBeforeStart = true
+		return nil
+	}
+	return json.NewEncoder(s.in).Encode(map[string]any{"type": "interrupt", "scope": "execution"})
+}
+
 func (s *session) Control(ctx context.Context, c protocol.Command) error {
+	if c.Kind == "interrupt" && c.Control.Scope == "execution" {
+		return s.InterruptExecution(ctx, c, nil)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.started {
-		if c.Kind == "interrupt" && c.Control.Scope == "execution" && c.Control.TurnID == "" {
-			s.cancelledBeforeStart = true
-			return nil
-		}
 		return errors.New("native session is not ready")
 	}
 	if c.Control.TurnID != "" && c.Control.TurnID != s.turnID {
-		return errors.New("turn changed")
+		return provider.ErrTurnChanged
 	}
 	var message map[string]any
 	switch c.Kind {

@@ -428,3 +428,12 @@ func TestWorkerReconnectAfterServerStop(t *testing.T) {
 		return call(t, ctx, base, clientToken, "GET", "/v1/threads/"+ret.ThreadID, nil, &v) == 200 && v.Thread.State == "completed"
 	})
 }
+
+func (f *fakeSession) InterruptExecution(ctx context.Context, c protocol.Command, accept func() error) error {
+	if accept != nil {
+		if err := accept(); err != nil {
+			return err
+		}
+	}
+	return f.Control(ctx, c)
+}
