@@ -927,18 +927,8 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 			th.Reason = v.Reason
 		}
 		if v.Question != nil && (state == "waiting_input" || state == "waiting_approval") {
-			v.Question.ExecutionID = e.ExecutionID
-			v.Question.TurnID = e.TurnID
-			if state == "waiting_approval" || protocol.OperatorQuestionMethod(v.Question.Method) {
-				v.Question.Kind = "approval"
-				th.State = "waiting_approval"
-				ex.State = "waiting_approval"
-				if err := t.Put("executions", ex.ID, ex); err != nil {
-					return err
-				}
-			} else {
-				v.Question.Kind = "question"
-			}
+			// Ingestion already bound and classified the question using
+			// the same protocol normalization as the Worker.
 			questions, err := protocol.AddPendingQuestion(th.Questions, *v.Question)
 			if err != nil {
 				return problem("invalid", err.Error())

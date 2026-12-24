@@ -67,13 +67,7 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 			}
 		}
 		if event.Type == "thread.input_required" || event.Type == "thread.approval_required" {
-			var v struct {
-				Question *protocol.Question `json:"question"`
-			}
-			if len(event.Data) > protocol.MaxQuestionBytes+1024 || json.Unmarshal(event.Data, &v) != nil || v.Question == nil {
-				return false, problem("invalid", "invalid provider question event")
-			}
-			if _, err := protocol.AddPendingQuestion(nil, *v.Question); err != nil {
+			if _, err := protocol.NormalizeQuestionEvent(&event); err != nil {
 				return false, problem("invalid", err.Error())
 			}
 		}

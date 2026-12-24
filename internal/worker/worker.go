@@ -524,6 +524,15 @@ func (w *Worker) done(ctx context.Context, id string) {
 }
 func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 	ev := protocol.NewEvent(w.cfg.ID, cmd.Thread.ID, cmd.ExecutionID, turn, kind, data)
+	var question protocol.Question
+	if kind == "thread.input_required" || kind == "thread.approval_required" {
+		var err error
+		question, err = protocol.NormalizeQuestionEvent(&ev)
+		if err != nil {
+			return err
+		}
+		kind = ev.Type
+	}
 	if len(ev.Data) > 3<<20 {
 		return errors.New("provider event exceeds safe transport size")
 	}
@@ -547,12 +556,15 @@ func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 			return e
 		}
 		var loc localThread
-		if t.Get("local_threads", cmd.Thread.ID, &loc) == nil && loc.Thread.ExecutionID == cmd.ExecutionID {
+		lookupErr := t.Get("local_threads", cmd.Thread.ID, &loc)
+		if question.ID != "" && (lookupErr != nil || loc.Thread.ExecutionID != cmd.ExecutionID) {
+			return errors.New("provider question does not belong to the current local execution")
+		}
+		if lookupErr == nil && loc.Thread.ExecutionID == cmd.ExecutionID {
 			var request struct {
-				Question   *protocol.Question `json:"question"`
-				QuestionID string             `json:"question_id"`
+				QuestionID string `json:"question_id"`
 			}
-			if kind == "thread.input_required" || kind == "thread.approval_required" || kind == "thread.request_resolved" {
+			if kind == "thread.request_resolved" {
 				if err := json.Unmarshal(ev.Data, &request); err != nil {
 					return err
 				}
@@ -569,10 +581,7 @@ func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 				loc.Thread.State = strings.TrimPrefix(kind, "thread.execution.")
 				loc.Thread.Questions = nil
 			case "thread.input_required", "thread.approval_required":
-				if request.Question == nil {
-					return errors.New("provider question missing")
-				}
-				qs, err := protocol.AddPendingQuestion(loc.Thread.Questions, *request.Question)
+				qs, err := protocol.AddPendingQuestion(loc.Thread.Questions, question)
 				if err != nil {
 					return err
 				}
@@ -590,6 +599,9 @@ func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 					}
 				}
 				loc.Thread.Questions = qs
+				if len(qs) == 0 && (loc.Thread.State == "waiting_input" || loc.Thread.State == "waiting_approval") {
+					loc.Thread.State = "running"
+				}
 			case "thread.background_active":
 				loc.Thread.Background = true
 			case "thread.background_finished":

@@ -427,3 +427,47 @@ func TestServerRejectsDocumentedPlaceholderCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestQuestionNormalizationMatchesMaterializedLimit(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	cred := registeredWorker(t, c, ctx, "worker")
+	poll := func(events ...protocol.Event) (protocol.Reply, error) {
+		now = now.Add(time.Second)
+		return c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}, Events: events})
+	}
+	if _, err := poll(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "test", RequestID: "request"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := protocol.ID()
+	q := protocol.Question{ID: "q", Kind: "approval", Method: "AskUserQuestion", ExecutionID: r.ExecutionID, TurnID: turn, Params: json.RawMessage(`""`)}
+	raw, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Params = json.RawMessage(`"` + strings.Repeat("x", protocol.MaxQuestionBytes-len(raw)) + `"`)
+	q.ExecutionID, q.TurnID, q.Kind = "", "", "question"
+	ev := protocol.NewEvent(cred.ID, r.ThreadID, r.ExecutionID, turn, "thread.input_required", map[string]any{"question": q})
+	// The final normalized question is exactly the limit, including kind
+	// and both IDs. Local and central limits use the same representation.
+	normalized, err := protocol.NormalizeQuestionEvent(&ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(normalized)
+	if err != nil || len(b) != protocol.MaxQuestionBytes {
+		t.Fatalf("boundary fixture %d %v", len(b), err)
+	}
+	if rep, err := poll(ev); err != nil || len(rep.EventAcks) != 1 {
+		t.Fatalf("valid boundary question poisoned poll: %+v %v", rep, err)
+	}
+	view, err := c.read(ctx, r.ThreadID, r.ExecutionID, 0, 100)
+	if err != nil || view.Thread.State != "waiting_approval" || len(view.Thread.Questions) != 1 || view.Thread.Questions[0].ExecutionID != r.ExecutionID {
+		t.Fatalf("invalid question materialization: %v", err)
+	}
+}

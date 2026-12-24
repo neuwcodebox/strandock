@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -199,5 +200,67 @@ func TestRestartDoesNotReadArtifactAgainWhenResponseIsDurable(t *testing.T) {
 	}
 	if len(p.Events) != 1 || p.Events[0].Type != "thread.artifact_ready" {
 		t.Fatalf("artifact response replayed: %+v", p.Events)
+	}
+}
+
+func TestQuestionQuotaUsesAuthoritativeIdentityBeforeJournaling(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults(t.TempDir())
+	cfg.ID = "worker"
+	db, err := store.Open(filepath.Join(cfg.WorkspaceRoot, "..", "worker.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := New(cfg, db, nil, "test", slog.Default())
+	th := protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID, ExecutionID: protocol.ID(), TurnID: protocol.ID(), State: "running"}
+	cmd := protocol.Command{Thread: th, ExecutionID: th.ExecutionID, ID: "run", Kind: "start"}
+	if err := db.Update(ctx, func(tx *store.Tx) error { return tx.Put("local_threads", th.ID, localThread{Thread: th}) }); err != nil {
+		t.Fatal(err)
+	}
+	q := protocol.Question{ID: "near-limit", Kind: "question", Method: "fixture", Params: json.RawMessage(`""`)}
+	raw, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Params = json.RawMessage(`"` + strings.Repeat("x", protocol.MaxQuestionBytes-len(raw)-16) + `"`)
+	if _, err := protocol.AddPendingQuestion(nil, q); err != nil {
+		t.Fatalf("fixture was already oversized before final identities: %v", err)
+	}
+	if err := w.emit(cmd, "thread.input_required", th.TurnID, map[string]any{"question": q}); err == nil {
+		t.Fatal("event exceeded normalized limit but was accepted")
+	}
+	p, err := w.poll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Events) != 0 {
+		t.Fatalf("oversized event poisoned journal: %d", len(p.Events))
+	}
+	q = protocol.Question{ID: "valid", ExecutionID: "spoofed-execution", TurnID: "spoofed-turn", ReviewURL: "https://invalid.example", Kind: "question", Method: "AskUserQuestion", Params: json.RawMessage(`{}`)}
+	if err := w.emit(cmd, "thread.input_required", th.TurnID, map[string]any{"question": q}); err != nil {
+		t.Fatal(err)
+	}
+	p, err = w.poll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Events) != 1 || p.Events[0].Type != "thread.approval_required" {
+		t.Fatalf("normalized question event: %+v", p.Events)
+	}
+	ev := p.Events[0]
+	canonical, err := protocol.NormalizeQuestionEvent(&ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if canonical.ExecutionID != th.ExecutionID || canonical.TurnID != th.TurnID || canonical.Kind != "approval" || canonical.ReviewURL != "" {
+		t.Fatalf("non-authoritative question: %+v", canonical)
+	}
+	var loc localThread
+	if err := db.Update(ctx, func(tx *store.Tx) error { return tx.Get("local_threads", th.ID, &loc) }); err != nil {
+		t.Fatal(err)
+	}
+	if loc.Thread.State != "waiting_approval" || len(loc.Thread.Questions) != 1 || loc.Thread.Questions[0].ExecutionID != th.ExecutionID {
+		t.Fatalf("inconsistent local question: %+v", loc.Thread)
 	}
 }

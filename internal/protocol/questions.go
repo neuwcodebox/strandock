@@ -126,6 +126,40 @@ const (
 	MaxPendingQuestionBytes = 256 << 10
 )
 
+// NormalizeQuestionEvent binds a pending request to the authoritative event
+// identities before either the Worker or Server validates its size. Provider
+// text must not supply an execution identity, approval classification, or URL.
+func NormalizeQuestionEvent(event *Event) (Question, error) {
+	var payload struct {
+		Question *Question `json:"question"`
+	}
+	if event.Type != "thread.input_required" && event.Type != "thread.approval_required" {
+		return Question{}, errors.New("not a provider question event")
+	}
+	if len(event.Data) > MaxQuestionBytes+1024 || json.Unmarshal(event.Data, &payload) != nil || payload.Question == nil {
+		return Question{}, errors.New("invalid provider question event")
+	}
+	q := *payload.Question
+	q.ExecutionID = event.ExecutionID
+	q.TurnID = event.TurnID
+	q.ReviewURL = ""
+	q.Kind = "question"
+	if event.Type == "thread.approval_required" || OperatorQuestionMethod(q.Method) {
+		q.Kind = "approval"
+		event.Type = "thread.approval_required"
+	}
+	if _, err := AddPendingQuestion(nil, q); err != nil {
+		return Question{}, err
+	}
+	payload.Question = &q
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return Question{}, err
+	}
+	event.Data = encoded
+	return q, nil
+}
+
 // AddPendingQuestion bounds the materialized pending-request set (server and Worker).
 func AddPendingQuestion(existing []Question, q Question) ([]Question, error) {
 	if q.ID == "" || len(q.ID) > 128 || len(q.Method) > 256 || !json.Valid(q.Params) {
