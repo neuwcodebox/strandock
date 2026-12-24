@@ -1,0 +1,143 @@
+// Package store implements a small transactional SQLite document store and ordered event journal.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	_ "modernc.org/sqlite"
+)
+
+var ErrNotFound = errors.New("not found")
+
+type DB struct{ db *sql.DB }
+type Tx struct{ tx *sql.Tx }
+
+func Open(path string) (*DB, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
+ CREATE TABLE IF NOT EXISTS objects(kind TEXT NOT NULL,id TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(kind,id));
+ CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,thread_id TEXT NOT NULL,data BLOB NOT NULL);
+ CREATE INDEX IF NOT EXISTS event_thread_cursor ON events(thread_id,cursor);`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	_ = os.Chmod(path, 0600)
+	return &DB{db}, nil
+}
+func (d *DB) Close() error { return d.db.Close() }
+func (d *DB) Update(ctx context.Context, f func(*Tx) error) error {
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = f(&Tx{tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func (t *Tx) Get(kind, id string, v any) error {
+	var b []byte
+	err := t.tx.QueryRow("SELECT data FROM objects WHERE kind=? AND id=?", kind, id).Scan(&b)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+func (t *Tx) Put(kind, id string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = t.tx.Exec("INSERT INTO objects(kind,id,data) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", kind, id, b)
+	return err
+}
+func (t *Tx) Delete(kind, id string) error {
+	_, err := t.tx.Exec("DELETE FROM objects WHERE kind=? AND id=?", kind, id)
+	return err
+}
+func List[T any](t *Tx, kind string) ([]T, error) {
+	rows, err := t.tx.Query("SELECT data FROM objects WHERE kind=? ORDER BY id", kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]T, 0)
+	for rows.Next() {
+		var b []byte
+		var v T
+		if err := rows.Scan(&b); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(b, &v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+func (t *Tx) Append(e protocol.Event) (bool, error) {
+	b, err := json.Marshal(e)
+	if err != nil {
+		return false, err
+	}
+	res, err := t.tx.Exec("INSERT OR IGNORE INTO events(id,thread_id,data) VALUES(?,?,?)", e.ID, e.ThreadID, b)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+func (t *Tx) Events(thread string, after int64, limit int) ([]protocol.Event, error) {
+	if limit < 1 || limit > 500 {
+		limit = 100
+	}
+	rows, err := t.tx.Query("SELECT cursor,data FROM events WHERE cursor>? AND (?='' OR thread_id=?) ORDER BY cursor LIMIT ?", after, thread, thread, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out = []protocol.Event{}
+	for rows.Next() {
+		var b []byte
+		var n int64
+		var e protocol.Event
+		if err = rows.Scan(&n, &b); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(b, &e); err != nil {
+			return nil, err
+		}
+		e.Cursor = n
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+func (t *Tx) AckEvents(ids []string) error {
+	for _, id := range ids {
+		if _, err := t.tx.Exec("DELETE FROM events WHERE id=?", id); err != nil {
+			return fmt.Errorf("ack event %s: %w", id, err)
+		}
+	}
+	return nil
+}

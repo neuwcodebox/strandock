@@ -1,0 +1,339 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/store"
+)
+
+type HTTPConfig struct {
+	AdminToken, ClientToken, DraftToken, PublicURL string
+	Release                                        func(protocol.Worker) *protocol.Release
+}
+type HTTP struct {
+	core *Core
+	cfg  HTTPConfig
+	log  *slog.Logger
+}
+
+func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
+	if len(cfg.AdminToken) < 32 || len(cfg.ClientToken) < 32 || len(cfg.DraftToken) < 32 || same(cfg.AdminToken, cfg.ClientToken) || same(cfg.AdminToken, cfg.DraftToken) || same(cfg.DraftToken, cfg.ClientToken) {
+		return nil, errors.New("three distinct credentials of at least 32 bytes required")
+	}
+	u, e := url.Parse(cfg.PublicURL)
+	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"))) {
+		return nil, errors.New("public URL must be HTTPS or loopback HTTP")
+	}
+	h := &HTTP{c, cfg, log}
+	direct, draft := h.mcp(false), h.mcp(true)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { jsonOut(w, 200, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("GET /readyz", h.ready)
+	mux.HandleFunc("POST /v1/register", h.register)
+	mux.HandleFunc("GET /v1/worker/connect", h.connect)
+	mux.HandleFunc("POST /v1/admin/codes", h.only("admin", h.code))
+	mux.HandleFunc("POST /v1/admin/revoke", h.only("admin", h.revoke))
+	mux.HandleFunc("POST /v1/admin/hooks", h.only("admin", h.hook))
+	mux.HandleFunc("GET /v1/admin/deliveries", h.only("admin", h.deliveries))
+	mux.HandleFunc("GET /v1/workers", h.only("read", h.workers))
+	mux.HandleFunc("GET /v1/threads", h.only("read", h.threads))
+	mux.HandleFunc("POST /v1/threads", h.only("execute", h.start))
+	mux.HandleFunc("GET /v1/threads/{id}", h.only("read", h.read))
+	mux.HandleFunc("POST /v1/threads/{id}/resume", h.only("execute", h.resume))
+	mux.HandleFunc("POST /v1/threads/{id}/steer", h.only("execute", h.control("steer")))
+	mux.HandleFunc("POST /v1/threads/{id}/interrupt", h.only("execute", h.control("interrupt")))
+	mux.HandleFunc("POST /v1/threads/{id}/answer", h.only("execute", h.control("answer")))
+	mux.HandleFunc("POST /v1/threads/{id}/approve", h.only("admin", h.control("approve")))
+	mux.HandleFunc("POST /v1/drafts", h.only("read", h.createDraft))
+	mux.HandleFunc("GET /v1/drafts/{id}", h.only("read", h.getDraft))
+	mux.HandleFunc("POST /v1/drafts/{id}/execute", h.only("admin", h.executeDraft))
+	mux.HandleFunc("GET /approve/{id}", h.approvalPage)
+	mux.HandleFunc("POST /approve/{id}", h.approvalSubmit)
+	mux.Handle("/mcp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch h.role(r) {
+		case "admin", "client":
+			direct.ServeHTTP(w, r)
+		case "draft":
+			draft.ServeHTTP(w, r)
+		default:
+			jsonOut(w, 401, Problem{"unauthorized", "authentication required"})
+		}
+	}))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if e := recover(); e != nil {
+				h.log.Error("request panic", "path", r.URL.Path)
+				jsonOut(w, 500, Problem{"internal", "request failed"})
+			}
+		}()
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		mux.ServeHTTP(w, r)
+	}), nil
+}
+func (h *HTTP) role(r *http.Request) string {
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	switch {
+	case same(tok, h.cfg.AdminToken):
+		return "admin"
+	case same(tok, h.cfg.ClientToken):
+		return "client"
+	case same(tok, h.cfg.DraftToken):
+		return "draft"
+	}
+	return ""
+}
+func (h *HTTP) only(mode string, handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		role := h.role(r)
+		if role == "" {
+			jsonOut(w, 401, Problem{"unauthorized", "authentication required"})
+			return
+		}
+		if mode == "admin" && role != "admin" || mode == "execute" && role == "draft" {
+			jsonOut(w, 403, Problem{"forbidden", "operation not authorized for this credential"})
+			return
+		}
+		handler(w, r)
+	}
+}
+func jsonOut(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func reply(w http.ResponseWriter, v any, e error) {
+	if e == nil {
+		jsonOut(w, 200, v)
+		return
+	}
+	var p *Problem
+	if errors.As(e, &p) {
+		status := 400
+		switch p.Code {
+		case "unauthorized":
+			status = 401
+		case "forbidden":
+			status = 403
+		case "not_found":
+			status = 404
+		case "conflict", "offline", "unavailable", "expired", "files_missing":
+			status = 409
+		}
+		jsonOut(w, status, p)
+		return
+	}
+	if errors.Is(e, store.ErrNotFound) {
+		jsonOut(w, 404, Problem{"not_found", "not found"})
+		return
+	}
+	jsonOut(w, 500, Problem{"internal", "internal service error"})
+}
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, protocol.MaxMessage)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if e := dec.Decode(v); e != nil {
+		reply(w, nil, problem("invalid", "invalid JSON request"))
+		return false
+	}
+	var extra any
+	if e := dec.Decode(&extra); !errors.Is(e, io.EOF) {
+		reply(w, nil, problem("invalid", "trailing request data"))
+		return false
+	}
+	return true
+}
+func (h *HTTP) ready(w http.ResponseWriter, r *http.Request) {
+	if e := h.core.db.Update(r.Context(), func(*store.Tx) error { return nil }); e != nil {
+		jsonOut(w, 503, Problem{"unavailable", "storage unavailable"})
+		return
+	}
+	jsonOut(w, 200, map[string]string{"status": "ready"})
+}
+func (h *HTTP) register(w http.ResponseWriter, r *http.Request) {
+	var x protocol.Registration
+	if !decode(w, r, &x) {
+		return
+	}
+	v, e := h.core.Register(r.Context(), x)
+	reply(w, v, e)
+}
+func (h *HTTP) code(w http.ResponseWriter, r *http.Request) {
+	v, e := h.core.issueCode(r.Context())
+	reply(w, map[string]string{"code": v}, e)
+}
+func (h *HTTP) revoke(w http.ResponseWriter, r *http.Request) {
+	var x struct {
+		ID string `json:"id"`
+	}
+	if !decode(w, r, &x) {
+		return
+	}
+	reply(w, map[string]bool{"revoked": true}, h.core.revoke(r.Context(), x.ID))
+}
+func (h *HTTP) hook(w http.ResponseWriter, r *http.Request) {
+	var x Hook
+	if !decode(w, r, &x) {
+		return
+	}
+	reply(w, map[string]string{"id": x.ID}, h.core.saveHook(r.Context(), x))
+}
+func (h *HTTP) deliveries(w http.ResponseWriter, r *http.Request) {
+	v, e := h.core.deliveryStatus(r.Context(), r.URL.Query().Get("thread_id"))
+	reply(w, v, e)
+}
+func (h *HTTP) workers(w http.ResponseWriter, r *http.Request) {
+	v, e := h.core.workers(r.Context())
+	reply(w, v, e)
+}
+func (h *HTTP) threads(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	x := ListFilter{WorkerID: q.Get("worker_id"), Status: q.Get("status"), Query: q.Get("query"), After: q.Get("after")}
+	v, e := h.core.threads(r.Context(), x)
+	reply(w, v, e)
+}
+func (h *HTTP) start(w http.ResponseWriter, r *http.Request) {
+	var x protocol.Start
+	if !decode(w, r, &x) {
+		return
+	}
+	v, e := h.core.Start(r.Context(), x)
+	reply(w, v, e)
+}
+func (h *HTTP) read(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var after int64
+	var limit int
+	fmt.Sscan(q.Get("after"), &after)
+	fmt.Sscan(q.Get("limit"), &limit)
+	v, e := h.core.read(r.Context(), r.PathValue("id"), q.Get("execution_id"), after, limit)
+	reply(w, v, e)
+}
+func (h *HTTP) resume(w http.ResponseWriter, r *http.Request) {
+	var x protocol.Control
+	if !decode(w, r, &x) {
+		return
+	}
+	x.ThreadID = r.PathValue("id")
+	v, e := h.core.Resume(r.Context(), x)
+	reply(w, v, e)
+}
+func (h *HTTP) control(kind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var x protocol.Control
+		if !decode(w, r, &x) {
+			return
+		}
+		x.ThreadID = r.PathValue("id")
+		reply(w, map[string]bool{"accepted": true}, h.core.Control(r.Context(), kind, x, h.role(r) == "admin"))
+	}
+}
+func (h *HTTP) createDraft(w http.ResponseWriter, r *http.Request) {
+	var x Draft
+	if !decode(w, r, &x) {
+		return
+	}
+	v, e := h.core.createDraft(r.Context(), x)
+	reply(w, map[string]any{"draft": v, "review_url": h.cfg.PublicURL + "/approve/" + v.ID}, e)
+}
+func (h *HTTP) getDraft(w http.ResponseWriter, r *http.Request) {
+	v, e := h.core.draft(r.Context(), r.PathValue("id"), false)
+	reply(w, v, e)
+}
+func (h *HTTP) executeDraft(w http.ResponseWriter, r *http.Request) {
+	v, e := h.core.draft(r.Context(), r.PathValue("id"), true)
+	reply(w, v, e)
+}
+
+var approvalTemplate = template.Must(template.New("draft").Parse(`<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Strandock approval</title><body><h1>Review execution</h1><p>{{.ID}}</p><pre style="white-space:pre-wrap">{{.Details}}</pre><form method="post"><label>Operator access token <input name="token" type="password" required autocomplete="off"></label><button type="submit">Approve and execute</button></form></body></html>`))
+
+func (h *HTTP) approvalPage(w http.ResponseWriter, r *http.Request) {
+	// Token is never put into a URL or cookie. The initial page deliberately exposes no draft content.
+	// An operator authenticates using a Bearer header (CLI) or POST to review before any execution.
+	if h.role(r) != "admin" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
+		_ = template.Must(template.New("login").Parse(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Strandock</h1><form method="post"><input type="password" name="token" placeholder="Operator access token" required><button name="action" value="review">Review draft</button></form>`)).Execute(w, nil)
+		return
+	}
+	h.renderReview(w, r)
+}
+func (h *HTTP) renderReview(w http.ResponseWriter, r *http.Request) {
+	d, e := h.core.draft(r.Context(), r.PathValue("id"), false)
+	if e != nil {
+		reply(w, nil, e)
+		return
+	}
+	b, _ := json.MarshalIndent(d, "", "  ")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'")
+	_ = approvalTemplate.Execute(w, map[string]string{"ID": d.ID, "Details": string(b)})
+}
+func (h *HTTP) approvalSubmit(w http.ResponseWriter, r *http.Request) {
+	if origin := r.Header.Get("Origin"); origin != "" && strings.TrimSuffix(origin, "/") != strings.TrimSuffix(h.cfg.PublicURL, "/") {
+		reply(w, nil, problem("forbidden", "origin mismatch"))
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if e := r.ParseForm(); e != nil || !same(r.PostForm.Get("token"), h.cfg.AdminToken) {
+		reply(w, nil, problem("unauthorized", "operator token required"))
+		return
+	}
+	if r.PostForm.Get("action") == "review" {
+		h.renderReview(w, r)
+		return
+	}
+	v, e := h.core.draft(r.Context(), r.PathValue("id"), true)
+	reply(w, v, e)
+}
+func (h *HTTP) connect(w http.ResponseWriter, r *http.Request) {
+	id := r.Header.Get("X-Worker-ID")
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if e := h.core.AuthenticateWorker(r.Context(), id, token); e != nil {
+		reply(w, nil, e)
+		return
+	}
+	conn, e := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+	if e != nil {
+		return
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(protocol.MaxMessage)
+	for {
+		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		var p protocol.Poll
+		e = wsjson.Read(ctx, conn, &p)
+		if e != nil {
+			cancel()
+			return
+		}
+		v, e := h.core.Poll(ctx, id, token, p)
+		if e != nil {
+			cancel()
+			_ = conn.Close(websocket.StatusPolicyViolation, "poll rejected")
+			return
+		}
+		if h.cfg.Release != nil {
+			v.Release = h.cfg.Release(p.Worker)
+		}
+		e = wsjson.Write(ctx, conn, v)
+		cancel()
+		if e != nil {
+			return
+		}
+	}
+}

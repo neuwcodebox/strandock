@@ -1,0 +1,261 @@
+package server_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/neuwcodebox/strandock/internal/config"
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/provider"
+	"github.com/neuwcodebox/strandock/internal/server"
+	"github.com/neuwcodebox/strandock/internal/store"
+	"github.com/neuwcodebox/strandock/internal/worker"
+)
+
+const admin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const clientToken = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const draftToken = "cccccccccccccccccccccccccccccccccccccccc"
+
+type fake struct{}
+
+func (fake) Probe(context.Context) protocol.Provider {
+	return protocol.Provider{Name: "codex", Ready: true, DefaultModel: "example", Models: []protocol.Model{{ID: "example", Efforts: []string{"medium", "high"}}}, Capabilities: []string{"resume", "questions"}}
+}
+func (fake) Open(context.Context) (provider.Session, error) {
+	return &fakeSession{answers: make(chan struct{}, 1)}, nil
+}
+
+type fakeSession struct {
+	answers chan struct{}
+	once    sync.Once
+}
+
+func (f *fakeSession) Close() error { return nil }
+func (f *fakeSession) Control(_ context.Context, c protocol.Command) error {
+	if c.Kind == "answer" {
+		f.once.Do(func() { f.answers <- struct{}{} })
+	}
+	return nil
+}
+func (f *fakeSession) Run(ctx context.Context, r provider.Run, emit provider.Emit) error {
+	native := r.Thread.NativeID
+	if native == "" {
+		native = "fake-" + r.Thread.ID
+	}
+	if e := emit("thread.execution.started", "", map[string]string{"native_id": native, "model": "example", "effort": "medium"}); e != nil {
+		return e
+	}
+	if e := emit("turn.started", "turn-"+r.Thread.ExecutionID, nil); e != nil {
+		return e
+	}
+	path := filepath.Join(r.Dir, "result.txt")
+	if strings.Contains(r.Prompt, "question") {
+		q := protocol.Question{ID: "question1", Kind: "question", TurnID: "turn-" + r.Thread.ExecutionID, Method: "test", Params: json.RawMessage(`{"question":"Continue?"}`)}
+		if e := emit("thread.input_required", q.TurnID, map[string]any{"question": q}); e != nil {
+			return e
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-f.answers:
+		}
+		if e := emit("thread.request_resolved", q.TurnID, map[string]string{"question_id": q.ID}); e != nil {
+			return e
+		}
+	}
+	b, _ := os.ReadFile(path)
+	if e := os.WriteFile(path, append(b, []byte(r.Prompt+"\n")...), 0600); e != nil {
+		return e
+	}
+	return emit("thread.execution.completed", "turn-"+r.Thread.ExecutionID, map[string]string{"result": "verified file written"})
+}
+
+type bearerTransport struct{ token string }
+
+func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+b.token)
+	return http.DefaultTransport.RoundTrip(r)
+}
+func call(t *testing.T, ctx context.Context, u, token, method, path string, v, out any) int {
+	t.Helper()
+	b, _ := json.Marshal(v)
+	req, e := http.NewRequestWithContext(ctx, method, u+path, strings.NewReader(string(b)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, e := http.DefaultClient.Do(req)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer resp.Body.Close()
+	body, e := io.ReadAll(resp.Body)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if out != nil {
+		if e = json.Unmarshal(body, out); e != nil {
+			t.Fatalf("bad JSON %s", body)
+		}
+	}
+	return resp.StatusCode
+}
+func until(t *testing.T, ctx context.Context, f func() bool) {
+	t.Helper()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if f() {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("condition not met:", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+func TestRemoteThreadLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	db, e := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	h, e := server.NewHTTP(server.NewCore(db), server.HTTPConfig{AdminToken: admin, ClientToken: clientToken, DraftToken: draftToken, PublicURL: "http://localhost:8080"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	var code map[string]string
+	if status := call(t, ctx, srv.URL, admin, "POST", "/v1/admin/codes", nil, &code); status != 200 {
+		t.Fatal(status)
+	}
+	dir := t.TempDir()
+	cfg := config.Defaults(dir)
+	cfg.Server = srv.URL
+	cfg.Name = "test-linux"
+	cfg.Description = "integration worker"
+	cfg, e = worker.Register(ctx, cfg, code["code"])
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = worker.Register(ctx, cfg, code["code"]); e == nil {
+		t.Fatal("registration code reused")
+	}
+	wdb, e := store.Open(filepath.Join(dir, "worker.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	wctx, wcancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.New(cfg, wdb, map[string]provider.Engine{"codex": fake{}}, "test", slog.New(slog.NewTextHandler(io.Discard, nil))).Run(wctx)
+	}()
+	defer func() { wcancel(); <-done; wdb.Close() }()
+	until(t, ctx, func() bool {
+		var ws []protocol.Worker
+		return call(t, ctx, srv.URL, clientToken, "GET", "/v1/workers", nil, &ws) == 200 && len(ws) == 1 && ws[0].Online && len(ws[0].Providers) > 0 && ws[0].Providers[0].Ready
+	})
+	// Exercise the official MCP client rather than merely direct function calls.
+	mc := mcp.NewClient(&mcp.Implementation{Name: "integration", Version: "1"}, nil)
+	sess, e := mc.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{clientToken}}}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ls, e := sess.ListTools(ctx, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	found := false
+	for _, x := range ls.Tools {
+		if x.Name == "start_thread" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing start tool")
+	}
+	arg := map[string]any{"worker_id": cfg.ID, "provider": "codex", "prompt": "question please", "request_id": "first"}
+	result, e := sess.CallTool(ctx, &mcp.CallToolParams{Name: "start_thread", Arguments: arg})
+	if e != nil || result.IsError {
+		t.Fatalf("MCP result %+v %v", result, e)
+	}
+	_ = sess.Close()
+	// The same request returns the identical durable ID, even if the original client has disconnected.
+	x := protocol.Start{WorkerID: cfg.ID, Provider: "codex", Prompt: "question please", RequestID: "first"}
+	var ret server.StartResult
+	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads", x, &ret); status != 200 {
+		t.Fatal(status)
+	}
+	if ret.ThreadID == "" {
+		t.Fatal("empty thread")
+	}
+	var view server.ThreadView
+	get := func() bool {
+		return call(t, ctx, srv.URL, clientToken, "GET", "/v1/threads/"+ret.ThreadID, nil, &view) == 200
+	}
+	until(t, ctx, func() bool { return get() && view.Thread.State == "waiting_input" && len(view.Thread.Questions) == 1 })
+	// A draft-only credential cannot directly launch work.
+	if status := call(t, ctx, srv.URL, draftToken, "POST", "/v1/threads", x, nil); status != 403 {
+		t.Fatal(status)
+	}
+	var d struct{ Draft server.Draft }
+	draft := server.Draft{Start: &protocol.Start{WorkerID: cfg.ID, Provider: "codex", Prompt: "parallel", RequestID: "draft-job"}}
+	if status := call(t, ctx, srv.URL, draftToken, "POST", "/v1/drafts", draft, &d); status != 200 {
+		t.Fatal(status)
+	}
+	if d.Draft.ExecutionID != "" {
+		t.Fatal("draft executed")
+	}
+	if status := call(t, ctx, srv.URL, draftToken, "POST", "/v1/drafts/"+d.Draft.ID+"/execute", nil, nil); status != 403 {
+		t.Fatal(status)
+	}
+	var approved server.Draft
+	if status := call(t, ctx, srv.URL, admin, "POST", "/v1/drafts/"+d.Draft.ID+"/execute", nil, &approved); status != 200 {
+		t.Fatal(status)
+	}
+	until(t, ctx, func() bool {
+		var v server.ThreadView
+		return call(t, ctx, srv.URL, clientToken, "GET", "/v1/threads/"+approved.ThreadID, nil, &v) == 200 && v.Thread.State == "completed"
+	})
+	if !get() || view.Thread.State != "waiting_input" {
+		t.Fatal("parallel execution affected pending question")
+	}
+	answer := protocol.Control{RequestID: "answer1", ExecutionID: ret.ExecutionID, TurnID: view.Thread.TurnID, QuestionID: "question1", Answer: json.RawMessage(`{"answers":{"q":{"answers":["yes"]}}}`)}
+	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads/"+ret.ThreadID+"/answer", answer, nil); status != 200 {
+		t.Fatal(status)
+	}
+	until(t, ctx, func() bool { return get() && view.Thread.State == "completed" })
+	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads/"+ret.ThreadID+"/resume", protocol.Control{Prompt: "resume", RequestID: "resume1"}, &ret); status != 200 {
+		t.Fatal(status)
+	}
+	until(t, ctx, func() bool {
+		return get() && view.Thread.State == "completed" && view.Thread.ExecutionID == ret.ExecutionID
+	})
+	b, e := os.ReadFile(filepath.Join(cfg.WorkspaceRoot, ret.ThreadID, "result.txt"))
+	if e != nil || string(b) != "question please\nresume\n" {
+		t.Fatalf("thread state not preserved: %q %v", b, e)
+	}
+	b, e = os.ReadFile(filepath.Join(cfg.WorkspaceRoot, approved.ThreadID, "result.txt"))
+	if e != nil || string(b) != "parallel\n" {
+		t.Fatalf("independent workspace: %q %v", b, e)
+	}
+	fmt.Fprintln(io.Discard, result)
+}

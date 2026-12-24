@@ -1,0 +1,718 @@
+// Package server handles authenticated orchestration, independent of any AI runtime.
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/store"
+)
+
+type Problem struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *Problem) Error() string     { return e.Message }
+func problem(code, msg string) error { return &Problem{code, msg} }
+
+type Core struct {
+	db  *store.DB
+	now func() time.Time
+}
+
+func NewCore(db *store.DB) *Core {
+	return &Core{db: db, now: func() time.Time { return time.Now().UTC() }}
+}
+
+type registrationCode struct {
+	Expires time.Time
+	Used    bool
+}
+type workerRecord struct {
+	Info      protocol.Worker
+	TokenHash string
+	Revoked   bool
+}
+type requestRecord struct {
+	Fingerprint string
+	ThreadID    string
+	ExecutionID string
+}
+type Draft struct {
+	ID          string            `json:"id"`
+	Start       *protocol.Start   `json:"start,omitempty"`
+	Resume      *protocol.Control `json:"resume,omitempty"`
+	Expires     time.Time         `json:"expires_at"`
+	ThreadID    string            `json:"thread_id,omitempty"`
+	ExecutionID string            `json:"execution_id,omitempty"`
+}
+type ThreadView struct {
+	Thread     protocol.Thread     `json:"thread"`
+	Execution  *protocol.Execution `json:"execution,omitempty"`
+	Events     []protocol.Event    `json:"events"`
+	NextCursor int64               `json:"next_cursor"`
+}
+type StartResult struct {
+	ThreadID    string `json:"thread_id"`
+	ExecutionID string `json:"execution_id"`
+	State       string `json:"state"`
+}
+type ListFilter struct {
+	WorkerID string `json:"worker_id,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Query    string `json:"query,omitempty"`
+	After    string `json:"after,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+}
+type ListResult struct {
+	Threads    []protocol.Thread `json:"threads"`
+	NextCursor string            `json:"next_cursor,omitempty"`
+}
+
+func digest(s string) string   { b := sha256.Sum256([]byte(s)); return hex.EncodeToString(b[:]) }
+func fingerprint(v any) string { b, _ := json.Marshal(v); return digest(string(b)) }
+func same(a, b string) bool    { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+func (c *Core) issueCode(ctx context.Context) (string, error) {
+	code := protocol.ID()
+	err := c.db.Update(ctx, func(t *store.Tx) error {
+		return t.Put("codes", digest(code), registrationCode{Expires: c.now().Add(15 * time.Minute)})
+	})
+	return code, err
+}
+func (c *Core) Register(ctx context.Context, r protocol.Registration) (protocol.Credentials, error) {
+	if len(r.Name) > 80 || len(r.Description) > 1000 || strings.TrimSpace(r.Name) == "" || strings.TrimSpace(r.Description) == "" {
+		return protocol.Credentials{}, problem("invalid", "name and description required")
+	}
+	cred := protocol.Credentials{ID: protocol.ID(), Token: protocol.ID() + protocol.ID()}
+	err := c.db.Update(ctx, func(t *store.Tx) error {
+		var code registrationCode
+		if e := t.Get("codes", digest(r.Code), &code); e != nil || code.Used || !c.now().Before(code.Expires) {
+			return problem("unauthorized", "registration code invalid or expired")
+		}
+		code.Used = true
+		if e := t.Put("codes", digest(r.Code), code); e != nil {
+			return e
+		}
+		return t.Put("workers", cred.ID, workerRecord{Info: protocol.Worker{ID: cred.ID, Name: r.Name, Description: r.Description}, TokenHash: digest(cred.Token)})
+	})
+	return cred, err
+}
+func (c *Core) AuthenticateWorker(ctx context.Context, id, token string) error {
+	return c.db.Update(ctx, func(t *store.Tx) error {
+		var w workerRecord
+		if e := t.Get("workers", id, &w); e != nil || w.Revoked || !same(w.TokenHash, digest(token)) {
+			return problem("unauthorized", "worker credential invalid")
+		}
+		return nil
+	})
+}
+func (c *Core) workers(ctx context.Context) ([]protocol.Worker, error) {
+	var out = []protocol.Worker{}
+	err := c.db.Update(ctx, func(t *store.Tx) error {
+		ws, e := store.List[workerRecord](t, "workers")
+		if e != nil {
+			return e
+		}
+		for _, w := range ws {
+			if w.Revoked {
+				continue
+			}
+			v := w.Info
+			v.Online = c.now().Sub(v.SeenAt) < 45*time.Second && !v.SeenAt.IsZero()
+			out = append(out, v)
+		}
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, err
+}
+func (c *Core) revoke(ctx context.Context, id string) error {
+	return c.db.Update(ctx, func(t *store.Tx) error {
+		var w workerRecord
+		if e := t.Get("workers", id, &w); e != nil {
+			return e
+		}
+		w.Revoked = true
+		return t.Put("workers", id, w)
+	})
+}
+func validateStart(x protocol.Start) error {
+	if x.WorkerID == "" || x.Provider == "" || strings.TrimSpace(x.Prompt) == "" || len(x.Prompt) > 1<<20 || x.RequestID == "" || len(x.RequestID) > 128 {
+		return problem("invalid", "worker_id, provider, prompt and request_id are required")
+	}
+	return nil
+}
+func (c *Core) Start(ctx context.Context, x protocol.Start) (StartResult, error) {
+	if e := validateStart(x); e != nil {
+		return StartResult{}, e
+	}
+	var ret StartResult
+	err := c.db.Update(ctx, func(t *store.Tx) error { var e error; ret, e = c.startTx(t, x); return e })
+	return ret, err
+}
+func (c *Core) checkRequest(t *store.Tx, id, fp string) (StartResult, bool, error) {
+	var prior requestRecord
+	e := t.Get("requests", id, &prior)
+	if errors.Is(e, store.ErrNotFound) {
+		return StartResult{}, false, nil
+	}
+	if e != nil {
+		return StartResult{}, false, e
+	}
+	if prior.Fingerprint != fp {
+		return StartResult{}, true, problem("conflict", "request_id reused with different input")
+	}
+	var ex protocol.Execution
+	if e = t.Get("executions", prior.ExecutionID, &ex); e != nil {
+		return StartResult{}, true, e
+	}
+	return StartResult{prior.ThreadID, prior.ExecutionID, ex.State}, true, nil
+}
+func (c *Core) startTx(t *store.Tx, x protocol.Start) (StartResult, error) {
+	fp := fingerprint(x)
+	if ret, exists, e := c.checkRequest(t, x.RequestID, fp); exists || e != nil {
+		return ret, e
+	}
+	var w workerRecord
+	if e := t.Get("workers", x.WorkerID, &w); e != nil || w.Revoked {
+		return StartResult{}, problem("not_found", "worker not registered")
+	}
+	online := !w.Info.SeenAt.IsZero() && c.now().Sub(w.Info.SeenAt) < 45*time.Second
+	if !online && (x.OfflineUntil == nil || !c.now().Before(*x.OfflineUntil)) {
+		return StartResult{}, problem("offline", "worker offline; specify offline_until to queue explicitly")
+	}
+	if online && !w.Info.Draining {
+		var found bool
+		for _, p := range w.Info.Providers {
+			if p.Name != x.Provider {
+				continue
+			}
+			found = true
+			if !p.Ready {
+				return StartResult{}, problem("unavailable", p.Reason)
+			}
+			if e := validateModel(p, x.Model, x.Effort); e != nil {
+				return StartResult{}, e
+			}
+		}
+		if !found {
+			return StartResult{}, problem("unsupported", "provider not available on worker")
+		}
+	}
+	if x.Notify != "" {
+		var hook Hook
+		if e := t.Get("hooks", x.Notify, &hook); e != nil {
+			return StartResult{}, problem("invalid", "notification target not configured")
+		}
+	}
+	now := c.now()
+	id := protocol.ID()
+	exec := protocol.ID()
+	title := strings.TrimSpace(strings.Split(x.Prompt, "\n")[0])
+	if utf8.RuneCountInString(title) > 100 {
+		title = string([]rune(title)[:100])
+	}
+	th := protocol.Thread{ID: id, WorkerID: x.WorkerID, Provider: x.Provider, Title: title, Model: x.Model, Effort: x.Effort, State: "queued", ExecutionID: exec, CreatedAt: now, UpdatedAt: now}
+	return c.queue(t, th, x.RequestID, fp, x.Prompt, "start", protocol.Control{}, x.Notify, x.OfflineUntil)
+}
+func validateModel(p protocol.Provider, model, effort string) error {
+	if model == "" && effort == "" {
+		return nil
+	}
+	actual := model
+	if actual == "" {
+		actual = p.DefaultModel
+	}
+	if actual == "" {
+		return nil
+	}
+	for _, m := range p.Models {
+		if m.ID != actual {
+			continue
+		}
+		if effort != "" && len(m.Efforts) > 0 {
+			for _, x := range m.Efforts {
+				if x == effort {
+					return nil
+				}
+			}
+			return problem("unsupported", "effort not supported by model")
+		}
+		return nil
+	}
+	if len(p.Models) > 0 {
+		return problem("unsupported", "model not in provider catalog")
+	}
+	return nil
+}
+func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind string, ctl protocol.Control, notify string, expires *time.Time) (StartResult, error) {
+	ex := protocol.Execution{ID: th.ExecutionID, ThreadID: th.ID, State: "queued", Notify: notify, UpdatedAt: c.now()}
+	cmd := protocol.Command{ID: protocol.ID(), Thread: th, Kind: kind, ExecutionID: ex.ID, Prompt: prompt, Control: ctl, ExpiresAt: expires, CreatedAt: c.now()}
+	for _, x := range []struct {
+		k, id string
+		v     any
+	}{{"threads", th.ID, th}, {"executions", ex.ID, ex}, {"commands", cmd.ID, cmd}, {"requests", key, requestRecord{fp, th.ID, ex.ID}}} {
+		if e := t.Put(x.k, x.id, x.v); e != nil {
+			return StartResult{}, e
+		}
+	}
+	e := protocol.NewEvent(th.WorkerID, th.ID, ex.ID, "", "thread.execution.queued", map[string]string{"state": "queued"})
+	if _, err := t.Append(e); err != nil {
+		return StartResult{}, err
+	}
+	return StartResult{th.ID, ex.ID, "queued"}, nil
+}
+func (c *Core) Resume(ctx context.Context, x protocol.Control) (StartResult, error) {
+	if x.RequestID == "" || strings.TrimSpace(x.Prompt) == "" || len(x.Prompt) > 1<<20 {
+		return StartResult{}, problem("invalid", "prompt and request_id required")
+	}
+	var ret StartResult
+	err := c.db.Update(ctx, func(t *store.Tx) error { var e error; ret, e = c.resumeTx(t, x); return e })
+	return ret, err
+}
+func (c *Core) resumeTx(t *store.Tx, x protocol.Control) (StartResult, error) {
+	fp := fingerprint(x)
+	if ret, exists, e := c.checkRequest(t, x.RequestID, fp); exists || e != nil {
+		return ret, e
+	}
+	var th protocol.Thread
+	if e := t.Get("threads", x.ThreadID, &th); e != nil {
+		return StartResult{}, problem("not_found", "thread not found")
+	}
+	if protocol.Active(th.State) {
+		return StartResult{}, problem("conflict", "thread has active execution")
+	}
+	if !th.FilesAvailable && th.NativeID != "" && !x.AllowMissingFiles {
+		return StartResult{}, problem("files_missing", "thread files unavailable; acknowledge loss to resume")
+	}
+	var w workerRecord
+	if e := t.Get("workers", th.WorkerID, &w); e != nil || w.Revoked || c.now().Sub(w.Info.SeenAt) >= 45*time.Second {
+		return StartResult{}, problem("offline", "original worker not available")
+	}
+	if x.Notify != "" {
+		var h Hook
+		if e := t.Get("hooks", x.Notify, &h); e != nil {
+			return StartResult{}, problem("invalid", "notification target not configured")
+		}
+	}
+	if x.Model != "" {
+		th.Model = x.Model
+	}
+	if x.Effort != "" {
+		th.Effort = x.Effort
+	}
+	for _, p := range w.Info.Providers {
+		if p.Name == th.Provider {
+			if e := validateModel(p, th.Model, th.Effort); e != nil {
+				return StartResult{}, e
+			}
+		}
+	}
+	th.ExecutionID = protocol.ID()
+	th.TurnID = ""
+	th.State = "queued"
+	th.Questions = nil
+	th.Result = ""
+	th.Reason = ""
+	th.UpdatedAt = c.now()
+	return c.queue(t, th, x.RequestID, fp, x.Prompt, "resume", x, x.Notify, nil)
+}
+func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, owner bool) error {
+	if x.ThreadID == "" || x.RequestID == "" {
+		return problem("invalid", "thread_id and request_id required")
+	}
+	return c.db.Update(ctx, func(t *store.Tx) error {
+		fp := fingerprint(struct {
+			Kind string
+			Ctl  protocol.Control
+		}{kind, x})
+		var existing string
+		if e := t.Get("control_requests", x.RequestID, &existing); e == nil {
+			if existing != fp {
+				return problem("conflict", "request_id reused")
+			}
+			return nil
+		} else if !errors.Is(e, store.ErrNotFound) {
+			return e
+		}
+		var th protocol.Thread
+		if e := t.Get("threads", x.ThreadID, &th); e != nil {
+			return problem("not_found", "thread not found")
+		}
+		if x.ExecutionID != "" && x.ExecutionID != th.ExecutionID {
+			return problem("conflict", "execution changed")
+		}
+		if x.TurnID != "" && x.TurnID != th.TurnID {
+			return problem("conflict", "turn changed")
+		}
+		switch kind {
+		case "steer":
+			if x.TurnID == "" || th.TurnID == "" || th.State != "running" || strings.TrimSpace(x.Prompt) == "" {
+				return problem("conflict", "active turn and prompt required")
+			}
+		case "interrupt":
+			if x.ExecutionID == "" && x.TurnID == "" {
+				return problem("invalid", "execution_id or turn_id required")
+			}
+			if !protocol.Active(th.State) && !th.Background {
+				return problem("conflict", "no active execution")
+			}
+		// A not-yet-acknowledged start may have been sent; cancellation is an ordered command, not a blind rewrite.
+		case "answer", "approve":
+			var q *protocol.Question
+			for i := range th.Questions {
+				if th.Questions[i].ID == x.QuestionID {
+					q = &th.Questions[i]
+					break
+				}
+			}
+			if q == nil {
+				return problem("conflict", "request is no longer pending")
+			}
+			if q.Kind == "approval" && (!owner || kind != "approve") {
+				return problem("forbidden", "owner approval required")
+			}
+			if q.Kind != "approval" && kind == "approve" {
+				return problem("invalid", "not an approval request")
+			}
+			if len(x.Answer) == 0 || !json.Valid(x.Answer) {
+				return problem("invalid", "answer payload required")
+			}
+		default:
+			return problem("invalid", "unknown control")
+		}
+		cmd := protocol.Command{ID: protocol.ID(), Thread: th, Kind: kind, ExecutionID: th.ExecutionID, Control: x, CreatedAt: c.now()}
+		if e := t.Put("control_requests", x.RequestID, fp); e != nil {
+			return e
+		}
+		return t.Put("commands", cmd.ID, cmd)
+	})
+}
+func (c *Core) read(ctx context.Context, id, execution string, after int64, limit int) (ThreadView, error) {
+	var view ThreadView
+	err := c.db.Update(ctx, func(t *store.Tx) error {
+		if e := t.Get("threads", id, &view.Thread); e != nil {
+			return problem("not_found", "thread not found")
+		}
+		exID := execution
+		if exID == "" {
+			exID = view.Thread.ExecutionID
+		}
+		var ex protocol.Execution
+		if e := t.Get("executions", exID, &ex); e != nil || ex.ThreadID != id {
+			return problem("not_found", "execution not found")
+		}
+		view.Execution = &ex
+		events, e := t.Events(id, after, limit)
+		if e != nil {
+			return e
+		}
+		view.Events = events
+		view.NextCursor = after
+		if len(events) > 0 {
+			view.NextCursor = events[len(events)-1].Cursor
+		}
+		return nil
+	})
+	return view, err
+}
+func (c *Core) threads(ctx context.Context, x ListFilter) (ListResult, error) {
+	out := ListResult{Threads: []protocol.Thread{}}
+	if x.Limit < 1 || x.Limit > 200 {
+		x.Limit = 50
+	}
+	err := c.db.Update(ctx, func(t *store.Tx) error {
+		ts, e := store.List[protocol.Thread](t, "threads")
+		if e != nil {
+			return e
+		}
+		sort.Slice(ts, func(i, j int) bool { return ts[i].ID < ts[j].ID })
+		for _, th := range ts {
+			if th.ID <= x.After || x.WorkerID != "" && x.WorkerID != th.WorkerID || x.Status != "" && x.Status != th.State || x.Query != "" && !strings.Contains(strings.ToLower(th.Title), strings.ToLower(x.Query)) {
+				continue
+			}
+			if len(out.Threads) == x.Limit {
+				out.NextCursor = out.Threads[len(out.Threads)-1].ID
+				break
+			}
+			out.Threads = append(out.Threads, th)
+		}
+		return nil
+	})
+	return out, err
+}
+func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (protocol.Reply, error) {
+	rep := protocol.Reply{Protocol: protocol.Version}
+	if p.Protocol != protocol.Version {
+		return rep, problem("unsupported", "incompatible worker protocol")
+	}
+	if p.Worker.ID != id || len(p.Events) > 100 || len(p.CommandAcks) > 500 {
+		return rep, problem("invalid", "invalid poll")
+	}
+	err := c.db.Update(ctx, func(t *store.Tx) error {
+		var w workerRecord
+		if e := t.Get("workers", id, &w); e != nil || w.Revoked || !same(w.TokenHash, digest(token)) {
+			return problem("unauthorized", "worker credential invalid")
+		}
+		p.Worker.SeenAt = c.now()
+		p.Worker.Online = true
+		w.Info = p.Worker
+		if e := t.Put("workers", id, w); e != nil {
+			return e
+		}
+		for _, ack := range p.CommandAcks {
+			var cmd protocol.Command
+			if e := t.Get("commands", ack, &cmd); e != nil || cmd.Thread.WorkerID != id {
+				continue
+			}
+			cmd.Delivered = true
+			if e := t.Put("commands", ack, cmd); e != nil {
+				return e
+			}
+			rep.CommandAcks = append(rep.CommandAcks, ack)
+		}
+		for _, event := range p.Events {
+			if event.WorkerID != id || event.ID == "" {
+				return problem("invalid", "invalid event")
+			}
+			if event.ThreadID != "" {
+				var th protocol.Thread
+				if e := t.Get("threads", event.ThreadID, &th); e != nil || th.WorkerID != id {
+					return problem("invalid", "event belongs to another worker")
+				}
+			}
+			inserted, e := t.Append(event)
+			if e != nil {
+				return e
+			}
+			if inserted {
+				if e = c.applyEvent(t, event); e != nil {
+					return e
+				}
+			}
+			rep.EventAcks = append(rep.EventAcks, event.ID)
+		}
+		cs, e := store.List[protocol.Command](t, "commands")
+		if e != nil {
+			return e
+		}
+		sort.SliceStable(cs, func(i, j int) bool {
+			if cs[i].Kind == "interrupt" && cs[j].Kind != "interrupt" {
+				return true
+			}
+			if cs[j].Kind == "interrupt" && cs[i].Kind != "interrupt" {
+				return false
+			}
+			return cs[i].CreatedAt.Before(cs[j].CreatedAt)
+		})
+		for _, cmd := range cs {
+			if cmd.Delivered || cmd.Thread.WorkerID != id {
+				continue
+			}
+			if cmd.ExpiresAt != nil && !c.now().Before(*cmd.ExpiresAt) {
+				cmd.Delivered = true
+				if e = t.Put("commands", cmd.ID, cmd); e != nil {
+					return e
+				}
+				ev := protocol.NewEvent(id, cmd.Thread.ID, cmd.ExecutionID, "", "thread.execution.failed", map[string]string{"reason": "offline queue expired"})
+				if _, e = t.Append(ev); e != nil {
+					return e
+				}
+				if e = c.applyEvent(t, ev); e != nil {
+					return e
+				}
+				continue
+			}
+			if p.Worker.Draining && (cmd.Kind == "start" || cmd.Kind == "resume") {
+				continue
+			}
+			rep.Commands = append(rep.Commands, cmd)
+			if len(rep.Commands) >= 20 {
+				break
+			}
+		}
+		return nil
+	})
+	return rep, err
+}
+func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
+	if e.ThreadID == "" {
+		return nil
+	}
+	var th protocol.Thread
+	if err := t.Get("threads", e.ThreadID, &th); err != nil {
+		return err
+	}
+	var ex protocol.Execution
+	if e.ExecutionID != "" {
+		if err := t.Get("executions", e.ExecutionID, &ex); err != nil || ex.ThreadID != th.ID {
+			return problem("invalid", "execution event mismatch")
+		}
+	}
+	current := e.ExecutionID == th.ExecutionID
+	var v struct {
+		State      string             `json:"state"`
+		Result     string             `json:"result"`
+		Reason     string             `json:"reason"`
+		NativeID   string             `json:"native_id"`
+		Model      string             `json:"model"`
+		Effort     string             `json:"effort"`
+		Question   *protocol.Question `json:"question"`
+		QuestionID string             `json:"question_id"`
+		Background bool               `json:"background_active"`
+	}
+	_ = json.Unmarshal(e.Data, &v)
+	state := ""
+	switch e.Type {
+	case "thread.execution.started":
+		state = "running"
+	case "thread.execution.recovering":
+		state = "recovering"
+	case "thread.execution.completed":
+		state = "completed"
+	case "thread.execution.failed":
+		state = "failed"
+	case "thread.execution.blocked":
+		state = "blocked"
+	case "thread.execution.interrupted":
+		state = "interrupted"
+	case "thread.input_required":
+		state = "waiting_input"
+	case "thread.approval_required":
+		state = "waiting_approval"
+	case "thread.background_active":
+		state = "background_active"
+	}
+	if e.ExecutionID != "" && state != "" {
+		ex.State = state
+		ex.Result = v.Result
+		ex.Reason = v.Reason
+		ex.UpdatedAt = c.now()
+		if err := t.Put("executions", ex.ID, ex); err != nil {
+			return err
+		}
+	}
+	if current {
+		if state != "" {
+			th.State = state
+			th.Reason = v.Reason
+			th.Result = v.Result
+		}
+		if e.TurnID != "" && e.Type == "turn.started" {
+			th.TurnID = e.TurnID
+		}
+		if v.NativeID != "" {
+			th.NativeID = v.NativeID
+			th.FilesAvailable = true
+		}
+		if v.Model != "" {
+			th.Model = v.Model
+		}
+		if v.Effort != "" {
+			th.Effort = v.Effort
+		}
+		if e.Type == "thread.background_active" {
+			th.Background = true
+		}
+		if e.Type == "thread.background_finished" {
+			th.Background = false
+		}
+		if v.Question != nil && (e.Type == "thread.input_required" || e.Type == "thread.approval_required") {
+			v.Question.ExecutionID = e.ExecutionID
+			exists := false
+			for _, q := range th.Questions {
+				if q.ID == v.Question.ID {
+					exists = true
+				}
+			}
+			if !exists {
+				th.Questions = append(th.Questions, *v.Question)
+			}
+		}
+		if e.Type == "thread.request_resolved" {
+			qs := []protocol.Question{}
+			for _, q := range th.Questions {
+				if q.ID != v.QuestionID {
+					qs = append(qs, q)
+				}
+			}
+			th.Questions = qs
+			if len(qs) == 0 && (th.State == "waiting_input" || th.State == "waiting_approval") {
+				th.State = "running"
+			}
+		}
+		if e.Type == "thread.workspace_cleaned" {
+			th.FilesAvailable = false
+		}
+		if state != "" && !protocol.Active(state) {
+			th.Questions = nil
+		}
+		th.UpdatedAt = c.now()
+		if err := t.Put("threads", th.ID, th); err != nil {
+			return err
+		}
+	}
+	if ex.Notify != "" && (state == "completed" || state == "failed" || state == "blocked" || state == "interrupted" || state == "waiting_input" || state == "waiting_approval") {
+		return t.Put("outbox", e.ID, Delivery{ID: e.ID, HookID: ex.Notify, Event: e, Next: c.now()})
+	}
+	return nil
+}
+func (c *Core) createDraft(ctx context.Context, d Draft) (Draft, error) {
+	if (d.Start == nil) == (d.Resume == nil) {
+		return Draft{}, problem("invalid", "choose start or resume")
+	}
+	if d.Start != nil {
+		if e := validateStart(*d.Start); e != nil {
+			return Draft{}, e
+		}
+	}
+	if d.Resume != nil && (d.Resume.ThreadID == "" || d.Resume.RequestID == "" || strings.TrimSpace(d.Resume.Prompt) == "") {
+		return Draft{}, problem("invalid", "resume fields required")
+	}
+	d.ID = protocol.ID()
+	d.Expires = c.now().Add(24 * time.Hour)
+	d.ThreadID = ""
+	d.ExecutionID = ""
+	e := c.db.Update(ctx, func(t *store.Tx) error { return t.Put("drafts", d.ID, d) })
+	return d, e
+}
+func (c *Core) draft(ctx context.Context, id string, execute bool) (Draft, error) {
+	var d Draft
+	e := c.db.Update(ctx, func(t *store.Tx) error {
+		if err := t.Get("drafts", id, &d); err != nil {
+			return err
+		}
+		if !execute || d.ExecutionID != "" {
+			return nil
+		}
+		if !c.now().Before(d.Expires) {
+			return problem("expired", "draft expired")
+		}
+		var ret StartResult
+		var err error
+		if d.Start != nil {
+			ret, err = c.startTx(t, *d.Start)
+		} else {
+			ret, err = c.resumeTx(t, *d.Resume)
+		}
+		if err != nil {
+			return err
+		}
+		d.ThreadID = ret.ThreadID
+		d.ExecutionID = ret.ExecutionID
+		return t.Put("drafts", d.ID, d)
+	})
+	return d, e
+}
+func (c *Core) String() string { return fmt.Sprintf("Strandock protocol %d", protocol.Version) }

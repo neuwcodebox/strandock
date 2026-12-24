@@ -1,0 +1,55 @@
+package server
+
+import (
+	"context"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"net/http"
+)
+
+type empty struct{}
+type readArgs struct {
+	ThreadID    string `json:"thread_id"`
+	ExecutionID string `json:"execution_id,omitempty"`
+	After       int64  `json:"after,omitempty"`
+	Limit       int    `json:"limit,omitempty"`
+}
+type draftArgs struct {
+	Start  *protocol.Start   `json:"start,omitempty"`
+	Resume *protocol.Control `json:"resume,omitempty"`
+}
+type draftRead struct {
+	ID string `json:"id"`
+}
+
+func tool[In, Out any](s *mcp.Server, name, desc string, fn func(context.Context, In) (Out, error)) {
+	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
+		out, e := fn(ctx, in)
+		return nil, out, e
+	})
+}
+func (h *HTTP) mcp(draftOnly bool) http.Handler {
+	s := mcp.NewServer(&mcp.Implementation{Name: "strandock", Version: "0.1.0"}, nil)
+	tool(s, "list_workers", "List registered workers and available providers, models and effort", func(ctx context.Context, _ empty) ([]protocol.Worker, error) { return h.core.workers(ctx) })
+	tool(s, "list_threads", "List threads and execution status", h.core.threads)
+	tool(s, "read_thread", "Get thread, execution outcome, pending requests and paginated events", func(ctx context.Context, in readArgs) (ThreadView, error) {
+		return h.core.read(ctx, in.ThreadID, in.ExecutionID, in.After, in.Limit)
+	})
+	tool(s, "create_thread_draft", "Prepare inert start or resume draft for operator review; never executes", func(ctx context.Context, in draftArgs) (map[string]any, error) {
+		v, e := h.core.createDraft(ctx, Draft{Start: in.Start, Resume: in.Resume})
+		return map[string]any{"draft": v, "review_url": h.cfg.PublicURL + "/approve/" + v.ID}, e
+	})
+	tool(s, "read_thread_draft", "Read draft and execution linkage", func(ctx context.Context, in draftRead) (Draft, error) { return h.core.draft(ctx, in.ID, false) })
+	if !draftOnly {
+		tool(s, "start_thread", "Start an authorized thread asynchronously", h.core.Start)
+		tool(s, "resume_thread", "Resume a stored thread with a new prompt", h.core.Resume)
+		for _, x := range []struct{ name, kind, desc string }{{"steer_thread", "steer", "Send additional instructions to active turn"}, {"interrupt_thread", "interrupt", "Interrupt selected execution or turn"}, {"answer_question", "answer", "Answer a non-approval pending question"}} {
+			x := x
+			tool(s, x.name, x.desc, func(ctx context.Context, in protocol.Control) (map[string]bool, error) {
+				e := h.core.Control(ctx, x.kind, in, false)
+				return map[string]bool{"accepted": e == nil}, e
+			})
+		}
+	}
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true})
+}
