@@ -1,0 +1,73 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main, 'feat/**']
+permissions:
+  contents: read
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        shell: bash
+        run: test -z "$(gofmt -l cmd internal)"
+      - run: go vet ./...
+      - run: go test ./...
+  cross-build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { os: linux, arch: amd64 }
+          - { os: linux, arch: arm64 }
+          - { os: windows, arch: amd64 }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go build -trimpath -o /tmp/strandock ./cmd/strandock
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+  claude-bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+        working-directory: providers/claude
+      - run: node --check bridge.mjs && node --test bridge.test.mjs
+        working-directory: providers/claude
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t strandock:ci .
+      - name: Verify container readiness
+        shell: bash
+        run: |
+          docker run -d --name strandock-ci -p 127.0.0.1:18080:8080 \
+            -e STRANDOCK_PUBLIC_URL=http://127.0.0.1:18080 \
+            -e STRANDOCK_ADMIN_TOKEN=ci-admin-0000000000000000000000000000 \
+            -e STRANDOCK_CLIENT_TOKEN=ci-client-00000000000000000000000000 \
+            -e STRANDOCK_DRAFT_TOKEN=ci-draft-000000000000000000000000000 \
+            strandock:ci
+          trap 'docker logs strandock-ci; docker rm -f strandock-ci' EXIT
+          for i in {1..20}; do
+            if curl --fail --silent http://127.0.0.1:18080/readyz; then exit 0; fi
+            sleep 1
+          done
+          exit 1

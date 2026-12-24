@@ -26,3 +26,6 @@ coverage.out
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+
+# Optional Claude SDK runtime dependencies.
+node_modules/
