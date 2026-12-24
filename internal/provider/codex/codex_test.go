@@ -27,6 +27,7 @@ func init() {
 	terminated := false
 	cancelling := os.Getenv("STRANDOCK_FAKE_CANCEL") == "1"
 	recovering := os.Getenv("STRANDOCK_FAKE_RECOVERY") == "1"
+	interruptError := os.Getenv("STRANDOCK_FAKE_INTERRUPT_ERROR")
 	followup := os.Getenv("STRANDOCK_FAKE_FOLLOWUP") == "1"
 	turnNo := 0
 	var cwd string
@@ -55,7 +56,13 @@ func init() {
 			}
 			reply(m.ID, map[string]any{"thread": map[string]string{"id": "native"}, "model": "example", "reasoningEffort": "medium"})
 		case "thread/read":
-			if recovering {
+			if interruptError != "" {
+				status := "inProgress"
+				if interruptError == "completed" {
+					status = "completed"
+				}
+				reply(m.ID, map[string]any{"thread": map[string]any{"turns": []map[string]string{{"id": "turn-1", "status": status}}}})
+			} else if recovering {
 				final := `{"status":"completed","summary":"recovered result","evidence":"fixture","retained_background":false}`
 				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "active"}, "turns": []map[string]any{{"id": "turn-1", "status": "completed", "items": []map[string]string{{"id": "background", "type": "commandExecution"}, {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": final}}}}}})
 			} else {
@@ -97,7 +104,13 @@ func init() {
 			}
 		case "thread/goal/get":
 			reply(m.ID, map[string]any{"goal": nil})
-		case "turn/interrupt", "thread/goal/clear":
+		case "turn/interrupt":
+			if interruptError != "" {
+				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32000, "message": "interrupt refused"}})
+			} else {
+				reply(m.ID, map[string]any{})
+			}
+		case "thread/goal/clear":
 			reply(m.ID, map[string]any{})
 		case "thread/backgroundTerminals/terminate":
 			terminated = true
@@ -105,7 +118,9 @@ func init() {
 			reply(m.ID, map[string]bool{"terminated": true})
 		case "thread/backgroundTerminals/list":
 			bg++
-			if followup {
+			if interruptError != "" {
+				reply(m.ID, map[string]any{"data": []any{}})
+			} else if followup {
 				if bg == 1 {
 					reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "background", "processId": "p"}}})
 				} else {
@@ -155,7 +170,7 @@ func TestAppServerQuestionAndLateBackgroundCompletion(t *testing.T) {
 	dir := t.TempDir()
 	go func() {
 		done <- session.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "execution"}, Prompt: "test", Dir: dir}, func(k, _ string, p any) error {
-			if k == "thread.input_required" {
+			if k == "thread.approval_required" {
 				v := p.(map[string]any)["question"].(protocol.Question)
 				mu.Lock()
 				question = v.ID
@@ -183,11 +198,11 @@ func TestAppServerQuestionAndLateBackgroundCompletion(t *testing.T) {
 			return
 		case kind := <-events:
 			switch kind {
-			case "thread.input_required":
+			case "thread.approval_required":
 				mu.Lock()
 				id := question
 				mu.Unlock()
-				if e := session.Control(ctx, protocol.Command{Kind: "answer", Control: protocol.Control{QuestionID: id, Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}}); e != nil {
+				if e := session.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{QuestionID: id, Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}}); e != nil {
 					t.Fatal(e)
 				}
 			case "thread.background_active":
@@ -223,7 +238,7 @@ func TestInterruptAfterTurnCompletion(t *testing.T) {
 	dir := t.TempDir()
 	go func() {
 		done <- s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "test", Dir: dir}, func(kind, turn string, data any) error {
-			if kind == "thread.input_required" {
+			if kind == "thread.approval_required" {
 				q := data.(map[string]any)["question"].(protocol.Question)
 				events <- "question:" + q.ID
 			} else {
@@ -251,7 +266,7 @@ func TestInterruptAfterTurnCompletion(t *testing.T) {
 		case kind := <-events:
 			switch {
 			case strings.HasPrefix(kind, "question:"):
-				err = s.Control(ctx, protocol.Command{Kind: "answer", Control: protocol.Control{QuestionID: strings.TrimPrefix(kind, "question:"), Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}})
+				err = s.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{QuestionID: strings.TrimPrefix(kind, "question:"), Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}})
 			case kind == "thread.background_active":
 				err = s.Control(ctx, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution"}})
 			case kind == "thread.execution.completed":
@@ -349,5 +364,37 @@ func TestRecoveredBackgroundOwnershipCanBeInterrupted(t *testing.T) {
 				return
 			}
 		}
+	}
+}
+
+func TestInterruptFailureRequiresTerminalConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr bool
+	}{{"active", true}, {"completed", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+			t.Setenv("STRANDOCK_FAKE_INTERRUPT_ERROR", tc.name)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			raw, err := (Engine{Binary: exe}).Open(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			s := raw.(*session)
+			s.mu.Lock()
+			s.nativeID = "native"
+			s.turnID = "turn-1"
+			s.mu.Unlock()
+			err = s.Control(ctx, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution"}})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("interrupt error=%v wantErr=%v", err, tc.wantErr)
+			}
+		})
 	}
 }

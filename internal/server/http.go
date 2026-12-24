@@ -60,7 +60,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("POST /v1/threads/{id}/resume", h.only("execute", h.resume))
 	mux.HandleFunc("POST /v1/threads/{id}/steer", h.only("execute", h.control("steer")))
 	mux.HandleFunc("POST /v1/threads/{id}/interrupt", h.only("execute", h.control("interrupt")))
-	mux.HandleFunc("POST /v1/threads/{id}/answer", h.only("read", h.control("answer")))
+	mux.HandleFunc("POST /v1/threads/{id}/answer", h.only("execute", h.control("answer")))
 	mux.HandleFunc("POST /v1/threads/{id}/artifact", h.only("read", h.control("artifact")))
 	mux.HandleFunc("GET /v1/artifacts/{id}", h.only("read", h.artifact))
 	mux.HandleFunc("POST /v1/threads/{id}/approve", h.only("admin", h.control("approve")))
@@ -387,13 +387,11 @@ func (h *HTTP) artifact(w http.ResponseWriter, r *http.Request) {
 func (h *HTTP) addReviewURLs(view *ThreadView) {
 	for i := range view.Thread.Questions {
 		q := &view.Thread.Questions[i]
-		if q.Kind == "approval" {
-			q.ReviewURL = h.cfg.PublicURL + "/requests/" + url.PathEscape(view.Thread.ID) + "/" + url.PathEscape(q.ID)
-		}
+		q.ReviewURL = h.cfg.PublicURL + "/requests/" + url.PathEscape(view.Thread.ID) + "/" + url.PathEscape(q.ID)
 	}
 }
 
-var requestReview = template.Must(template.New("request").Parse(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Review provider request</h1><pre style="white-space:pre-wrap">{{.Details}}</pre><form method="post"><input type="hidden" name="execution" value="{{.Execution}}"><input type="hidden" name="turn" value="{{.Turn}}"><input type="hidden" name="request" value="{{.Request}}"><label>Operator token <input name="token" type="password" required></label><br><label>Decision or provider response JSON <textarea name="answer" required>{"decision":"decline"}</textarea></label><button name="action" value="approve">Submit decision</button></form>`))
+var requestReview = template.Must(template.New("request").Parse(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Review provider request</h1><pre style="white-space:pre-wrap">{{.Details}}</pre><form method="post"><input type="hidden" name="execution" value="{{.Execution}}"><input type="hidden" name="turn" value="{{.Turn}}"><input type="hidden" name="request" value="{{.Request}}"><label>Operator token <input name="token" type="password" required></label><br><label>Decision or provider response JSON <textarea name="answer" required placeholder="{{.AnswerHint}}">{{.DefaultAnswer}}</textarea></label><button name="action" value="approve">Submit decision</button></form>`))
 
 func (h *HTTP) requestPage(w http.ResponseWriter, r *http.Request) {
 	if h.role(r) == "admin" {
@@ -411,11 +409,12 @@ func (h *HTTP) renderRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, q := range v.Thread.Questions {
-		if q.ID == r.PathValue("question") && q.Kind == "approval" {
+		if q.ID == r.PathValue("question") {
 			details, _ := json.MarshalIndent(q, "", "  ")
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'")
-			_ = requestReview.Execute(w, map[string]string{"Details": string(details), "Execution": v.Thread.ExecutionID, "Turn": q.TurnID, "Request": protocol.ID()})
+			defaultAnswer, hint := protocol.QuestionResponseTemplate(q.Method, q.Params)
+			_ = requestReview.Execute(w, map[string]string{"Details": string(details), "Execution": v.Thread.ExecutionID, "Turn": q.TurnID, "Request": protocol.ID(), "DefaultAnswer": defaultAnswer, "AnswerHint": hint})
 			return
 		}
 	}
@@ -440,5 +439,20 @@ func (h *HTTP) requestSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x := protocol.Control{ThreadID: r.PathValue("thread"), QuestionID: r.PathValue("question"), ExecutionID: r.PostForm.Get("execution"), TurnID: r.PostForm.Get("turn"), RequestID: r.PostForm.Get("request"), Answer: json.RawMessage(r.PostForm.Get("answer"))}
-	reply(w, map[string]bool{"accepted": true}, h.core.Control(r.Context(), "approve", x, true))
+	v, err := h.core.read(r.Context(), x.ThreadID, "", 0, 1)
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	for _, q := range v.Thread.Questions {
+		if q.ID == x.QuestionID {
+			kind := "answer"
+			if q.Kind == "approval" {
+				kind = "approve"
+			}
+			reply(w, map[string]bool{"accepted": true}, h.core.Control(r.Context(), kind, x, true))
+			return
+		}
+	}
+	reply(w, nil, problem("not_found", "provider request no longer pending"))
 }

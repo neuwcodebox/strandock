@@ -240,6 +240,9 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 		t.Fatal("parallel execution affected pending question")
 	}
 	answer := protocol.Control{RequestID: "answer1", ExecutionID: ret.ExecutionID, TurnID: view.Thread.TurnID, QuestionID: "question1", Answer: json.RawMessage(`{"answers":{"q":{"answers":["yes"]}}}`)}
+	if status := call(t, ctx, srv.URL, draftToken, "POST", "/v1/threads/"+ret.ThreadID+"/answer", answer, nil); status != 403 {
+		t.Fatalf("draft credential answered question: %d", status)
+	}
 	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads/"+ret.ThreadID+"/answer", answer, nil); status != 200 {
 		t.Fatal(status)
 	}

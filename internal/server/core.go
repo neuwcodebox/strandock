@@ -274,6 +274,31 @@ func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind stri
 	if e := c.checkPending(t, th.WorkerID); e != nil {
 		return StartResult{}, e
 	}
+	count, bytes, e := workerEventUsage(t, th.WorkerID)
+	if e != nil {
+		return StartResult{}, e
+	}
+	for count >= c.limits.eventCount || bytes+8192 > c.limits.eventBytes {
+		removed, err := t.TrimProgress(th.WorkerID, 1000)
+		if err != nil {
+			return StartResult{}, err
+		}
+		if removed == 0 {
+			return StartResult{}, problem("capacity", "worker retained-state quota reached")
+		}
+		var w workerRecord
+		if err = t.Get("workers", th.WorkerID, &w); err != nil {
+			return StartResult{}, err
+		}
+		w.Info.ProgressHistoryTruncated = true
+		if err = t.Put("workers", th.WorkerID, w); err != nil {
+			return StartResult{}, err
+		}
+		count, bytes, err = workerEventUsage(t, th.WorkerID)
+		if err != nil {
+			return StartResult{}, err
+		}
+	}
 
 	if notify == "" {
 		var h Hook
@@ -281,7 +306,7 @@ func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind stri
 			notify = "default"
 		}
 	}
-	ex := protocol.Execution{ID: th.ExecutionID, ThreadID: th.ID, State: "queued", Notify: notify, UpdatedAt: c.now()}
+	ex := protocol.Execution{ID: th.ExecutionID, ThreadID: th.ID, WorkerID: th.WorkerID, State: "queued", Notify: notify, UpdatedAt: c.now()}
 	if kind == "resume" {
 		ctl = protocol.Control{AllowMissingFiles: ctl.AllowMissingFiles}
 	}
@@ -297,8 +322,8 @@ func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind stri
 			return StartResult{}, e
 		}
 	}
-	e := protocol.NewEvent(th.WorkerID, th.ID, ex.ID, "", "thread.execution.queued", map[string]string{"state": "queued"})
-	if _, err := t.Append(e); err != nil {
+	event := protocol.NewEvent(th.WorkerID, th.ID, ex.ID, "", "thread.execution.queued", map[string]string{"state": "queued"})
+	if _, err := t.Append(event); err != nil {
 		return StartResult{}, err
 	}
 	return StartResult{th.ID, ex.ID, "queued"}, nil
@@ -446,8 +471,8 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 			if q.Kind != "approval" && kind == "approve" {
 				return problem("invalid", "not an approval request")
 			}
-			if len(x.Answer) == 0 || !json.Valid(x.Answer) {
-				return problem("invalid", "answer payload required")
+			if err := protocol.ValidateQuestionResponse(q.Method, q.Params, x.Answer); err != nil {
+				return problem("invalid", err.Error())
 			}
 		default:
 			return problem("invalid", "unknown control")
@@ -611,7 +636,8 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 				var hook Hook
 				if t.Get("hooks", "default", &hook) == nil {
 					ev := protocol.NewEvent(id, "", "", "", "worker.storage_blocked", map[string]string{"reason": w.Info.Reason})
-					if e := t.Put("outbox", ev.ID, Delivery{ID: ev.ID, HookID: "default", Event: ev, Next: c.now()}); e != nil {
+					key := "storage_blocked:" + id
+					if e := t.Put("outbox", key, Delivery{ID: key, HookID: "default", Event: ev, Next: c.now()}); e != nil {
 						return e
 					}
 				}
@@ -804,15 +830,17 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 		if e.TurnID != "" && e.Type == "turn.started" {
 			th.TurnID = e.TurnID
 		}
-		if v.NativeID != "" {
-			th.NativeID = v.NativeID
-			th.FilesAvailable = true
-		}
-		if v.Model != "" {
-			th.Model = v.Model
-		}
-		if v.Effort != "" {
-			th.Effort = v.Effort
+		if e.Type == "thread.execution.started" {
+			if v.NativeID != "" {
+				th.NativeID = v.NativeID
+				th.FilesAvailable = true
+			}
+			if v.Model != "" {
+				th.Model = v.Model
+			}
+			if v.Effort != "" {
+				th.Effort = v.Effort
+			}
 		}
 		if e.Type == "thread.background_active" {
 			th.Background = true
@@ -824,17 +852,24 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 			th.Background = true
 			th.Reason = v.Reason
 		}
-		if v.Question != nil && (e.Type == "thread.input_required" || e.Type == "thread.approval_required") {
+		if v.Question != nil && (state == "waiting_input" || state == "waiting_approval") {
 			v.Question.ExecutionID = e.ExecutionID
-			exists := false
-			for _, q := range th.Questions {
-				if q.ID == v.Question.ID {
-					exists = true
+			v.Question.TurnID = e.TurnID
+			if state == "waiting_approval" || protocol.OperatorQuestionMethod(v.Question.Method) {
+				v.Question.Kind = "approval"
+				th.State = "waiting_approval"
+				ex.State = "waiting_approval"
+				if err := t.Put("executions", ex.ID, ex); err != nil {
+					return err
 				}
+			} else {
+				v.Question.Kind = "question"
 			}
-			if !exists {
-				th.Questions = append(th.Questions, *v.Question)
+			questions, err := protocol.AddPendingQuestion(th.Questions, *v.Question)
+			if err != nil {
+				return problem("invalid", err.Error())
 			}
+			th.Questions = questions
 		}
 		if e.Type == "thread.request_resolved" {
 			qs := []protocol.Question{}

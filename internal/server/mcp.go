@@ -48,11 +48,12 @@ func (h *HTTP) mcp(draftOnly bool) http.Handler {
 		return map[string]string{"artifact_id": in.RequestID}, e
 	})
 	tool(s, "read_artifact", "Read a completed artifact response", func(ctx context.Context, in draftRead) (protocol.Event, error) { return h.core.artifact(ctx, in.ID) })
-	tool(s, "answer_question", "Answer a non-approval pending question", func(ctx context.Context, in protocol.Control) (map[string]bool, error) {
-		e := h.core.Control(ctx, "answer", in, false)
-		return map[string]bool{"accepted": e == nil}, e
-	})
+
 	if !draftOnly {
+		tool(s, "answer_question", "Answer a non-approval pending question", func(ctx context.Context, in protocol.Control) (map[string]bool, error) {
+			e := h.core.Control(ctx, "answer", in, false)
+			return map[string]bool{"accepted": e == nil}, e
+		})
 		tool(s, "start_thread", "Start an authorized thread asynchronously", h.core.Start)
 		tool(s, "resume_thread", "Resume a stored thread with a new prompt", h.core.Resume)
 		for _, x := range []struct{ name, kind, desc string }{{"steer_thread", "steer", "Send additional instructions to active turn"}, {"interrupt_thread", "interrupt", "Interrupt selected execution or turn"}} {

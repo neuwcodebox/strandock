@@ -49,7 +49,7 @@ jobs:
           node-version: 24
       - run: npm ci --ignore-scripts
         working-directory: providers/claude
-      - run: node --check bridge.mjs
+      - run: node --check bridge.mjs && node --test bridge.test.mjs
         working-directory: providers/claude
   container:
     runs-on: ubuntu-latest

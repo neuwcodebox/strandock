@@ -471,6 +471,15 @@ func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 		}
 		var loc localThread
 		if t.Get("local_threads", cmd.Thread.ID, &loc) == nil && loc.Thread.ExecutionID == cmd.ExecutionID {
+			var request struct {
+				Question   *protocol.Question `json:"question"`
+				QuestionID string             `json:"question_id"`
+			}
+			if kind == "thread.input_required" || kind == "thread.approval_required" || kind == "thread.request_resolved" {
+				if err := json.Unmarshal(ev.Data, &request); err != nil {
+					return err
+				}
+			}
 			switch kind {
 			case "thread.execution.started", "turn.started":
 				loc.Thread.State = "running"
@@ -479,10 +488,29 @@ func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 				}
 			case "thread.execution.completed", "thread.execution.interrupted", "thread.execution.failed", "thread.execution.blocked":
 				loc.Thread.State = strings.TrimPrefix(kind, "thread.execution.")
-			case "thread.input_required":
-				loc.Thread.State = "waiting_input"
-			case "thread.approval_required":
-				loc.Thread.State = "waiting_approval"
+				loc.Thread.Questions = nil
+			case "thread.input_required", "thread.approval_required":
+				if request.Question == nil {
+					return errors.New("provider question missing")
+				}
+				qs, err := protocol.AddPendingQuestion(loc.Thread.Questions, *request.Question)
+				if err != nil {
+					return err
+				}
+				loc.Thread.Questions = qs
+				if kind == "thread.approval_required" {
+					loc.Thread.State = "waiting_approval"
+				} else {
+					loc.Thread.State = "waiting_input"
+				}
+			case "thread.request_resolved":
+				qs := loc.Thread.Questions[:0]
+				for _, q := range loc.Thread.Questions {
+					if q.ID != request.QuestionID {
+						qs = append(qs, q)
+					}
+				}
+				loc.Thread.Questions = qs
 			case "thread.background_active":
 				loc.Thread.Background = true
 			case "thread.background_finished":
@@ -553,6 +581,7 @@ func (w *Worker) run(ctx context.Context, x *running) {
 	}
 	th := loc.Thread
 	th.ExecutionID = cmd.ExecutionID
+	th.Questions = nil
 	th.Model = cmd.Thread.Model
 	th.Effort = cmd.Thread.Effort
 	th.Persistent = cmd.Thread.Persistent

@@ -74,6 +74,7 @@ type session struct {
 	mu            sync.Mutex
 	once          sync.Once
 	model, effort string
+	turnID        string
 }
 
 func (s *session) send(v any) error {
@@ -99,15 +100,25 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	scanner := bufio.NewScanner(s.out)
 	scanner.Buffer(make([]byte, 64*1024), protocol.MaxMessage)
 	turn := r.Thread.ExecutionID
+	s.mu.Lock()
+	s.turnID = turn
+	s.mu.Unlock()
 	terminal := false
 	for scanner.Scan() {
 		var m struct {
-			Type string          `json:"type"`
-			Kind string          `json:"kind"`
-			Data json.RawMessage `json:"data"`
+			Type   string          `json:"type"`
+			Kind   string          `json:"kind"`
+			TurnID string          `json:"turn_id"`
+			Data   json.RawMessage `json:"data"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &m) != nil || m.Type != "event" {
 			continue
+		}
+		if m.Kind == "turn.started" && m.TurnID != "" {
+			turn = m.TurnID
+			s.mu.Lock()
+			s.turnID = turn
+			s.mu.Unlock()
 		}
 		if m.Kind == "thread.execution.started" {
 			if e := emit("turn.started", turn, nil); e != nil {
@@ -145,15 +156,23 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	return nil
 }
 func (s *session) Control(ctx context.Context, c protocol.Command) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c.Control.TurnID != "" && c.Control.TurnID != s.turnID {
+		return errors.New("turn changed")
+	}
+	var message map[string]any
 	switch c.Kind {
 	case "steer":
-		return s.send(map[string]any{"type": "steer", "prompt": c.Control.Prompt})
+		message = map[string]any{"type": "steer", "prompt": c.Control.Prompt}
 	case "interrupt":
-		return s.send(map[string]any{"type": "interrupt", "scope": c.Control.Scope})
+		message = map[string]any{"type": "interrupt", "scope": c.Control.Scope}
 	case "answer", "approve":
-		return s.send(map[string]any{"type": "answer", "id": c.Control.QuestionID, "answer": c.Control.Answer})
+		message = map[string]any{"type": "answer", "id": c.Control.QuestionID, "answer": c.Control.Answer}
+	default:
+		return errors.New("unsupported control")
 	}
-	return errors.New("unsupported control")
+	return json.NewEncoder(s.in).Encode(message)
 }
 func (s *session) Close() error {
 	s.once.Do(func() { _ = s.in.Close(); _ = s.cmd.Process.Kill(); _ = s.cmd.Wait() })

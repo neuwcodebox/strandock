@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,5 +219,55 @@ func TestFollowupTurnRestoresRunningState(t *testing.T) {
 	}
 	if err = c.Control(ctx, "steer", protocol.Control{ThreadID: r.ThreadID, ExecutionID: r.ExecutionID, TurnID: "followup", RequestID: "steer", Prompt: "additional instruction"}, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMaterializedQuestionsCountTowardWorkerStorage(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	cred := registeredWorker(t, c, ctx, "quota")
+	poll := func(events ...protocol.Event) (protocol.Reply, error) {
+		now = now.Add(time.Second)
+		return c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}, Events: events})
+	}
+	if _, err := poll(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "test", RequestID: "entry"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(id, payload string) protocol.Event {
+		q := protocol.Question{ID: id, Method: "fixture", Kind: "question", Params: json.RawMessage(`"` + payload + `"`)}
+		return protocol.NewEvent(cred.ID, r.ThreadID, r.ExecutionID, "turn", "thread.input_required", map[string]any{"question": q})
+	}
+	if _, err = poll(event("q1", strings.Repeat("x", 30<<10))); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.db.Update(ctx, func(t *store.Tx) error {
+		_, journal, e := t.EventUsage(cred.ID)
+		if e != nil {
+			return e
+		}
+		derived, e := t.WorkerMaterializedUsage(cred.ID)
+		if e != nil {
+			return e
+		}
+		if derived < 30<<10 {
+			panic("question not counted as materialized data")
+		}
+		c.limits.eventBytes = journal + derived + 1024
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := poll(event("q2", strings.Repeat("y", 4096)))
+	if err != nil || !rep.EventStorageBlocked || len(rep.EventAcks) != 0 {
+		t.Fatalf("materialized quota missed: %+v %v", rep, err)
+	}
+	v, err := c.read(ctx, r.ThreadID, r.ExecutionID, 0, 100)
+	if err != nil || len(v.Thread.Questions) != 1 {
+		t.Fatalf("unaccepted question materialized: %+v %v", v.Thread.Questions, err)
 	}
 }

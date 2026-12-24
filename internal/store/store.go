@@ -33,6 +33,8 @@ func Open(path string) (*DB, error) {
  CREATE TABLE IF NOT EXISTS objects(kind TEXT NOT NULL,id TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(kind,id));
  CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,thread_id TEXT NOT NULL,data BLOB NOT NULL);
  CREATE INDEX IF NOT EXISTS command_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.thread.worker_id'));
+ CREATE INDEX IF NOT EXISTS materialized_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.worker_id'));
+ CREATE INDEX IF NOT EXISTS delivery_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.event.worker_id'));
  CREATE INDEX IF NOT EXISTS owned_object ON objects(kind,json_extract(CAST(data AS TEXT),'$.WorkerID'),json_extract(CAST(data AS TEXT),'$.Kind'));
  CREATE INDEX IF NOT EXISTS event_thread_cursor ON events(thread_id,cursor);
  CREATE INDEX IF NOT EXISTS event_worker_kind ON events(json_extract(CAST(data AS TEXT),'$.worker_id'),json_extract(CAST(data AS TEXT),'$.type'),cursor);`); err != nil {
@@ -200,4 +202,15 @@ func ExpiredObjects[T any](t *Tx, kind string, cutoff time.Time) ([]T, error) {
 	}
 	defer rows.Close()
 	return collect[T](rows)
+}
+
+// WorkerMaterializedUsage includes the derived copies that otherwise bypass the
+// event journal's byte quota: thread state (including pending questions), result
+// state, retrieved artifacts, and durable notification outbox.
+func (t *Tx) WorkerMaterializedUsage(worker string) (int64, error) {
+	var bytes int64
+	err := t.tx.QueryRow(`SELECT coalesce(sum(length(data)),0) FROM objects
+      WHERE (kind IN ('threads','executions','artifacts') AND json_extract(CAST(data AS TEXT),'$.worker_id')=?)
+      OR (kind='outbox' AND json_extract(CAST(data AS TEXT),'$.event.worker_id')=?)`, worker, worker).Scan(&bytes)
+	return bytes, err
 }

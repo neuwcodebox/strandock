@@ -32,11 +32,12 @@ if (mode === "probe") {
   async function* input(){
     while(open||messages.length){
       if(!messages.length){await new Promise(resolve=>wake=resolve);continue;}
-      const text=messages.shift();
+      const {text,continuation}=messages.shift();
+      if(continuation) send("event",{kind:"turn.started",turn_id:randomUUID(),data:{}});
       yield {type:"user",message:{role:"user",content:[{type:"text",text}]},parent_tool_use_id:null,session_id:""};
     }
   }
-  const enqueue=text=>{messages.push(text);wake?.();wake=null;};
+  const enqueue=(text,continuation=false)=>{messages.push({text,continuation});wake?.();wake=null;};
   const stopInput=()=>{open=false;wake?.();wake=null;};
   const maybeFinish=()=>{
     if(!terminal || pending.size || (terminal.queued_turn_count ?? 0) > 0) return;
@@ -53,7 +54,7 @@ if (mode === "probe") {
     if (!interrupted && !terminal.is_error && report?.status==="incomplete" && report.summary!==lastIncomplete) {
       lastIncomplete=report.summary;
       terminal=null;
-      enqueue("Continue the original task using existing work. Avoid duplicate side effects. Finish and verify the result or report a real blocker.");
+      enqueue("Continue the original task using existing work. Avoid duplicate side effects. Finish and verify the result or report a real blocker.",true);
       return;
     }
     const kind=interrupted?"thread.execution.interrupted":terminal.is_error?"thread.execution.failed":
@@ -71,14 +72,14 @@ if (mode === "probe") {
       enqueue(x.prompt+"\nComplete the requested task, resolve routine decisions within scope, verify and report the actual result as structured status, summary, evidence and retained_background.");
       const options={cwd:x.cwd,settingSources:["user","project","local"],permissionMode:"default",outputFormat:{type:"json_schema",schema:outcomeSchema},
         canUseTool:async(name,toolInput,context)=>{
-          const id=randomUUID(),kind=name==="AskUserQuestion"?"question":"approval";
-          send("event",{kind:kind==="question"?"thread.input_required":"thread.approval_required",data:{question:{id,kind,method:name,params:toolInput}}});
+          const id=randomUUID(),kind="approval";
+          send("event",{kind:"thread.approval_required",data:{question:{id,kind,method:name,params:toolInput}}});
           const a=await new Promise(resolve=>{
             pending.set(id,resolve);
             context.signal?.addEventListener("abort",()=>{pending.delete(id);resolve(null);send("event",{kind:"thread.request_resolved",data:{question_id:id}});},{once:true});
           });
           if(!a)return {behavior:"deny",message:"Request cancelled"};
-          if(kind==="question"){
+          if(name==="AskUserQuestion"){
             if(!a.answers||typeof a.answers!=="object")return {behavior:"deny",message:"No valid answers"};
             return {behavior:"allow",updatedInput:{...toolInput,answers:a.answers}};
           }

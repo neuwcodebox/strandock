@@ -31,7 +31,7 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 	if len(events) == 0 {
 		return false, nil
 	}
-	count, bytes, err := t.EventUsage(id)
+	count, bytes, err := workerEventUsage(t, id)
 	if err != nil {
 		return false, err
 	}
@@ -56,6 +56,17 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 				return false, problem("invalid", "unsupported event type")
 			}
 		}
+		if event.Type == "thread.input_required" || event.Type == "thread.approval_required" {
+			var v struct {
+				Question *protocol.Question `json:"question"`
+			}
+			if len(event.Data) > protocol.MaxQuestionBytes+1024 || json.Unmarshal(event.Data, &v) != nil || v.Question == nil {
+				return false, problem("invalid", "invalid provider question event")
+			}
+			if _, err := protocol.AddPendingQuestion(nil, *v.Question); err != nil {
+				return false, problem("invalid", err.Error())
+			}
+		}
 		if event.Type == "thread.artifact_ready" || event.Type == "thread.artifact_failed" {
 			if _, _, err := artifactEventContext(t, event); errors.Is(err, store.ErrNotFound) {
 				reply.EventAcks = append(reply.EventAcks, event.ID)
@@ -77,7 +88,13 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 			return false, err
 		}
 		n := int64(len(payload))
-		for count+1 > c.limits.eventCount || bytes+n > c.limits.eventBytes {
+		// Reserve enough for this event's journal entry and derived copies.
+		// Use actual retained sizes at each batch boundary and after pruning.
+		charge := n + 64
+		if event.Type != "message.delta" && event.Type != "message.completed" {
+			charge = n*4 + 2048
+		}
+		for count+1 > c.limits.eventCount || bytes+charge > c.limits.eventBytes {
 			removed, err := t.TrimProgress(id, 1000)
 			if err != nil {
 				return false, err
@@ -86,12 +103,12 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 				break
 			}
 			w.Info.ProgressHistoryTruncated = true
-			count, bytes, err = t.EventUsage(id)
+			count, bytes, err = workerEventUsage(t, id)
 			if err != nil {
 				return false, err
 			}
 		}
-		if count+1 > c.limits.eventCount || bytes+n > c.limits.eventBytes {
+		if count+1 > c.limits.eventCount || bytes+charge > c.limits.eventBytes {
 			if event.Type == "message.delta" {
 				// Progress is expendable; acknowledge it so it cannot block a later final result.
 				w.Info.ProgressHistoryTruncated = true
@@ -109,7 +126,7 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 		}
 		if inserted {
 			count++
-			bytes += n
+			bytes += charge
 			if err = c.applyEvent(t, event); err != nil {
 				return false, err
 			}
@@ -208,4 +225,13 @@ func (c *Core) checkPending(t *store.Tx, worker string) error {
 		return problem("capacity", "worker pending-command limit reached")
 	}
 	return nil
+}
+
+func workerEventUsage(t *store.Tx, worker string) (int, int64, error) {
+	count, bytes, err := t.EventUsage(worker)
+	if err != nil {
+		return 0, 0, err
+	}
+	derived, err := t.WorkerMaterializedUsage(worker)
+	return count, bytes + derived, err
 }

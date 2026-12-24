@@ -117,6 +117,7 @@ type Thread struct {
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
 type Execution struct {
+	WorkerID  string    `json:"worker_id"`
 	ID        string    `json:"id"`
 	ThreadID  string    `json:"thread_id"`
 	State     string    `json:"state"`

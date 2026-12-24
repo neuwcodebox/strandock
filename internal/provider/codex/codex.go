@@ -629,37 +629,10 @@ func bounded(s string) string {
 	return s
 }
 func (s *session) handleNativeRequest(m message, n notice, emit provider.Emit) error {
-	// Approval-like prompts are always routed to the authenticated operator, including MCP elicitation and
-	// request_user_input prompts whose options contain consent rather than ordinary information.
-	known := false
-	approval := true
-	switch m.Method {
-	case "item/tool/requestUserInput", "tool/requestUserInput":
-		known = true
-		approval = false
-		var q struct {
-			Questions []struct {
-				Question string `json:"question"`
-				Header   string `json:"header"`
-				Options  []struct {
-					Label string `json:"label"`
-				} `json:"options"`
-			} `json:"questions"`
-		}
-		if json.Unmarshal(m.Params, &q) != nil {
-			approval = true
-		}
-		for _, x := range q.Questions {
-			for _, o := range x.Options {
-				l := strings.ToLower(o.Label)
-				if l == "accept" || l == "approve" || l == "allow" || l == "decline" || l == "cancel" {
-					approval = true
-				}
-			}
-		}
-	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "mcpServer/elicitation/request":
-		known = true
-	}
+	// No native requestUserInput authority discriminator exists: model-authored
+	// free text and yes/no questions therefore default to operator review.
+	known := protocol.NativeApprovalMethod(m.Method)
+	approval := known
 	if !known {
 		return s.rpc.reject(m.ID)
 	}
@@ -676,10 +649,35 @@ func (s *session) handleNativeRequest(m message, n notice, emit provider.Emit) e
 	}
 	return emit(event, active, map[string]any{"question": protocol.Question{ID: id, TurnID: active, Kind: kind, Method: m.Method, Params: m.Params}})
 }
+
+// An interrupt RPC error is harmless only when the provider independently
+// confirms that the exact target Turn has already reached a terminal state.
+func (s *session) turnEnded(ctx context.Context, threadID, turnID string) bool {
+	var response struct {
+		Thread struct {
+			Turns []recoveredTurn `json:"turns"`
+		} `json:"thread"`
+	}
+	if err := s.rpc.call(ctx, "thread/read", map[string]any{"threadId": threadID, "includeTurns": true}, &response); err != nil {
+		return false
+	}
+	for _, t := range response.Thread.Turns {
+		if t.ID == turnID {
+			return t.Status == "completed" || t.Status == "failed" || t.Status == "interrupted"
+		}
+	}
+	return false
+}
+
 func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 	x := cmd.Control
 	if cmd.Kind == "interrupt" && x.Scope == "execution" {
 		s.launchMu.Lock()
+		_, currentTurn := s.native()
+		if x.TurnID != "" && x.TurnID != currentTurn {
+			s.launchMu.Unlock()
+			return errors.New("turn changed")
+		}
 		s.cancelExecution()
 		s.launchMu.Unlock()
 	}
@@ -701,13 +699,29 @@ func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 			return errors.New("turn changed")
 		}
 
+		var interruptErr error
 		if turn != "" {
-			if e := s.rpc.call(ctx, "turn/interrupt", map[string]string{"threadId": native, "turnId": turn}, nil); e != nil && x.Scope != "execution" {
-				return e
+			if e := s.rpc.call(ctx, "turn/interrupt", map[string]string{"threadId": native, "turnId": turn}, nil); e != nil && !s.turnEnded(ctx, native, turn) {
+				interruptErr = fmt.Errorf("native turn interruption failed: %w", e)
+				if x.Scope != "execution" {
+					return interruptErr
+				}
 			}
 		}
 		if x.Scope == "execution" {
-			_ = s.rpc.call(ctx, "thread/goal/clear", map[string]string{"threadId": native}, nil)
+			if err := s.rpc.call(ctx, "thread/goal/clear", map[string]string{"threadId": native}, nil); err != nil {
+				var clearRPC *rpcError
+				if !errors.As(err, &clearRPC) || clearRPC.Code != -32601 {
+					var state struct {
+						Goal *struct {
+							Status string `json:"status"`
+						} `json:"goal"`
+					}
+					if getErr := s.rpc.call(ctx, "thread/goal/get", map[string]string{"threadId": native}, &state); getErr != nil || state.Goal != nil && state.Goal.Status != "complete" {
+						interruptErr = errors.Join(interruptErr, fmt.Errorf("native goal clearance failed: %w", err))
+					}
+				}
+			}
 			var bg struct {
 				Data []struct {
 					ItemID    string `json:"itemId"`
@@ -715,7 +729,7 @@ func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 				} `json:"data"`
 			}
 			if e := s.rpc.call(ctx, "thread/backgroundTerminals/list", map[string]string{"threadId": native}, &bg); e != nil {
-				return e
+				return errors.Join(interruptErr, e)
 			}
 			unknown := 0
 			for _, item := range bg.Data {
@@ -727,21 +741,21 @@ func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 						Terminated bool `json:"terminated"`
 					}
 					if e := s.rpc.call(ctx, "thread/backgroundTerminals/terminate", map[string]string{"threadId": native, "processId": item.ProcessID}, &stopped); e != nil {
-						return e
+						return errors.Join(interruptErr, e)
 					}
 					if !stopped.Terminated {
-						return errors.New("provider did not confirm background termination")
+						return errors.Join(interruptErr, errors.New("provider did not confirm background termination"))
 					}
 				} else {
 					unknown++
 				}
 			}
 			if unknown > 0 {
-				return fmt.Errorf("%d background terminals could not be safely attributed to this execution", unknown)
+				return errors.Join(interruptErr, fmt.Errorf("%d background terminals could not be safely attributed to this execution", unknown))
 			}
-			return nil
+			return interruptErr
 		}
-		return nil
+		return interruptErr
 	case "answer", "approve":
 		s.mu.Lock()
 		r, ok := s.requests[x.QuestionID]
@@ -752,16 +766,8 @@ func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 		if r.Approval && cmd.Kind != "approve" {
 			return errors.New("owner approval required")
 		}
-		if !json.Valid(x.Answer) {
-			return errors.New("invalid answer")
-		}
-		if r.Approval && (r.Method == "item/commandExecution/requestApproval" || r.Method == "item/fileChange/requestApproval") {
-			var v struct {
-				Decision string `json:"decision"`
-			}
-			if json.Unmarshal(x.Answer, &v) != nil || (v.Decision != "accept" && v.Decision != "decline" && v.Decision != "cancel") {
-				return errors.New("explicit one-time approval decision required")
-			}
+		if err := protocol.ValidateQuestionResponse(r.Method, r.Params, x.Answer); err != nil {
+			return err
 		}
 		return s.rpc.respond(r.ID, x.Answer)
 	}
