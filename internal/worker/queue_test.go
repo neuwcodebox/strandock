@@ -264,3 +264,29 @@ func TestQuestionQuotaUsesAuthoritativeIdentityBeforeJournaling(t *testing.T) {
 		t.Fatalf("inconsistent local question: %+v", loc.Thread)
 	}
 }
+
+func TestPollPreservesHeartbeatWhenEmergencySlotsAreFull(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults(t.TempDir())
+	cfg.ID = "worker"
+	cfg.Slots = protocol.MaxWorkerSlots
+	db, err := store.Open(filepath.Join(cfg.WorkspaceRoot, "..", "worker.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := New(cfg, db, nil, "test", slog.Default())
+	for i := 0; i < cfg.Slots+protocol.EmergencyCleanupSlots; i++ {
+		w.live[protocol.ID()] = &running{cancelOnly: i >= cfg.Slots}
+	}
+	p, err := w.poll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := protocol.ValidateWorkerStatus(p.Worker); err != nil {
+		t.Fatalf("valid scheduler capacity disconnected worker: %v", err)
+	}
+	if p.Worker.Running != cfg.Slots+protocol.EmergencyCleanupSlots {
+		t.Fatalf("running count hidden: %+v", p.Worker)
+	}
+}

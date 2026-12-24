@@ -511,7 +511,7 @@ func (w *Worker) schedule(ctx context.Context) {
 		full := len(w.live) >= w.cfg.Slots || w.update != nil || w.serverBackpressure
 		if r.CancelOnly {
 			// Native cleanup is an emergency control, not a new model job.
-			full = len(w.live) >= w.cfg.Slots+4
+			full = len(w.live) >= w.cfg.Slots+protocol.EmergencyCleanupSlots
 		}
 		if busy || full || w.controls[r.Command.Thread.ID] {
 			w.mu.Unlock()

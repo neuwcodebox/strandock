@@ -490,3 +490,29 @@ func TestAttachmentFanoutRejectedForStartAndDraft(t *testing.T) {
 	_, err = c.draft(ctx, d.ID, true)
 	errorCode(t, err, "invalid")
 }
+
+func TestWorkerHeartbeatIncludesEmergencyCleanupCapacity(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	cred := registeredWorker(t, c, ctx, "worker")
+	poll := func(w protocol.Worker) error {
+		now = now.Add(time.Second)
+		w.ID = cred.ID
+		_, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: w})
+		return err
+	}
+	w := protocol.Worker{Name: "worker", Slots: protocol.MaxWorkerSlots, Running: protocol.MaxWorkerSlots + protocol.EmergencyCleanupSlots}
+	if err := poll(w); err != nil {
+		t.Fatalf("cleanup heartbeat rejected: %v", err)
+	}
+	w.Running++
+	errorCode(t, poll(w), "invalid")
+	w.Slots = 32
+	w.Running = 32 + protocol.EmergencyCleanupSlots
+	if err := poll(w); err != nil {
+		t.Fatalf("configured cleanup allowance rejected: %v", err)
+	}
+	w.Running++
+	errorCode(t, poll(w), "invalid")
+}

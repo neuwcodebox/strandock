@@ -9,7 +9,11 @@ import (
 )
 
 const Version = 1
-const DefaultSlots = 32
+const (
+	DefaultSlots          = 32
+	MaxWorkerSlots        = 1024
+	EmergencyCleanupSlots = 4
+)
 const MaxMessage = 8 << 20
 const MaxCommandBytes = 5 << 20
 

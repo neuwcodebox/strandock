@@ -14,7 +14,7 @@ func ValidateWorkerStatus(w Worker) error {
 	// valid during bootstrap, but a full report must remain bounded.
 	if len(w.ID) > 128 || len(w.Name) > 80 || len(w.Description) > 1000 ||
 		len(w.OS) > 32 || len(w.Arch) > 32 || len(w.Version) > 128 || len(w.Reason) > 4096 ||
-		w.Slots < 0 || w.Slots > 1024 || w.Running < 0 || w.Running > 1024 || w.StorageBytes < 0 ||
+		w.Slots < 0 || w.Slots > MaxWorkerSlots || w.Running < 0 || w.Running > w.Slots+EmergencyCleanupSlots || w.StorageBytes < 0 ||
 		len(w.Providers) > 16 {
 		return errors.New("worker status exceeds limits")
 	}

@@ -43,6 +43,7 @@ type HTTP struct {
 	releaseTimeout    time.Duration
 	downloadMu        sync.Mutex
 	downloadActive    map[string]int
+	workerSessions    *workerSessionLimiter
 }
 
 func validAccessToken(token string) bool {
@@ -67,7 +68,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 			"client": make(chan struct{}, 16), "draft": make(chan struct{}, 8),
 		},
 		releaseSlots: make(chan struct{}, 16), responseTimeout: 45 * time.Second, releaseTimeout: 2 * time.Minute,
-		downloadActive: map[string]int{},
+		downloadActive: map[string]int{}, workerSessions: newWorkerSessionLimiter(128, 2),
 	}
 	direct, draft := h.mcp(false), h.mcp(true)
 	mux := http.NewServeMux()
@@ -444,6 +445,12 @@ func (h *HTTP) connect(w http.ResponseWriter, r *http.Request) {
 		reply(w, nil, e)
 		return
 	}
+	lease, release, ok := h.workerSessions.acquire(id)
+	if !ok {
+		jsonOut(w, http.StatusTooManyRequests, Problem{"rate_limit", "worker connection capacity exhausted"})
+		return
+	}
+	defer release()
 	// net/http may leave a response deadline on a hijacked connection.
 	// The authenticated WebSocket instead uses a fresh bounded poll context.
 	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
@@ -455,6 +462,8 @@ func (h *HTTP) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
+	lease.replace(conn)
+	defer lease.remove(conn)
 	if h.cfg.Context != nil {
 		stop := context.AfterFunc(h.cfg.Context, func() { _ = conn.CloseNow() })
 		defer stop()
@@ -468,7 +477,7 @@ func (h *HTTP) connect(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			return
 		}
-		v, e := h.core.Poll(ctx, id, token, p)
+		v, e := lease.poll(conn, func() (protocol.Reply, error) { return h.core.Poll(ctx, id, token, p) })
 		if e != nil {
 			cancel()
 			_ = conn.Close(websocket.StatusPolicyViolation, "poll rejected")
