@@ -55,6 +55,8 @@ func init() {
 	childCancel := os.Getenv("STRANDOCK_FAKE_CHILD_CANCEL") == "1"
 	childTerminated := false
 	lateFailure := os.Getenv("STRANDOCK_FAKE_LATE_FAILURE") == "1"
+	retainedFailure := os.Getenv("STRANDOCK_FAKE_RETAINED_FAILURE") == "1"
+	recoveredCancel := os.Getenv("STRANDOCK_FAKE_RECOVERED_CANCEL") == "1"
 	childFailure := os.Getenv("STRANDOCK_FAKE_CHILD_FAILURE") == "1"
 	nestedRecovery := os.Getenv("STRANDOCK_FAKE_NESTED_RECOVERY") == "1"
 	grandchildPolls := 0
@@ -96,7 +98,9 @@ func init() {
 			}
 			reply(m.ID, map[string]any{"thread": map[string]string{"id": "native"}, "model": "example", "reasoningEffort": "medium"})
 		case "thread/read":
-			if nestedRecovery {
+			if recoveredCancel {
+				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "active"}, "turns": []map[string]string{{"id": "turn-1", "status": "inProgress"}}}})
+			} else if nestedRecovery {
 				var params struct {
 					ThreadID string `json:"threadId"`
 				}
@@ -162,7 +166,7 @@ func init() {
 				}
 				continue
 			}
-			if lateFailure {
+			if lateFailure || retainedFailure {
 				bg = 0
 				id := fmt.Sprintf("turn-%d", turnNo)
 				if turnNo > 1 && !strings.Contains(string(m.Params), "background command failed") {
@@ -173,7 +177,8 @@ func init() {
 				event("turn/started", map[string]any{"threadId": "native", "turn": map[string]string{"id": id}})
 				event("item/started", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": fmt.Sprintf("build-%d", turnNo), "type": "commandExecution", "status": "inProgress"}})
 				event("item/completed", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": fmt.Sprintf("build-%d", turnNo), "type": "commandExecution", "status": "completed"}})
-				event("item/completed", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"premature success","evidence":"fixture","retained_background":false}`}})
+				final := fmt.Sprintf(`{"status":"completed","summary":"premature success","evidence":"fixture","retained_background":%t}`, retainedFailure)
+				event("item/completed", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": final}})
 				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": id, "status": "completed"}})
 				continue
 			}
@@ -231,7 +236,13 @@ func init() {
 				reply(m.ID, map[string]any{"goal": nil})
 			}
 		case "turn/interrupt":
-			if interruptError != "" {
+			if recoveredCancel {
+				if !strings.Contains(string(m.Params), "\"turn-1\"") {
+					os.Exit(1)
+				}
+				reply(m.ID, map[string]any{})
+				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": "turn-1", "status": "interrupted"}})
+			} else if interruptError != "" {
 				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32000, "message": "interrupt refused"}})
 			} else {
 				reply(m.ID, map[string]any{})
@@ -274,10 +285,16 @@ func init() {
 				reply(m.ID, map[string]any{"data": []any{}})
 			} else if childFailure {
 				reply(m.ID, map[string]any{"data": []any{}})
-			} else if lateFailure {
+			} else if lateFailure || retainedFailure {
 				if bg == 1 {
 					event("item/completed", map[string]any{"threadId": "native", "turnId": fmt.Sprintf("turn-%d", turnNo), "item": map[string]any{"id": fmt.Sprintf("build-%d", turnNo), "type": "commandExecution", "status": "failed", "exitCode": 1}})
 				}
+				if retainedFailure && (turnNo == 1 || bg <= 3) {
+					reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "retained", "processId": "service"}}})
+				} else {
+					reply(m.ID, map[string]any{"data": []any{}})
+				}
+			} else if recoveredCancel {
 				reply(m.ID, map[string]any{"data": []any{}})
 			} else if childBackground {
 				var params struct {
@@ -862,5 +879,83 @@ func TestRecoveredChildHistoryRestoresGrandchildSupervision(t *testing.T) {
 	}
 	if !completed {
 		t.Fatal("recovered parent never completed")
+	}
+}
+
+func TestRetainedServiceDoesNotMaskRequiredFailure(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_RETAINED_FAILURE", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	turns := 0
+	failed, backgroundFinished := false, false
+	err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "fixture", Dir: t.TempDir()}, func(k, _ string, v any) error {
+		switch k {
+		case "turn.started":
+			turns++
+		case "thread.execution.completed":
+			return errors.New("failed required work reported as success")
+		case "thread.execution.failed":
+			failed = true
+			if backgroundFinished || !strings.Contains(v.(map[string]string)["reason"], "exit 1") {
+				return fmt.Errorf("failure not reported while retained service running: %v", v)
+			}
+		case "thread.background_finished":
+			if !failed {
+				return errors.New("retained service stopped before failure reported")
+			}
+			backgroundFinished = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !failed || !backgroundFinished || turns != 2 {
+		t.Fatalf("turns=%d failed=%v backgroundFinished=%v", turns, failed, backgroundFinished)
+	}
+}
+
+func TestAcceptedInterruptBeforeRecoveredTurnIsApplied(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_RECOVERED_CANCEL", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	interrupted := false
+	err = s.Run(ctx, provider.Run{Recovery: true, Thread: protocol.Thread{ID: "thread", ExecutionID: "exec", NativeID: "native", TurnID: "turn-1", Model: "example", Effort: "medium"}, Prompt: "fixture", Dir: t.TempDir()}, func(k, _ string, _ any) error {
+		switch k {
+		case "thread.execution.started":
+			// The native ID is set, but thread/read has not returned the active turn yet.
+			return s.Control(ctx, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution"}})
+		case "thread.execution.interrupted":
+			interrupted = true
+		case "thread.execution.completed":
+			return errors.New("cancelled execution completed")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !interrupted {
+		t.Fatal("accepted cancellation was not applied to recovered turn")
 	}
 }

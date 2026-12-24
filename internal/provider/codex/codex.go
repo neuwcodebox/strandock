@@ -325,12 +325,18 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 				s.restoreOwnedItems(*latest)
 			}
 			s.setTurn(latest.ID)
+			if err := s.applyRecoveredCancellation(ctx); err != nil {
+				return err
+			}
 			return s.observe(ctx, th.Thread.ID, emit, latest)
 		}
 		// A persisted completed Turn may still own a background job. Recover
 		// its recorded result rather than launching the original request again.
 		if latest != nil && latest.ID == r.Thread.TurnID && latest.Status == "completed" && latest.finalText() != "" {
 			s.setTurn(latest.ID)
+			if err := s.applyRecoveredCancellation(ctx); err != nil {
+				return err
+			}
 			return s.observe(ctx, th.Thread.ID, emit, latest)
 		}
 		r.Prompt = "Recover the previous authorized task. Inspect the existing workspace and existing external effects before doing anything; NEVER repeat a potentially committed side effect if its state is uncertain. Continue safe remaining work, or report a genuine blocker. Original request:\n" + r.Prompt
@@ -460,6 +466,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 		}
 	}
 	backgroundReported, finishedReported := false, false
+	retainedProcesses := map[string]bool{}
 	seenChildTurns := map[string]bool{}
 	recordLateFailure := func(reason string) error {
 		if reason == "" || (result == "" && terminal == "") || s.wasCancelled() {
@@ -745,24 +752,36 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					}
 					backgroundReported = true
 				}
-				// A blocked goal is terminal for this execution, but not for its
-				// still-running descendants or terminals.
-				if goalBlocked && !finishedReported {
-					if err := emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": bounded(result)}); err != nil {
-						return err
+				// Retained services must not prevent reconciliation of failed
+				// required work. A blocked goal can be reported independently
+				// of still-running descendants and terminals.
+				if structured && report.RetainedBackground && report.Evidence != "" && be == nil {
+					for _, process := range bg.Data {
+						if process.ProcessID != "" {
+							retainedProcesses[process.ProcessID] = true
+						}
 					}
-					finishedReported = true
 				}
-				// Intentionally retained services stay supervised, with a distinct execution result.
-				if !s.wasCancelled() && !finishedReported && structured && report.Status == "completed" && report.RetainedBackground && report.Evidence != "" && len(failures) == 0 && be == nil && len(bg.Data) > 0 && len(s.activeChildren()) == 0 {
-					if err := emit("thread.execution.completed", active, map[string]string{"result": bounded(report.Summary + "\nVerification: " + report.Evidence)}); err != nil {
-						return err
+				onlyRetained := be == nil && len(bg.Data) > 0
+				retainedItems := map[string]bool{}
+				for _, process := range bg.Data {
+					if !retainedProcesses[process.ProcessID] {
+						onlyRetained = false
+						break
 					}
-					finishedReported = true
+					retainedItems[process.ItemID] = true
 				}
-				continue
+				for item := range outstanding {
+					if !retainedItems[item] {
+						onlyRetained = false
+						break
+					}
+				}
+				if finishedReported || (!goalBlocked && (s.wasCancelled() || !onlyRetained || len(s.activeChildren()) > 0)) {
+					continue
+				}
 			}
-			if backgroundReported {
+			if !running && backgroundReported {
 				if err := emit("thread.background_finished", active, map[string]bool{"background_active": false}); err != nil {
 					return err
 				}
@@ -772,71 +791,86 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			if finishedReported {
 				return nil
 			}
-			if goalBlocked {
-				return emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": bounded(result)})
+			// Derive the same execution outcome whether all terminals have
+			// ended or a verified, intentionally retained service remains.
+			kind, summary, reason := "", result, ""
+			switch {
+			case goalBlocked:
+				kind, reason = "thread.execution.blocked", "provider goal "+goal
+			case terminal == "interrupted" || s.wasCancelled():
+				kind = "thread.execution.interrupted"
+			case terminal != "completed":
+				kind, reason = "thread.execution.failed", "provider terminal state: "+terminal
+			case !structured:
+				kind, reason = "thread.execution.blocked", "provider did not return structured outcome; completion unverified"
+			case len(failures) > 0 && report.Status == "blocked":
+				kind, summary, reason = "thread.execution.blocked", report.Summary, strings.Join(failures, "\n")
+			case len(failures) > 0 && reconciledFailure:
+				kind, summary, reason = "thread.execution.failed", report.Summary, strings.Join(failures, "\n")
+			case report.Status == "incomplete" && len(failures) == 0 && report.Summary == lastIncomplete:
+				kind, summary, reason = "thread.execution.blocked", report.Summary, "repeated identical incomplete outcome"
+			case report.Status == "incomplete" || len(failures) > 0:
+				// Continue below, even with an intentionally retained service.
+			case report.Status != "completed" || report.Evidence == "":
+				kind, summary, reason = "thread.execution.blocked", report.Summary, "provider reported blocked or unverified outcome"
+			default:
+				kind, summary = "thread.execution.completed", report.Summary+"\nVerification: "+report.Evidence
 			}
-			if terminal == "interrupted" || s.wasCancelled() {
-				return emit("thread.execution.interrupted", active, map[string]string{"result": bounded(result)})
-			}
-			if terminal != "completed" {
-				return emit("thread.execution.failed", active, map[string]string{"result": bounded(result), "reason": "provider terminal state: " + terminal})
-			}
-			if !structured {
-				return emit("thread.execution.blocked", active, map[string]string{"result": bounded(result), "reason": "provider did not return structured outcome; completion unverified"})
-			}
-			if len(failures) > 0 && report.Status == "blocked" {
-				return emit("thread.execution.blocked", active, map[string]string{"result": bounded(report.Summary), "reason": bounded(strings.Join(failures, "\n"))})
-			}
-			if len(failures) > 0 && reconciledFailure {
-				return emit("thread.execution.failed", active, map[string]string{"result": bounded(report.Summary), "reason": bounded(strings.Join(failures, "\n"))})
-			}
-			if report.Status == "incomplete" || len(failures) > 0 {
-				if len(failures) == 0 && report.Summary == lastIncomplete {
-					return emit("thread.execution.blocked", active, map[string]string{"result": bounded(report.Summary), "reason": "repeated identical incomplete outcome"})
+			if kind != "" {
+				payload := map[string]string{"result": bounded(summary)}
+				if reason != "" {
+					payload["reason"] = bounded(reason)
 				}
-				lastIncomplete = report.Summary
-				var next struct {
-					Turn struct {
-						ID string `json:"id"`
-					} `json:"turn"`
-				}
-				msg := "Continue the original request, using existing work and avoiding duplicate side effects. Finish remaining work or report a real blocker. Return the same result schema."
-				if len(failures) > 0 {
-					msg += " A background command failed or a child turn did not complete after the earlier report. Inspect its outcome and reconcile the actual result before claiming success:\n" + bounded(strings.Join(failures, "\n"))
-					failures = nil
-					reconciledFailure = true
-				}
-				s.launchMu.Lock()
-				if s.wasCancelled() {
-					s.launchMu.Unlock()
-					return emit("thread.execution.interrupted", active, map[string]string{"reason": "execution interrupted before continuation"})
-				}
-				qctx, cancel = context.WithTimeout(ctx, 60*time.Second)
-				err := s.rpc.call(qctx, "turn/start", map[string]any{"threadId": thread, "input": []map[string]string{{"type": "text", "text": msg}}, "outputSchema": completionSchema()}, &next)
-				cancel()
-				if err == nil && next.Turn.ID != "" {
-					s.setTurn(next.Turn.ID)
-				}
-				s.launchMu.Unlock()
-				if err != nil {
-					return fmt.Errorf("continuation failed: %w", err)
-				}
-				if next.Turn.ID == "" {
-					return errors.New("provider omitted continuation turn ID")
-				}
-				announcedTurn = next.Turn.ID
-				if err := emit("turn.started", announcedTurn, map[string]string{}); err != nil {
+				if err := emit(kind, active, payload); err != nil {
 					return err
 				}
-				terminal = ""
-				result = ""
-				terminalAt = time.Time{}
+				if !running {
+					return nil
+				}
+				finishedReported = true
 				continue
 			}
-			if report.Status != "completed" || report.Evidence == "" {
-				return emit("thread.execution.blocked", active, map[string]string{"result": bounded(report.Summary), "reason": "provider reported blocked or unverified outcome"})
+			lastIncomplete = report.Summary
+			var next struct {
+				Turn struct {
+					ID string `json:"id"`
+				} `json:"turn"`
 			}
-			return emit("thread.execution.completed", active, map[string]string{"result": bounded(report.Summary + "\nVerification: " + report.Evidence)})
+			msg := "Continue the original request, using existing work and avoiding duplicate side effects. Finish remaining work or report a real blocker. Return the same result schema."
+			if len(failures) > 0 {
+				msg += " A background command failed or a child turn did not complete after the earlier report. Inspect its outcome and reconcile the actual result before claiming success:\n" + bounded(strings.Join(failures, "\n"))
+				failures = nil
+				reconciledFailure = true
+			}
+			s.launchMu.Lock()
+			if s.wasCancelled() {
+				s.launchMu.Unlock()
+				if running {
+					continue
+				}
+				return emit("thread.execution.interrupted", active, map[string]string{"reason": "execution interrupted before continuation"})
+			}
+			qctx, cancel = context.WithTimeout(ctx, 60*time.Second)
+			err := s.rpc.call(qctx, "turn/start", map[string]any{"threadId": thread, "input": []map[string]string{{"type": "text", "text": msg}}, "outputSchema": completionSchema()}, &next)
+			cancel()
+			if err == nil && next.Turn.ID != "" {
+				s.setTurn(next.Turn.ID)
+			}
+			s.launchMu.Unlock()
+			if err != nil {
+				return fmt.Errorf("continuation failed: %w", err)
+			}
+			if next.Turn.ID == "" {
+				return errors.New("provider omitted continuation turn ID")
+			}
+			announcedTurn = next.Turn.ID
+			if err := emit("turn.started", announcedTurn, map[string]string{}); err != nil {
+				return err
+			}
+			terminal = ""
+			result = ""
+			terminalAt = time.Time{}
+			continue
 		}
 	}
 }
@@ -980,6 +1014,20 @@ func (s *session) interruptChild(ctx context.Context, id string) error {
 		}
 	}
 	return errors.Join(result, s.clearGoal(ctx, id), s.stopBackground(ctx, id, true))
+}
+
+// An execution stop can be accepted before the recovered native turn and its
+// owned descendants are known. Reapply it after restoring their identities.
+func (s *session) applyRecoveredCancellation(ctx context.Context) error {
+	if !s.wasCancelled() {
+		return nil
+	}
+	stop, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := s.Control(stop, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution"}}); err != nil {
+		return fmt.Errorf("recovered execution interruption failed: %w", err)
+	}
+	return nil
 }
 
 func (s *session) Control(ctx context.Context, cmd protocol.Command) error {

@@ -32,6 +32,9 @@ type HTTP struct {
 	cfg               HTTPConfig
 	log               *slog.Logger
 	publicBodySlots   chan struct{}
+	authBodySlots     chan struct{}
+	draftBodySlots    chan struct{}
+	authBodyTimeout   time.Duration
 	publicBodyTimeout time.Duration
 }
 
@@ -48,7 +51,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"))) {
 		return nil, errors.New("public URL must be HTTPS or loopback HTTP")
 	}
-	h := &HTTP{core: c, cfg: cfg, log: log, publicBodySlots: make(chan struct{}, 16), publicBodyTimeout: 5 * time.Second}
+	h := &HTTP{core: c, cfg: cfg, log: log, publicBodySlots: make(chan struct{}, 16), authBodySlots: make(chan struct{}, 32), draftBodySlots: make(chan struct{}, 16), authBodyTimeout: 15 * time.Second, publicBodyTimeout: 5 * time.Second}
 	direct, draft := h.mcp(false), h.mcp(true)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { jsonOut(w, 200, map[string]string{"status": "ok"}) })
@@ -79,18 +82,11 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("GET /requests/{thread}/{question}", h.requestPage)
 	mux.HandleFunc("POST /requests/{thread}/{question}", h.publicBody(65536, h.requestSubmit))
 	mux.Handle("/mcp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" {
-			if r.ContentLength > protocol.MaxMessage {
-				jsonOut(w, http.StatusRequestEntityTooLarge, Problem{"invalid", "MCP request exceeds size limit"})
-				return
-			}
-			r.Body = http.MaxBytesReader(w, r.Body, protocol.MaxMessage)
-		}
 		switch h.role(r) {
 		case "admin", "client":
-			direct.ServeHTTP(w, r)
+			h.authBody(direct.ServeHTTP)(w, r)
 		case "draft":
-			draft.ServeHTTP(w, r)
+			h.authBody(draft.ServeHTTP)(w, r)
 		default:
 			jsonOut(w, 401, Problem{"unauthorized", "authentication required"})
 		}
@@ -104,6 +100,10 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 		}()
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodPost {
+			r.Close = true
+			w.Header().Set("Connection", "close")
+		}
 		mux.ServeHTTP(w, r)
 	}), nil
 }
@@ -112,10 +112,28 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 // precede reading it. Bound both the body-read lifetime and concurrency. The
 // response closes the connection rather than draining a rejected slow body.
 func (h *HTTP) publicBody(limit int64, next http.HandlerFunc) http.HandlerFunc {
+	return boundedBody(limit, h.publicBodySlots, h.publicBodyTimeout, next)
+}
+
+func (h *HTTP) authBody(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			next(w, r)
+			return
+		}
+		slots := h.authBodySlots
+		if h.role(r) == "draft" {
+			slots = h.draftBodySlots
+		}
+		boundedBody(protocol.MaxMessage, slots, h.authBodyTimeout, next)(w, r)
+	}
+}
+
+func boundedBody(limit int64, slots chan struct{}, timeout time.Duration, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Close = true
 		w.Header().Set("Connection", "close")
-		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.publicBodyTimeout)); err != nil {
+		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout)); err != nil {
 			jsonOut(w, http.StatusServiceUnavailable, Problem{"unavailable", "body read deadline unavailable"})
 			return
 		}
@@ -124,10 +142,10 @@ func (h *HTTP) publicBody(limit int64, next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		select {
-		case h.publicBodySlots <- struct{}{}:
-			defer func() { <-h.publicBodySlots }()
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
 		default:
-			jsonOut(w, http.StatusTooManyRequests, Problem{"rate_limit", "registration or approval requests busy"})
+			jsonOut(w, http.StatusTooManyRequests, Problem{"rate_limit", "request body capacity exhausted"})
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
@@ -158,7 +176,7 @@ func (h *HTTP) only(mode string, handler http.HandlerFunc) http.HandlerFunc {
 			jsonOut(w, 403, Problem{"forbidden", "operation not authorized for this credential"})
 			return
 		}
-		handler(w, r)
+		h.authBody(handler)(w, r)
 	}
 }
 func jsonOut(w http.ResponseWriter, status int, v any) {
