@@ -9,7 +9,9 @@ import (
 	"github.com/neuwcodebox/strandock/internal/store"
 )
 
+type commandBudget struct{ worker, global int64 }
 type resourceLimits struct {
+	commandBytes      map[string]commandBudget
 	controlCount      int
 	interruptCount    int
 	pendingInterrupts int
@@ -27,7 +29,11 @@ type resourceLimits struct {
 }
 
 func defaultResourceLimits() resourceLimits {
-	return resourceLimits{eventBytes: 256 << 20, eventCount: 100000, draftBytes: 32 << 20, draftCount: 64, draftRate: 30, pendingCommands: 256, artifactCount: 1024, artifactRate: 30, controlRate: 120, controlCount: 4096, interruptCount: 4096, pendingInterrupts: 1024, pendingInputs: 256, inputCount: 4096}
+	return resourceLimits{commandBytes: map[string]commandBudget{
+		"regular":   {worker: 256 << 20, global: 1 << 30},
+		"input":     {worker: 64 << 20, global: 128 << 20},
+		"interrupt": {worker: 16 << 20, global: 64 << 20},
+	}, eventBytes: 256 << 20, eventCount: 100000, draftBytes: 32 << 20, draftCount: 64, draftRate: 30, pendingCommands: 256, artifactCount: 1024, artifactRate: 30, controlRate: 120, controlCount: 4096, interruptCount: 4096, pendingInterrupts: 1024, pendingInputs: 256, inputCount: 4096}
 }
 
 // Registered workers can submit only bounded lifecycle events they actually own.

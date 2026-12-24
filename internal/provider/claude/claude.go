@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"sync"
@@ -68,21 +69,18 @@ func (e Engine) Open(ctx context.Context) (provider.Session, error) {
 }
 
 type session struct {
-	cmd           *exec.Cmd
-	in            io.WriteCloser
-	out           io.Reader
-	mu            sync.Mutex
-	once          sync.Once
-	model, effort string
-	turnID        string
-	terminal      bool
+	cmd                  *exec.Cmd
+	in                   io.WriteCloser
+	out                  io.Reader
+	mu                   sync.Mutex
+	once                 sync.Once
+	model, effort        string
+	turnID               string
+	terminal             bool
+	started              bool
+	cancelledBeforeStart bool
 }
 
-func (s *session) send(v any) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return json.NewEncoder(s.in).Encode(v)
-}
 func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) error {
 	if r.Thread.NativeID == "" {
 		if r.Thread.Model == "" {
@@ -95,15 +93,21 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	if r.Recovery {
 		r.Prompt = "Recover the previous authorized task. Inspect existing state and avoid duplicating side effects. Continue safe remaining work, or report a genuine blocker. Original request:\n" + r.Prompt
 	}
-	if e := s.send(map[string]any{"type": "start", "cwd": r.Dir, "prompt": r.Prompt, "native_id": r.Thread.NativeID, "model": r.Thread.Model, "effort": r.Thread.Effort}); e != nil {
-		return e
+	turn := r.Thread.ExecutionID
+	s.mu.Lock()
+	if s.cancelledBeforeStart || ctx.Err() != nil {
+		s.mu.Unlock()
+		return emit("thread.execution.interrupted", turn, map[string]string{"reason": "execution interrupted before native start"})
+	}
+	s.turnID = turn
+	err := json.NewEncoder(s.in).Encode(map[string]any{"type": "start", "cwd": r.Dir, "prompt": r.Prompt, "native_id": r.Thread.NativeID, "model": r.Thread.Model, "effort": r.Thread.Effort})
+	s.started = err == nil
+	s.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("%w: %v", provider.ErrSessionLost, err)
 	}
 	scanner := bufio.NewScanner(s.out)
 	scanner.Buffer(make([]byte, 64*1024), protocol.MaxMessage)
-	turn := r.Thread.ExecutionID
-	s.mu.Lock()
-	s.turnID = turn
-	s.mu.Unlock()
 	terminal, background := false, false
 	for scanner.Scan() {
 		var m struct {
@@ -162,16 +166,23 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		return e
 	}
 	if background {
-		return errors.New("Claude SDK process ended before background termination was verified")
+		return fmt.Errorf("%w: Claude SDK process ended before background termination was verified", provider.ErrSessionLost)
 	}
 	if !terminal {
-		return errors.New("Claude SDK process ended without a terminal result")
+		return fmt.Errorf("%w: Claude SDK process ended without a terminal result", provider.ErrSessionLost)
 	}
 	return nil
 }
 func (s *session) Control(ctx context.Context, c protocol.Command) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.started {
+		if c.Kind == "interrupt" && c.Control.Scope == "execution" && c.Control.TurnID == "" {
+			s.cancelledBeforeStart = true
+			return nil
+		}
+		return errors.New("native session is not ready")
+	}
 	if c.Control.TurnID != "" && c.Control.TurnID != s.turnID {
 		return errors.New("turn changed")
 	}

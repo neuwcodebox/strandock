@@ -56,6 +56,8 @@ func init() {
 	childTerminated := false
 	lateFailure := os.Getenv("STRANDOCK_FAKE_LATE_FAILURE") == "1"
 	childFailure := os.Getenv("STRANDOCK_FAKE_CHILD_FAILURE") == "1"
+	nestedRecovery := os.Getenv("STRANDOCK_FAKE_NESTED_RECOVERY") == "1"
+	grandchildPolls := 0
 	turnNo := 0
 	var cwd string
 	reply := func(id json.RawMessage, v any) { _ = enc.Encode(map[string]any{"id": id, "result": v}) }
@@ -89,9 +91,29 @@ func init() {
 				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "configured model/effort missing"}})
 				continue
 			}
+			if nestedRecovery {
+				cwd = params.CWD
+			}
 			reply(m.ID, map[string]any{"thread": map[string]string{"id": "native"}, "model": "example", "reasoningEffort": "medium"})
 		case "thread/read":
-			if childFailure {
+			if nestedRecovery {
+				var params struct {
+					ThreadID string `json:"threadId"`
+				}
+				_ = json.Unmarshal(m.Params, &params)
+				var items []map[string]any
+				id := "turn-1"
+				switch params.ThreadID {
+				case "native":
+					items = []map[string]any{{"id": "spawn-child", "type": "collabAgentToolCall", "agentsStates": map[string]any{"child": map[string]string{"status": "completed"}}}, {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"recovered result","evidence":"fixture","retained_background":false}`}}
+				case "child":
+					id = "child-turn"
+					items = []map[string]any{{"id": "spawn-grandchild", "type": "collabAgentToolCall", "agentsStates": map[string]any{"grandchild": map[string]string{"status": "running"}}}}
+				case "grandchild":
+					id = "grandchild-turn"
+				}
+				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "idle"}, "turns": []map[string]any{{"id": id, "status": "completed", "items": items}}}})
+			} else if childFailure {
 				var params struct {
 					ThreadID     string `json:"threadId"`
 					IncludeTurns bool   `json:"includeTurns"`
@@ -116,6 +138,10 @@ func init() {
 			}
 		case "turn/start":
 			turnNo++
+			if nestedRecovery {
+				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "recovery must not start an original turn"}})
+				continue
+			}
 			if childFailure {
 				id := fmt.Sprintf("turn-%d", turnNo)
 				child := fmt.Sprintf("child-%d", turnNo)
@@ -232,7 +258,21 @@ func init() {
 			reply(m.ID, map[string]bool{"terminated": true})
 		case "thread/backgroundTerminals/list":
 			bg++
-			if childFailure {
+			if nestedRecovery {
+				var params struct {
+					ThreadID string `json:"threadId"`
+				}
+				_ = json.Unmarshal(m.Params, &params)
+				if params.ThreadID == "grandchild" {
+					grandchildPolls++
+					if grandchildPolls == 1 {
+						reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "nested-bg", "processId": "nested-process"}}})
+						continue
+					}
+					_ = os.WriteFile(filepath.Join(cwd, "nested-confirmed"), []byte("done"), 0600)
+				}
+				reply(m.ID, map[string]any{"data": []any{}})
+			} else if childFailure {
 				reply(m.ID, map[string]any{"data": []any{}})
 			} else if lateFailure {
 				if bg == 1 {
@@ -789,5 +829,38 @@ func TestLateChildTurnFailuresRequireReconciliation(t *testing.T) {
 	}
 	if !failed || turns != 2 {
 		t.Fatalf("child reconciliation: turns=%d failed=%v", turns, failed)
+	}
+}
+
+func TestRecoveredChildHistoryRestoresGrandchildSupervision(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_NESTED_RECOVERY", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	dir := t.TempDir()
+	completed := false
+	err = s.Run(ctx, provider.Run{Recovery: true, Thread: protocol.Thread{ID: "thread", ExecutionID: "exec", NativeID: "native", TurnID: "turn-1", Model: "example", Effort: "medium"}, Prompt: "original", Dir: dir}, func(k, _ string, _ any) error {
+		if k == "thread.execution.completed" {
+			completed = true
+			if _, err := os.Stat(filepath.Join(dir, "nested-confirmed")); err != nil {
+				return fmt.Errorf("grandchild termination unverified: %w", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !completed {
+		t.Fatal("recovered parent never completed")
 	}
 }

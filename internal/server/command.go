@@ -34,13 +34,33 @@ func commandPriority(kind string) int {
 	}
 }
 
-func validateCommandSize(cmd protocol.Command) error {
+func (c *Core) checkCommandBudget(t *store.Tx, cmd protocol.Command) error {
 	payload, err := json.Marshal(cmd)
 	if err != nil {
 		return err
 	}
 	if len(payload) > protocol.MaxCommandBytes {
 		return problem("invalid", "serialized command exceeds transport limit")
+	}
+	lane := "regular"
+	switch cmd.Kind {
+	case "interrupt":
+		lane = "interrupt"
+	case "answer", "approve":
+		lane = "input"
+	}
+	budget := c.limits.commandBytes[lane]
+	worker, err := t.PendingCommandBytes(cmd.Thread.WorkerID, lane)
+	if err != nil {
+		return err
+	}
+	global, err := t.PendingCommandBytes("", lane)
+	if err != nil {
+		return err
+	}
+	size := int64(len(payload))
+	if size > budget.worker-worker || size > budget.global-global {
+		return problem("capacity", "server pending command byte quota reached")
 	}
 	return nil
 }

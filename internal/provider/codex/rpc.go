@@ -4,8 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
+
 	"fmt"
+	"github.com/neuwcodebox/strandock/internal/provider"
 	"io"
 	"os/exec"
 	"sync"
@@ -101,7 +102,10 @@ func (c *rpc) read(out io.Reader) {
 func (c *rpc) send(v any) error {
 	c.writes.Lock()
 	defer c.writes.Unlock()
-	return json.NewEncoder(c.in).Encode(v)
+	if err := json.NewEncoder(c.in).Encode(v); err != nil {
+		return fmt.Errorf("%w: %v", provider.ErrSessionLost, err)
+	}
+	return nil
 }
 func (c *rpc) call(ctx context.Context, method string, params any, out any) error {
 	id := c.serial.Add(1)
@@ -118,7 +122,7 @@ func (c *rpc) call(ctx context.Context, method string, params any, out any) erro
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-c.done:
-		return errors.New("app server connection closed")
+		return fmt.Errorf("%w: app server connection closed", provider.ErrSessionLost)
 	case m := <-ch:
 		if m.Error != nil {
 			return m.Error

@@ -333,3 +333,33 @@ func TestRetainedBackgroundFailureNotifiesWithoutRewritingOutcome(t *testing.T) 
 		t.Fatal(err)
 	}
 }
+
+func TestCentralCommandByteQuotasReserveEmergencyCapacity(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.limits.commandBytes["regular"] = commandBudget{worker: 4096, global: 7000}
+	first, second, third := registeredWorker(t, c, ctx, "first"), registeredWorker(t, c, ctx, "second"), registeredWorker(t, c, ctx, "third")
+	for _, w := range []protocol.Credentials{first, second, third} {
+		if _, err := c.Poll(ctx, w.ID, w.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: w.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := func(w protocol.Credentials, id string) (StartResult, error) {
+		return c.Start(ctx, protocol.Start{WorkerID: w.ID, Provider: "codex", Prompt: strings.Repeat("x", 2500), RequestID: id})
+	}
+	a, err := start(first, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = start(first, "first-over-budget")
+	errorCode(t, err, "capacity")
+	if _, err := start(second, "second"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = start(third, "third-global-limit")
+	errorCode(t, err, "capacity")
+	if err := c.Control(ctx, "interrupt", protocol.Control{ThreadID: a.ThreadID, ExecutionID: a.ExecutionID, Scope: "execution", RequestID: "urgent"}, false); err != nil {
+		t.Fatal(err)
+	}
+}

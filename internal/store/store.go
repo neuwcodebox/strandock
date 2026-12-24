@@ -47,6 +47,7 @@ func Open(path string) (*DB, error) {
  CREATE TABLE IF NOT EXISTS objects(kind TEXT NOT NULL,id TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(kind,id));
  CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,thread_id TEXT NOT NULL,data BLOB NOT NULL);
  CREATE INDEX IF NOT EXISTS command_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.thread.worker_id'));
+ CREATE INDEX IF NOT EXISTS command_budget ON objects(kind,json_extract(CAST(data AS TEXT),'$.delivered'),json_extract(CAST(data AS TEXT),'$.kind'),json_extract(CAST(data AS TEXT),'$.thread.worker_id'),length(data));
  CREATE INDEX IF NOT EXISTS materialized_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.worker_id'));
  CREATE INDEX IF NOT EXISTS delivery_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.event.worker_id'));
  CREATE INDEX IF NOT EXISTS delivery_execution ON objects(kind,json_extract(CAST(data AS TEXT),'$.event.execution_id'),id);
@@ -255,6 +256,28 @@ func (t *Tx) PendingCommands(worker string) ([]protocol.Command, error) {
 func (t *Tx) PendingCommandCount(worker string) (int, error) {
 	var n int
 	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.thread.worker_id')=? AND json_extract(CAST(data AS TEXT),'$.delivered')=0", worker).Scan(&n)
+	return n, err
+}
+
+// PendingCommandBytes charges serialized commands in independent control lanes.
+// An empty worker selects the server-wide usage for the same lane.
+func (t *Tx) PendingCommandBytes(worker, lane string) (int64, error) {
+	q := "SELECT coalesce(sum(length(data)),0) FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.delivered')=0"
+	var args []any
+	if worker != "" {
+		q += " AND json_extract(CAST(data AS TEXT),'$.thread.worker_id')=?"
+		args = append(args, worker)
+	}
+	switch lane {
+	case "interrupt":
+		q += " AND json_extract(CAST(data AS TEXT),'$.kind')='interrupt'"
+	case "input":
+		q += " AND json_extract(CAST(data AS TEXT),'$.kind') IN ('answer','approve')"
+	default:
+		q += " AND json_extract(CAST(data AS TEXT),'$.kind') NOT IN ('interrupt','answer','approve')"
+	}
+	var n int64
+	err := t.tx.QueryRow(q, args...).Scan(&n)
 	return n, err
 }
 

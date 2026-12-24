@@ -4,8 +4,13 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/neuwcodebox/strandock/internal/protocol"
 )
+
+// ErrSessionLost marks a transport/process exit whose outcome is uncertain.
+// Workers may reconcile an existing native session, never blindly replay it.
+var ErrSessionLost = errors.New("provider session lost")
 
 type Run struct {
 	Recovery bool

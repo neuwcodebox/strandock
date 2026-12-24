@@ -127,9 +127,15 @@ func (w *Worker) reconcile(ctx context.Context) error {
 			r.State = "done"
 			if r.Command.Kind == "start" || r.Command.Kind == "resume" {
 				var loc localThread
-				found := t.Get("local_threads", r.Command.Thread.ID, &loc) == nil
+				lookupErr := t.Get("local_threads", r.Command.Thread.ID, &loc)
+				if lookupErr != nil && !errors.Is(lookupErr, store.ErrNotFound) {
+					return lookupErr
+				}
+				found := lookupErr == nil
 				var cancelled bool
-				_ = t.Get("cancelled", r.Command.ExecutionID, &cancelled)
+				if err := t.Get("cancelled", r.Command.ExecutionID, &cancelled); err != nil && !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
 				if found && loc.Thread.ExecutionID == r.Command.ExecutionID && !protocol.Active(loc.Thread.State) && loc.Thread.State != "queued" {
 					// A durable terminal result already exists. Only record uncertainty about surviving background work.
 					if loc.Thread.Background {
@@ -138,7 +144,7 @@ func (w *Worker) reconcile(ctx context.Context) error {
 							return e
 						}
 					}
-				} else if found && loc.Thread.NativeID != "" && loc.Thread.FilesAvailable && !cancelled {
+				} else if found && loc.Thread.ExecutionID == r.Command.ExecutionID && loc.Thread.NativeID != "" && loc.Thread.FilesAvailable && !cancelled {
 					if _, statErr := os.Stat(loc.Path); statErr == nil {
 						r.State = "pending"
 						r.Command.Kind = "resume"
@@ -152,7 +158,11 @@ func (w *Worker) reconcile(ctx context.Context) error {
 						}
 					}
 				}
-				if r.State == "done" && (!found || protocol.Active(loc.Thread.State) || loc.Thread.State == "queued") {
+				if r.State == "done" && !cancelled && !r.Command.Recovery && (!found || loc.Thread.ExecutionID != r.Command.ExecutionID || loc.Thread.State == "queued" && loc.Thread.NativeID == "") {
+					// No native call can precede the durable start-state write.
+					r.State = "pending"
+				}
+				if r.State == "done" && (!found || loc.Thread.ExecutionID != r.Command.ExecutionID || protocol.Active(loc.Thread.State) || loc.Thread.State == "queued") {
 					kind := "thread.execution.blocked"
 					if cancelled {
 						kind = "thread.execution.interrupted"
@@ -514,6 +524,8 @@ func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 				}
 			}
 			switch kind {
+			case "thread.execution.recovering":
+				loc.Thread.State = "recovering"
 			case "thread.execution.started", "turn.started":
 				loc.Thread.State = "running"
 				if turn != "" {
@@ -614,15 +626,25 @@ func (w *Worker) run(ctx context.Context, x *running) {
 	}
 	th := loc.Thread
 	th.ExecutionID = cmd.ExecutionID
+	if !cmd.Recovery {
+		th.TurnID = ""
+	}
 	th.Questions = nil
 	th.Model = cmd.Thread.Model
 	th.Effort = cmd.Thread.Effort
 	th.Persistent = cmd.Thread.Persistent
-	_ = w.db.Update(ctx, func(t *store.Tx) error {
+	if err = w.db.Update(ctx, func(t *store.Tx) error {
 		loc.Thread = th
 		loc.Thread.State = "starting"
 		return t.Put("local_threads", th.ID, loc)
-	})
+	}); err != nil {
+		_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": err.Error()})
+		return
+	}
+	w.runProvider(ctx, x, eng, provider.Run{Thread: th, Prompt: cmd.Prompt, Dir: loc.Path, Recovery: cmd.Recovery})
+}
+
+func (w *Worker) openProvider(ctx context.Context, cmd protocol.Command, eng provider.Engine) (provider.Session, error) {
 	var s provider.Session
 	var e error
 	for attempt := 0; attempt < 4; attempt++ {
@@ -640,24 +662,118 @@ func (w *Worker) run(ctx context.Context, x *running) {
 			break
 		}
 	}
-	if e != nil {
-		_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": e.Error()})
-		return
-	}
-	w.mu.Lock()
-	x.session = s
-	w.mu.Unlock()
-	if e = s.Run(ctx, provider.Run{Thread: th, Prompt: cmd.Prompt, Dir: loc.Path, Recovery: cmd.Recovery}, func(k, t string, v any) error { return w.emit(cmd, k, t, v) }); e != nil {
-		typ := "thread.execution.blocked"
-		var state localThread
-		if w.db.Update(context.Background(), func(t *store.Tx) error { return t.Get("local_threads", cmd.Thread.ID, &state) }) == nil && state.Thread.Background && !protocol.Active(state.Thread.State) {
-			typ = "thread.background_unknown"
-		} else if errors.Is(e, context.Canceled) {
-			typ = "thread.execution.interrupted"
+	return s, e
+}
+
+func (w *Worker) runProvider(ctx context.Context, x *running, eng provider.Engine, r provider.Run) {
+	cmd := x.cmd
+	const maxRecoveries = 2
+	for attempt := 0; ; attempt++ {
+		s, err := w.openProvider(ctx, cmd, eng)
+		if err == nil {
+			w.mu.Lock()
+			x.session = s
+			w.mu.Unlock()
+			err = s.Run(ctx, r, func(kind, turn string, payload any) error { return w.emit(cmd, kind, turn, payload) })
+			w.mu.Lock()
+			x.session = nil
+			w.mu.Unlock()
+			_ = s.Close()
+			if err == nil {
+				return
+			}
 		}
-		_ = w.emit(cmd, typ, "", map[string]string{"reason": e.Error()})
+		var loc localThread
+		var cancelled bool
+		stateErr := w.db.Update(context.Background(), func(t *store.Tx) error {
+			if err := t.Get("cancelled", cmd.ExecutionID, &cancelled); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			return t.Get("local_threads", cmd.Thread.ID, &loc)
+		})
+		if stateErr == nil && loc.Thread.ExecutionID == cmd.ExecutionID && !protocol.Active(loc.Thread.State) && loc.Thread.State != "queued" {
+			// Do not rewrite a durable outcome when only its provider transport
+			// failed; any previously retained service may require inspection.
+			if loc.Thread.Background {
+				_ = w.emit(cmd, "thread.background_unknown", "", map[string]string{"reason": err.Error()})
+			}
+			return
+		}
+		if ctx.Err() != nil || cancelled || errors.Is(err, context.Canceled) {
+			_ = w.emit(cmd, "thread.execution.interrupted", "", map[string]string{"reason": "execution interrupted during provider recovery"})
+			if loc.Thread.Background {
+				_ = w.emit(cmd, "thread.background_unknown", "", map[string]string{"reason": "background termination could not be verified"})
+			}
+			return
+		}
+		if attempt >= maxRecoveries || !errors.Is(err, provider.ErrSessionLost) || stateErr != nil || loc.Thread.ExecutionID != cmd.ExecutionID || loc.Thread.NativeID == "" || !loc.Thread.FilesAvailable || !w.ownedRecoveryPath(loc) {
+			_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": err.Error()})
+			if loc.Thread.Background {
+				_ = w.emit(cmd, "thread.background_unknown", "", map[string]string{"reason": "background termination could not be verified"})
+			}
+			return
+		}
+		// The previous process is gone, so outstanding RPC requests cannot be
+		// answered safely. The resumed provider may present new requests.
+		for _, q := range loc.Thread.Questions {
+			if e := w.emit(cmd, "thread.request_resolved", q.TurnID, map[string]string{"question_id": q.ID}); e != nil {
+				_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": e.Error()})
+				return
+			}
+		}
+		loc.Thread.Questions = nil
+		if e := w.emit(cmd, "thread.execution.recovering", "", map[string]string{"reason": "provider process exited; reconciling saved native session"}); e != nil {
+			_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": e.Error()})
+			return
+		}
+		r.Thread = loc.Thread
+		r.Recovery = true
+		r.Dir = loc.Path
+		// Preserve the recovery marker through a subsequent Worker restart.
+		if e := w.db.Update(ctx, func(t *store.Tx) error {
+			var rec record
+			if err := t.Get("commands", cmd.ID, &rec); err != nil {
+				return err
+			}
+			rec.Command.Recovery = true
+			rec.Command.Thread = loc.Thread
+			rec.Command.Kind = "resume"
+			rec.Command.Files = nil
+			rec.Command.ExpiresAt = nil
+			return t.Put("commands", cmd.ID, rec)
+		}); e != nil {
+			_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": e.Error()})
+			return
+		}
+		select {
+		case <-ctx.Done():
+			_ = w.emit(cmd, "thread.execution.interrupted", "", map[string]string{"reason": "execution interrupted before recovery"})
+			if loc.Thread.Background {
+				_ = w.emit(cmd, "thread.background_unknown", "", map[string]string{"reason": "background termination could not be verified"})
+			}
+			return
+		case <-time.After(time.Duration(1<<attempt) * time.Second):
+		}
 	}
 }
+
+func (w *Worker) ownedRecoveryPath(loc localThread) bool {
+	root, err := filepath.EvalSymlinks(w.cfg.WorkspaceRoot)
+	if err != nil {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(loc.Path)
+	if err != nil {
+		return false
+	}
+	relative, err := filepath.Rel(root, real)
+	if err != nil || relative != loc.Thread.ID {
+		return false
+	}
+	info, err := os.Stat(real)
+	return err == nil && info.IsDir()
+}
+
 func (w *Worker) space(ctx context.Context, cmd protocol.Command) (localThread, error) {
 	var loc localThread
 	if e := w.cleanInactive(ctx, cmd.Thread.ID); e != nil {

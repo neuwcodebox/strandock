@@ -312,7 +312,7 @@ func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind stri
 		ctl = protocol.Control{AllowMissingFiles: ctl.AllowMissingFiles}
 	}
 	cmd := protocol.Command{ID: protocol.ID(), Thread: commandThread(th), Kind: kind, ExecutionID: ex.ID, Prompt: prompt, Control: ctl, ExpiresAt: expires, CreatedAt: c.now(), Files: files}
-	if e := validateCommandSize(cmd); e != nil {
+	if e := c.checkCommandBudget(t, cmd); e != nil {
 		return StartResult{}, e
 	}
 	for _, x := range []struct {
@@ -532,7 +532,7 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 		}
 		x = relevantControl(kind, x)
 		cmd := protocol.Command{ID: protocol.ID(), Thread: commandThread(th), Kind: kind, ExecutionID: th.ExecutionID, Control: x, CreatedAt: c.now()}
-		if e := validateCommandSize(cmd); e != nil {
+		if e := c.checkCommandBudget(t, cmd); e != nil {
 			return e
 		}
 		if kind == "artifact" {

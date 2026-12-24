@@ -148,8 +148,29 @@ func (s *session) trackChild(id string) {
 		return
 	}
 	s.mu.Lock()
-	s.descendants[id] = true
+	if id != s.nativeID {
+		s.descendants[id] = true
+	}
 	s.mu.Unlock()
+}
+
+// Restored child histories can contain additional spawned agents. Discover
+// recursively without resurrecting a descendant already verified quiescent.
+func (s *session) discoverDescendants(turns []recoveredTurn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, turn := range turns {
+		for _, item := range turn.Items {
+			for id := range item.Agents {
+				if id == "" || id == s.nativeID {
+					continue
+				}
+				if _, known := s.descendants[id]; !known {
+					s.descendants[id] = true
+				}
+			}
+		}
+	}
 }
 func (s *session) knownChild(id string) bool {
 	s.mu.Lock()
@@ -477,7 +498,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			return ctx.Err()
 		case m, ok := <-s.rpc.events:
 			if !ok {
-				return errors.New("provider stream ended before outcome was verified")
+				return fmt.Errorf("%w: app server stream ended before outcome was verified", provider.ErrSessionLost)
 			}
 			var n notice
 			_ = json.Unmarshal(m.Params, &n)
@@ -651,7 +672,11 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				qctx, cancel = context.WithTimeout(ctx, 5*time.Second)
 				err := s.rpc.call(qctx, "thread/read", map[string]any{"threadId": id, "includeTurns": true}, &state)
 				cancel()
-				if err != nil || state.Thread.Status.Type != "idle" && state.Thread.Status.Type != "notLoaded" {
+				if err != nil {
+					continue
+				}
+				s.discoverDescendants(state.Thread.Turns)
+				if state.Thread.Status.Type != "idle" && state.Thread.Status.Type != "notLoaded" {
 					continue
 				}
 				// Terminal notifications can be lost during reconnect; reconcile
@@ -936,7 +961,10 @@ func (s *session) interruptChild(ctx context.Context, id string) error {
 	var result error
 	if err := s.rpc.call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": true}, &live); err != nil {
 		result = err
-	} else if live.Thread.Status.Type == "active" {
+	} else {
+		s.discoverDescendants(live.Thread.Turns)
+	}
+	if live.Thread.Status.Type == "active" {
 		found := false
 		for _, turn := range live.Thread.Turns {
 			if turn.Status != "inProgress" {
@@ -995,8 +1023,23 @@ func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 		}
 		if x.Scope == "execution" {
 			interruptErr = errors.Join(interruptErr, s.clearGoal(ctx, native), s.stopBackground(ctx, native, false))
-			for _, child := range s.activeChildren() {
-				interruptErr = errors.Join(interruptErr, s.interruptChild(ctx, child))
+			visited := map[string]bool{}
+			for {
+				advanced := false
+				for _, child := range s.activeChildren() {
+					if visited[child] {
+						continue
+					}
+					if ctx.Err() != nil {
+						return errors.Join(interruptErr, ctx.Err())
+					}
+					visited[child] = true
+					advanced = true
+					interruptErr = errors.Join(interruptErr, s.interruptChild(ctx, child))
+				}
+				if !advanced {
+					break
+				}
 			}
 		}
 		return interruptErr
