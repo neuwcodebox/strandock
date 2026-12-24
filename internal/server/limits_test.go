@@ -1,0 +1,150 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/store"
+)
+
+func newLimitedCore(t *testing.T) (*Core, context.Context) {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "server.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return NewCore(db), context.Background()
+}
+
+func registeredWorker(t *testing.T, c *Core, ctx context.Context, name string) protocol.Credentials {
+	t.Helper()
+	code, err := c.issueCode(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := c.Register(ctx, protocol.Registration{Code: code, Name: name, Description: "quota test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cred
+}
+func errorCode(t *testing.T, err error, code string) {
+	t.Helper()
+	var p *Problem
+	if !errors.As(err, &p) || p.Code != code {
+		t.Fatalf("expected %s, got %v", code, err)
+	}
+}
+
+func TestDraftQuotasAndExpiry(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.limits.draftCount = 2
+	c.limits.draftRate = 1
+	d := Draft{Start: &protocol.Start{WorkerID: "w", Provider: "codex", Prompt: "test", RequestID: "req"}}
+	first, err := c.createDraft(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.createDraft(ctx, d)
+	errorCode(t, err, "rate_limit")
+	now = now.Add(time.Minute)
+	if _, err = c.createDraft(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	_, err = c.createDraft(ctx, d)
+	errorCode(t, err, "capacity")
+	now = now.Add(24 * time.Hour)
+	if err = c.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.draft(ctx, first.ID, false); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired draft retained: %v", err)
+	}
+	if _, err = c.createDraft(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	c.limits.draftBytes = 1
+	now = now.Add(time.Minute)
+	_, err = c.createDraft(ctx, d)
+	errorCode(t, err, "capacity")
+}
+
+func TestWorkerEventRateOwnershipAndIndependentQuotas(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.limits.eventCount = 2
+	first := registeredWorker(t, c, ctx, "first")
+	second := registeredWorker(t, c, ctx, "second")
+	poll := func(w protocol.Credentials, events ...protocol.Event) (protocol.Reply, error) {
+		return c.Poll(ctx, w.ID, w.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: w.ID, Name: "worker"}, Events: events})
+	}
+	ev := protocol.NewEvent(first.ID, "", "", "", "worker.update_failed", map[string]string{"reason": "test"})
+	invalid := ev
+	invalid.Type = "message.completed"
+	_, err := poll(first, invalid)
+	errorCode(t, err, "invalid")
+	if _, err = poll(first, ev); err != nil {
+		t.Fatal(err)
+	}
+	_, err = poll(first, ev)
+	errorCode(t, err, "rate_limit")
+	now = now.Add(time.Second)
+	if rep, err := poll(first, ev); err != nil || len(rep.EventAcks) != 1 {
+		t.Fatalf("duplicate: %+v %v", rep, err)
+	}
+	now = now.Add(time.Second)
+	if _, err = poll(first, protocol.NewEvent(first.ID, "", "", "", "worker.update_failed", nil)); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	_, err = poll(first, protocol.NewEvent(first.ID, "", "", "", "worker.update_failed", nil))
+	errorCode(t, err, "capacity")
+	if _, err = poll(second, protocol.NewEvent(second.ID, "", "", "", "worker.update_failed", nil)); err != nil {
+		t.Fatalf("one worker affected another: %v", err)
+	}
+}
+
+func TestProgressQuotaPreservesTerminalOutcome(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.limits.eventCount = 3
+	cred := registeredWorker(t, c, ctx, "worker")
+	poll := func(events ...protocol.Event) error {
+		now = now.Add(time.Second)
+		_, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}, Events: events})
+		return err
+	}
+	if err := poll(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "test", RequestID: "key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(kind string) protocol.Event {
+		return protocol.NewEvent(cred.ID, r.ThreadID, r.ExecutionID, "turn", kind, map[string]string{"result": "verified"})
+	}
+	if err = poll(event("message.delta"), event("message.delta")); err != nil {
+		t.Fatal(err)
+	}
+	if err = poll(event("thread.execution.completed")); err != nil {
+		t.Fatal(err)
+	}
+	v, err := c.read(ctx, r.ThreadID, r.ExecutionID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.ProgressHistoryTruncated || v.Execution.State != "completed" || v.Execution.Result != "verified" {
+		t.Fatalf("terminal record lost: %+v", v)
+	}
+}

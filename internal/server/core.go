@@ -27,12 +27,13 @@ func (e *Problem) Error() string     { return e.Message }
 func problem(code, msg string) error { return &Problem{code, msg} }
 
 type Core struct {
-	db  *store.DB
-	now func() time.Time
+	db     *store.DB
+	now    func() time.Time
+	limits resourceLimits
 }
 
 func NewCore(db *store.DB) *Core {
-	return &Core{db: db, now: func() time.Time { return time.Now().UTC() }}
+	return &Core{db: db, now: func() time.Time { return time.Now().UTC() }, limits: defaultResourceLimits()}
 }
 
 type registrationCode struct {
@@ -58,11 +59,12 @@ type Draft struct {
 	ExecutionID string            `json:"execution_id,omitempty"`
 }
 type ThreadView struct {
-	Thread     protocol.Thread     `json:"thread"`
-	Execution  *protocol.Execution `json:"execution,omitempty"`
-	Events     []protocol.Event    `json:"events"`
-	NextCursor int64               `json:"next_cursor"`
-	Deliveries []DeliveryStatus    `json:"notification_deliveries,omitempty"`
+	Thread                   protocol.Thread     `json:"thread"`
+	Execution                *protocol.Execution `json:"execution,omitempty"`
+	Events                   []protocol.Event    `json:"events"`
+	NextCursor               int64               `json:"next_cursor"`
+	Deliveries               []DeliveryStatus    `json:"notification_deliveries,omitempty"`
+	ProgressHistoryTruncated bool                `json:"progress_history_truncated,omitempty"`
 }
 type StartResult struct {
 	ThreadID    string `json:"thread_id"`
@@ -196,6 +198,9 @@ func (c *Core) startTx(t *store.Tx, x protocol.Start) (StartResult, error) {
 	if e := t.Get("workers", x.WorkerID, &w); e != nil || w.Revoked {
 		return StartResult{}, problem("not_found", "worker not registered")
 	}
+	if w.Info.EventStorageBlocked {
+		return StartResult{}, problem("capacity", "worker event storage quota exhausted")
+	}
 	online := !w.Info.SeenAt.IsZero() && c.now().Sub(w.Info.SeenAt) < 45*time.Second
 	if !online && (x.OfflineUntil == nil || !c.now().Before(*x.OfflineUntil)) {
 		return StartResult{}, problem("offline", "worker offline; specify offline_until to queue explicitly")
@@ -289,7 +294,7 @@ func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind stri
 	return StartResult{th.ID, ex.ID, "queued"}, nil
 }
 func (c *Core) Resume(ctx context.Context, x protocol.Control) (StartResult, error) {
-	if x.RequestID == "" || strings.TrimSpace(x.Prompt) == "" || len(x.Prompt) > 1<<20 {
+	if x.RequestID == "" || len(x.RequestID) > 128 || strings.TrimSpace(x.Prompt) == "" || len(x.Prompt) > 1<<20 {
 		return StartResult{}, problem("invalid", "prompt and request_id required")
 	}
 	var ret StartResult
@@ -317,6 +322,9 @@ func (c *Core) resumeTx(t *store.Tx, x protocol.Control) (StartResult, error) {
 	var w workerRecord
 	if e := t.Get("workers", th.WorkerID, &w); e != nil || w.Revoked || c.now().Sub(w.Info.SeenAt) >= 45*time.Second {
 		return StartResult{}, problem("offline", "original worker not available")
+	}
+	if w.Info.EventStorageBlocked {
+		return StartResult{}, problem("capacity", "worker event storage quota exhausted")
 	}
 	if x.Notify != "" {
 		var h Hook
@@ -451,6 +459,10 @@ func (c *Core) read(ctx context.Context, id, execution string, after int64, limi
 			return problem("not_found", "execution not found")
 		}
 		view.Execution = &ex
+		var w workerRecord
+		if t.Get("workers", view.Thread.WorkerID, &w) == nil {
+			view.ProgressHistoryTruncated = w.Info.ProgressHistoryTruncated
+		}
 		deliveries, e := store.List[Delivery](t, "outbox")
 		if e != nil {
 			return e
@@ -511,8 +523,17 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 		if e := t.Get("workers", id, &w); e != nil || w.Revoked || !same(w.TokenHash, digest(token)) {
 			return problem("unauthorized", "worker credential invalid")
 		}
+		if !w.Info.SeenAt.IsZero() && c.now().Sub(w.Info.SeenAt) < 250*time.Millisecond {
+			return problem("rate_limit", "worker polling too frequently")
+		}
+		reportedReason := p.Worker.Reason
 		p.Worker.SeenAt = c.now()
 		p.Worker.Online = true
+		p.Worker.ProgressHistoryTruncated = w.Info.ProgressHistoryTruncated
+		p.Worker.EventStorageBlocked = w.Info.EventStorageBlocked
+		if w.Info.EventStorageBlocked {
+			p.Worker.Reason = w.Info.Reason
+		}
 		w.Info = p.Worker
 		if e := t.Put("workers", id, w); e != nil {
 			return e
@@ -528,26 +549,21 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 			}
 			rep.CommandAcks = append(rep.CommandAcks, ack)
 		}
-		for _, event := range p.Events {
-			if event.WorkerID != id || event.ID == "" {
-				return problem("invalid", "invalid event")
-			}
-			if event.ThreadID != "" {
-				var th protocol.Thread
-				if e := t.Get("threads", event.ThreadID, &th); e != nil || th.WorkerID != id {
-					return problem("invalid", "event belongs to another worker")
-				}
-			}
-			inserted, e := t.Append(event)
+		if e := c.acceptWorkerEvents(t, id, p.Events, &w, &rep); e != nil {
+			return e
+		}
+		if w.Info.EventStorageBlocked {
+			count, bytes, e := t.EventUsage(id)
 			if e != nil {
 				return e
 			}
-			if inserted {
-				if e = c.applyEvent(t, event); e != nil {
-					return e
-				}
+			if count < c.limits.eventCount && bytes < c.limits.eventBytes {
+				w.Info.EventStorageBlocked = false
+				w.Info.Reason = reportedReason
 			}
-			rep.EventAcks = append(rep.EventAcks, event.ID)
+		}
+		if e := t.Put("workers", id, w); e != nil {
+			return e
 		}
 		cs, e := store.List[protocol.Command](t, "commands")
 		if e != nil {
@@ -573,7 +589,7 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 				}
 				continue
 			}
-			if p.Worker.Draining && (cmd.Kind == "start" || cmd.Kind == "resume") {
+			if (p.Worker.Draining || w.Info.EventStorageBlocked) && (cmd.Kind == "start" || cmd.Kind == "resume") {
 				continue
 			}
 			b, _ := json.Marshal(cmd)
@@ -595,7 +611,34 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 		}
 		return nil
 	})
-	return rep, err
+	if err != nil {
+		var p *Problem
+		if errors.As(err, &p) && p.Code == "capacity" {
+			// Keep the operational blocker visible even though the event batch was rolled back.
+			_ = c.db.Update(ctx, func(t *store.Tx) error {
+				var w workerRecord
+				if e := t.Get("workers", id, &w); e != nil {
+					return e
+				}
+				if w.Info.EventStorageBlocked {
+					return nil
+				}
+				w.Info.EventStorageBlocked = true
+				w.Info.Reason = p.Message
+				if e := t.Put("workers", id, w); e != nil {
+					return e
+				}
+				var hook Hook
+				if t.Get("hooks", "default", &hook) == nil {
+					ev := protocol.NewEvent(id, "", "", "", "worker.storage_blocked", map[string]string{"reason": p.Message})
+					return t.Put("outbox", ev.ID, Delivery{ID: ev.ID, HookID: "default", Event: ev, Next: c.now()})
+				}
+				return nil
+			})
+		}
+		return protocol.Reply{}, err
+	}
+	return rep, nil
 }
 func (c *Core) expireCommand(t *store.Tx, cmd protocol.Command) error {
 	cmd.Delivered = true
@@ -612,6 +655,9 @@ func (c *Core) expireCommand(t *store.Tx, cmd protocol.Command) error {
 // Sweep expires work that has never left the server, even when a worker never connects.
 func (c *Core) Sweep(ctx context.Context) error {
 	return c.db.Update(ctx, func(t *store.Tx) error {
+		if _, err := reclaimDrafts(t, c.now()); err != nil {
+			return err
+		}
 		cs, err := store.List[protocol.Command](t, "commands")
 		if err != nil {
 			return err
@@ -787,14 +833,14 @@ func (c *Core) createDraft(ctx context.Context, d Draft) (Draft, error) {
 			return Draft{}, e
 		}
 	}
-	if d.Resume != nil && (d.Resume.ThreadID == "" || d.Resume.RequestID == "" || strings.TrimSpace(d.Resume.Prompt) == "") {
+	if d.Resume != nil && (d.Resume.ThreadID == "" || d.Resume.RequestID == "" || len(d.Resume.RequestID) > 128 || len(d.Resume.Prompt) > 1<<20 || strings.TrimSpace(d.Resume.Prompt) == "") {
 		return Draft{}, problem("invalid", "resume fields required")
 	}
 	d.ID = protocol.ID()
 	d.Expires = c.now().Add(24 * time.Hour)
 	d.ThreadID = ""
 	d.ExecutionID = ""
-	e := c.db.Update(ctx, func(t *store.Tx) error { return t.Put("drafts", d.ID, d) })
+	e := c.db.Update(ctx, func(t *store.Tx) error { return c.storeDraft(t, d) })
 	return d, e
 }
 func (c *Core) draft(ctx context.Context, id string, execute bool) (Draft, error) {

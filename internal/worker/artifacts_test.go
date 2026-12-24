@@ -1,10 +1,11 @@
 package worker
 
 import (
-	"github.com/neuwcodebox/strandock/internal/protocol"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/neuwcodebox/strandock/internal/protocol"
 )
 
 func TestAttachmentBoundary(t *testing.T) {

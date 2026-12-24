@@ -2,13 +2,14 @@ package worker
 
 import (
 	"context"
-	"github.com/neuwcodebox/strandock/internal/config"
-	"github.com/neuwcodebox/strandock/internal/protocol"
-	"github.com/neuwcodebox/strandock/internal/store"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/neuwcodebox/strandock/internal/config"
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/store"
 )
 
 func TestRecoveryKeepsModifiedAttachment(t *testing.T) {

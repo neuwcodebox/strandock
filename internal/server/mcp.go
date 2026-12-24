@@ -2,9 +2,10 @@ package server
 
 import (
 	"context"
+	"net/http"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/neuwcodebox/strandock/internal/protocol"
-	"net/http"
 )
 
 type empty struct{}

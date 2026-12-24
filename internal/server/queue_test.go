@@ -2,11 +2,12 @@ package server
 
 import (
 	"context"
-	"github.com/neuwcodebox/strandock/internal/protocol"
-	"github.com/neuwcodebox/strandock/internal/store"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/store"
 )
 
 func TestOfflineExpiryAndNotification(t *testing.T) {

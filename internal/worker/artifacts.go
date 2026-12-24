@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"github.com/neuwcodebox/strandock/internal/protocol"
-	"github.com/neuwcodebox/strandock/internal/store"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/store"
 )
 
 func safeName(p string) bool {

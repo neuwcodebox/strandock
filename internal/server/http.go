@@ -139,6 +139,10 @@ func reply(w http.ResponseWriter, v any, e error) {
 			status = 403
 		case "not_found":
 			status = 404
+		case "rate_limit":
+			status = 429
+		case "capacity":
+			status = 507
 		case "conflict", "offline", "unavailable", "expired", "files_missing":
 			status = 409
 		}

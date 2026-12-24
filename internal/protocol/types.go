@@ -36,20 +36,22 @@ type Model struct {
 	Efforts []string `json:"efforts,omitempty"`
 }
 type Worker struct {
-	ID           string     `json:"id"`
-	Name         string     `json:"name"`
-	Description  string     `json:"description"`
-	OS           string     `json:"os"`
-	Arch         string     `json:"arch"`
-	Version      string     `json:"version"`
-	Slots        int        `json:"slots"`
-	Running      int        `json:"running"`
-	Providers    []Provider `json:"providers"`
-	SeenAt       time.Time  `json:"seen_at"`
-	Online       bool       `json:"online"`
-	Draining     bool       `json:"draining"`
-	StorageBytes int64      `json:"storage_bytes,omitempty"`
-	Reason       string     `json:"reason,omitempty"`
+	ID                       string     `json:"id"`
+	Name                     string     `json:"name"`
+	Description              string     `json:"description"`
+	OS                       string     `json:"os"`
+	Arch                     string     `json:"arch"`
+	Version                  string     `json:"version"`
+	Slots                    int        `json:"slots"`
+	Running                  int        `json:"running"`
+	Providers                []Provider `json:"providers"`
+	SeenAt                   time.Time  `json:"seen_at"`
+	Online                   bool       `json:"online"`
+	Draining                 bool       `json:"draining"`
+	StorageBytes             int64      `json:"storage_bytes,omitempty"`
+	ProgressHistoryTruncated bool       `json:"progress_history_truncated,omitempty"`
+	EventStorageBlocked      bool       `json:"event_storage_blocked,omitempty"`
+	Reason                   string     `json:"reason,omitempty"`
 }
 type FileInput struct {
 	Path string `json:"path"`

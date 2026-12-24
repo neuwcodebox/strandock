@@ -6,11 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/neuwcodebox/strandock/internal/protocol"
-	"github.com/neuwcodebox/strandock/internal/provider"
 	"io"
 	"os/exec"
 	"sync"
+
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/provider"
 )
 
 type Engine struct{ Bridge, Model, Effort string }

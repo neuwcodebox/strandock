@@ -31,7 +31,8 @@ func Open(path string) (*DB, error) {
 	if _, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS objects(kind TEXT NOT NULL,id TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(kind,id));
  CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,thread_id TEXT NOT NULL,data BLOB NOT NULL);
- CREATE INDEX IF NOT EXISTS event_thread_cursor ON events(thread_id,cursor);`); err != nil {
+ CREATE INDEX IF NOT EXISTS event_thread_cursor ON events(thread_id,cursor);
+ CREATE INDEX IF NOT EXISTS event_worker_kind ON events(json_extract(CAST(data AS TEXT),'$.worker_id'),json_extract(CAST(data AS TEXT),'$.type'),cursor);`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -143,4 +144,25 @@ func (t *Tx) AckEvents(ids []string) error {
 		}
 	}
 	return nil
+}
+
+// EventUsage accounts for retained event payloads independently for each worker.
+func (t *Tx) EventUsage(worker string) (count int, bytes int64, err error) {
+	err = t.tx.QueryRow("SELECT count(*),coalesce(sum(length(data)),0) FROM events WHERE json_extract(CAST(data AS TEXT),'$.worker_id')=?", worker).Scan(&count, &bytes)
+	return
+}
+func (t *Tx) EventExists(id string) (bool, error) {
+	var one int
+	err := t.tx.QueryRow("SELECT 1 FROM events WHERE id=?", id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+func (t *Tx) TrimProgress(worker string, limit int) (int64, error) {
+	result, err := t.tx.Exec("DELETE FROM events WHERE cursor IN (SELECT cursor FROM events WHERE json_extract(CAST(data AS TEXT),'$.worker_id')=? AND json_extract(CAST(data AS TEXT),'$.type')='message.delta' ORDER BY cursor LIMIT ?)", worker, limit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }

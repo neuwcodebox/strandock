@@ -1,0 +1,181 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/store"
+)
+
+type resourceLimits struct {
+	eventBytes int64
+	eventCount int
+	draftBytes int64
+	draftCount int
+	draftRate  int
+}
+
+func defaultResourceLimits() resourceLimits {
+	return resourceLimits{eventBytes: 256 << 20, eventCount: 100000, draftBytes: 32 << 20, draftCount: 64, draftRate: 30}
+}
+
+// Registered workers can submit only bounded lifecycle events they actually own.
+func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Event, w *workerRecord, reply *protocol.Reply) error {
+	if len(events) == 0 {
+		return nil
+	}
+	count, bytes, err := t.EventUsage(id)
+	if err != nil {
+		return err
+	}
+	for _, event := range events {
+		if event.WorkerID != id || event.ID == "" || len(event.ID) > 128 || len(event.Data) > 3<<20 {
+			return problem("invalid", "invalid worker event")
+		}
+		if event.ThreadID == "" {
+			if event.Type != "worker.update_failed" || event.ExecutionID != "" || event.TurnID != "" || len(event.Data) > 4096 {
+				return problem("invalid", "unsupported worker-level event")
+			}
+		} else {
+			var th protocol.Thread
+			if err := t.Get("threads", event.ThreadID, &th); err != nil || th.WorkerID != id {
+				return problem("invalid", "event belongs to another worker")
+			}
+			var ex protocol.Execution
+			if err := t.Get("executions", event.ExecutionID, &ex); err != nil || ex.ThreadID != event.ThreadID {
+				return problem("invalid", "event execution mismatch")
+			}
+			if !allowedThreadEvent(event.Type) {
+				return problem("invalid", "unsupported event type")
+			}
+		}
+		duplicate, err := t.EventExists(event.ID)
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			reply.EventAcks = append(reply.EventAcks, event.ID)
+			continue
+		}
+		payload, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		n := int64(len(payload))
+		for count+1 > c.limits.eventCount || bytes+n > c.limits.eventBytes {
+			removed, err := t.TrimProgress(id, 1000)
+			if err != nil {
+				return err
+			}
+			if removed == 0 {
+				break
+			}
+			w.Info.ProgressHistoryTruncated = true
+			count, bytes, err = t.EventUsage(id)
+			if err != nil {
+				return err
+			}
+		}
+		if count+1 > c.limits.eventCount || bytes+n > c.limits.eventBytes {
+			if event.Type == "message.delta" {
+				// Progress is expendable; acknowledge it so it cannot block a later final result.
+				w.Info.ProgressHistoryTruncated = true
+				reply.EventAcks = append(reply.EventAcks, event.ID)
+				continue
+			}
+			return problem("capacity", "worker retained-event storage quota exceeded; archive before continuing")
+		}
+		inserted, err := t.Append(event)
+		if err != nil {
+			return err
+		}
+		if inserted {
+			count++
+			bytes += n
+			if err = c.applyEvent(t, event); err != nil {
+				return err
+			}
+		}
+		reply.EventAcks = append(reply.EventAcks, event.ID)
+	}
+	return nil
+}
+
+func allowedThreadEvent(kind string) bool {
+	switch kind {
+	case "thread.execution.started", "thread.execution.recovering", "thread.execution.retry_wait",
+		"thread.execution.completed", "thread.execution.failed", "thread.execution.blocked", "thread.execution.interrupted",
+		"thread.input_required", "thread.approval_required", "thread.request_resolved", "thread.background_active", "thread.background_finished", "thread.background_unknown",
+		"thread.workspace_cleaned", "thread.artifact_ready", "thread.artifact_failed", "thread.control_accepted", "thread.control_failed",
+		"turn.started", "message.completed", "message.delta", "message.progress_truncated":
+		return true
+	}
+	return false
+}
+
+type draftRate struct {
+	Window time.Time
+	Count  int
+}
+
+// One draft credential exists per server, so these quotas apply to the entire
+// draft namespace. A separate client cannot evade them by changing IDs.
+func (c *Core) storeDraft(t *store.Tx, d Draft) error {
+	drafts, err := reclaimDrafts(t, c.now())
+	if err != nil {
+		return err
+	}
+	if len(drafts) >= c.limits.draftCount {
+		return problem("capacity", "draft count limit reached")
+	}
+	var bytes int64
+	for _, existing := range drafts {
+		b, err := json.Marshal(existing)
+		if err != nil {
+			return err
+		}
+		bytes += int64(len(b))
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	if bytes+int64(len(b)) > c.limits.draftBytes {
+		return problem("capacity", "draft storage quota exceeded")
+	}
+	var rate draftRate
+	if err = t.Get("limits", "draft_rate", &rate); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if rate.Window.IsZero() || c.now().Sub(rate.Window) >= time.Minute {
+		rate = draftRate{Window: c.now()}
+	}
+	if rate.Count >= c.limits.draftRate {
+		return problem("rate_limit", "draft creation rate exceeded")
+	}
+	rate.Count++
+	if err = t.Put("limits", "draft_rate", rate); err != nil {
+		return err
+	}
+	return t.Put("drafts", d.ID, d)
+}
+
+func reclaimDrafts(t *store.Tx, now time.Time) ([]Draft, error) {
+	drafts, err := store.List[Draft](t, "drafts")
+	if err != nil {
+		return nil, err
+	}
+	kept := drafts[:0]
+	for _, d := range drafts {
+		if !now.Before(d.Expires) {
+			if err = t.Delete("drafts", d.ID); err != nil {
+				return nil, err
+			}
+		} else {
+			kept = append(kept, d)
+		}
+	}
+	return kept, nil
+}
