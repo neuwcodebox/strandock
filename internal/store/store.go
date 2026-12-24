@@ -363,7 +363,7 @@ type LocalCommandUsage struct {
 }
 
 func (t *Tx) LocalCommandUsage() ([]LocalCommandUsage, error) {
-	rows, err := t.tx.Query(`SELECT json_extract(CAST(data AS TEXT),'$.Command.kind'),count(*),coalesce(sum(length(data)),0)
+	rows, err := t.tx.Query(`SELECT CASE WHEN json_extract(CAST(data AS TEXT),'$.CancelOnly')=1 THEN 'interrupt' ELSE json_extract(CAST(data AS TEXT),'$.Command.kind') END,count(*),coalesce(sum(length(data)),0)
 	 FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.State') IN ('pending','running') GROUP BY 1`)
 	if err != nil {
 		return nil, err

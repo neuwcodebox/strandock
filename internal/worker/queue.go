@@ -56,6 +56,9 @@ func reserveQueue(limits, usage map[string]queueBudget, r record) bool {
 		return false
 	}
 	class := queueClass(r.Command.Kind)
+	if r.CancelOnly {
+		class = "interrupt"
+	}
 	used, limit := usage[class], limits[class]
 	if used.count >= limit.count || int64(len(b)) > limit.bytes-used.bytes {
 		return false
@@ -66,6 +69,7 @@ func reserveQueue(limits, usage map[string]queueBudget, r record) bool {
 
 func (r *record) compact() {
 	r.State = "done"
+	r.CancelOnly = false
 	r.Command.Prompt = ""
 	r.Command.Files = nil
 	r.Command.Control = protocol.Control{}

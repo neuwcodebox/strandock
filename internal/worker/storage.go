@@ -15,6 +15,22 @@ import (
 	"github.com/neuwcodebox/strandock/internal/store"
 )
 
+const (
+	workspaceEntryCharge int64 = 4096
+	minFreeDisk          int64 = 64 << 20
+	minFreeInodes        int64 = 4096
+)
+
+type diskSpace struct {
+	Bytes     uint64
+	Inodes    uint64
+	HasInodes bool
+}
+
+func (d diskSpace) low() bool {
+	return d.Bytes < uint64(minFreeDisk) || d.HasInodes && d.Inodes < uint64(minFreeInodes)
+}
+
 func dirSize(root string) (int64, error) {
 	var size int64
 	var incomplete error
@@ -31,6 +47,9 @@ func dirSize(root string) (int64, error) {
 			}
 			return nil
 		}
+		// Directories, empty files and links consume filesystem metadata,
+		// even when their logical payload is zero.
+		size += workspaceEntryCharge
 		if d.Type().IsRegular() {
 			x, e := d.Info()
 			if e != nil {
@@ -103,9 +122,8 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 	if len(uncertain) > 0 {
 		warning = fmt.Sprintf("workspace size incomplete for %d entries; last known sizes retained where available", len(uncertain))
 	}
-	const minFreeDisk = 64 << 20
 	free, freeErr := availableDisk(root)
-	lowDisk := freeErr == nil && free < minFreeDisk
+	lowDisk := freeErr == nil && free.low()
 	var ts []localThread
 	if e = w.db.Update(ctx, func(t *store.Tx) error {
 		var e error
@@ -186,7 +204,7 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 			delete(w.workspaceSizes, id)
 			if lowDisk {
 				if remaining, err := availableDisk(root); err == nil {
-					lowDisk = remaining < minFreeDisk
+					lowDisk = remaining.low()
 				}
 			}
 			if e != nil {
@@ -201,8 +219,11 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 	}
 	// A partially measured workspace is not a reason to block unrelated
 	// work, but a verified lack of real disk space is.
-	if free, e := availableDisk(root); e == nil && free < minFreeDisk {
-		return errors.New("workspace filesystem has less than 64 MiB free")
+	if free, e := availableDisk(root); e == nil && free.low() {
+		if free.Bytes < uint64(minFreeDisk) {
+			return errors.New("workspace filesystem has less than 64 MiB free")
+		}
+		return errors.New("workspace filesystem has fewer than 4096 free inodes")
 	}
 	return nil
 }

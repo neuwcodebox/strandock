@@ -82,6 +82,12 @@ type session struct {
 }
 
 func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) error {
+	if r.CancelOnly {
+		// The SDK's interrupt/close methods require a live Query object.
+		// Resuming with a prompt would start new model work, not verify the
+		// old process stopped. The Worker must retain the uncertain status.
+		return fmt.Errorf("%w: Claude SDK has no recovered-session interruption handle; inspect the original worker process", provider.ErrCancellationUnconfirmed)
+	}
 	if r.Thread.NativeID == "" {
 		if r.Thread.Model == "" {
 			r.Thread.Model = s.model

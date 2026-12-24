@@ -3,6 +3,7 @@ package claude
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/neuwcodebox/strandock/internal/protocol"
@@ -29,5 +30,16 @@ func TestExecutionInterruptBeforeNativeStartDoesNotSendPrompt(t *testing.T) {
 	}
 	if !interrupted || in.Len() != 0 {
 		t.Fatalf("pre-start interrupt failed: %v %s", interrupted, in.String())
+	}
+}
+
+func TestCancelOnlyRecoveryDoesNotStartClaudeQuery(t *testing.T) {
+	s := &session{}
+	err := s.Run(context.Background(), provider.Run{Recovery: true, CancelOnly: true, Thread: protocol.Thread{NativeID: "native"}, Prompt: "must not execute"}, func(string, string, any) error {
+		t.Fatal("unconfirmed cancellation emitted successful outcome")
+		return nil
+	})
+	if !errors.Is(err, provider.ErrCancellationUnconfirmed) {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

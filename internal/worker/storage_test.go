@@ -27,7 +27,7 @@ func TestQueuedWorkspaceWorkSurvivesCleanup(t *testing.T) {
 			cfg.ID = "worker"
 			cfg.Slots = 1
 			if capacityPressure {
-				cfg.CapacityBytes = 12
+				cfg.CapacityBytes = 3 * (2*workspaceEntryCharge + 4)
 			}
 			db, err := store.Open(filepath.Join(root, "worker.sqlite"))
 			if err != nil {
@@ -77,7 +77,7 @@ func TestQueuedWorkspaceWorkSurvivesCleanup(t *testing.T) {
 			// Once the command is complete, its old retained files may be cleaned.
 			w.done(ctx, "resume")
 			if capacityPressure {
-				w.cfg.CapacityBytes = 8
+				w.cfg.CapacityBytes = 2 * (2*workspaceEntryCharge + 4)
 			}
 			if err := w.cleanInactive(ctx, ""); err != nil {
 				t.Fatal(err)
@@ -148,5 +148,25 @@ func TestDisappearingWorkspaceDoesNotFailSizeScan(t *testing.T) {
 	n, err := dirSize(filepath.Join(t.TempDir(), "already-gone"))
 	if err != nil || n != 0 {
 		t.Fatalf("missing entry: %d %v", n, err)
+	}
+}
+
+func TestEmptyFilesAndDirectoriesCountTowardWorkspaceStorage(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "empty-dir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "empty-file"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dirSize(dir)
+	if err != nil || got < 3*workspaceEntryCharge {
+		t.Fatalf("metadata footprint omitted: %d %v", got, err)
+	}
+	if !(diskSpace{Bytes: 1 << 30, HasInodes: true, Inodes: 1}).low() {
+		t.Fatal("inode exhaustion not detected")
+	}
+	if (diskSpace{Bytes: 1 << 30, HasInodes: false}).low() {
+		t.Fatal("filesystem without inode limit considered full")
 	}
 }

@@ -46,7 +46,8 @@ func init() {
 	bg := 0
 	terminated := false
 	cancelling := os.Getenv("STRANDOCK_FAKE_CANCEL") == "1"
-	recovering := os.Getenv("STRANDOCK_FAKE_RECOVERY") == "1"
+	cancelOnlyRecovery := os.Getenv("STRANDOCK_FAKE_CANCEL_ONLY_RECOVERY") == "1"
+	recovering := os.Getenv("STRANDOCK_FAKE_RECOVERY") == "1" || cancelOnlyRecovery
 	interruptError := os.Getenv("STRANDOCK_FAKE_INTERRUPT_ERROR")
 	followup := os.Getenv("STRANDOCK_FAKE_FOLLOWUP") == "1"
 	blockedGoal := os.Getenv("STRANDOCK_FAKE_GOAL_BLOCKED") == "1"
@@ -139,6 +140,8 @@ func init() {
 					status = "completed"
 				}
 				reply(m.ID, map[string]any{"thread": map[string]any{"turns": []map[string]string{{"id": "turn-1", "status": status}}}})
+			} else if cancelOnlyRecovery && terminated {
+				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "idle"}, "turns": []map[string]string{{"id": "turn-1", "status": "interrupted"}}}})
 			} else if recovering {
 				final := `{"status":"completed","summary":"recovered result","evidence":"fixture","retained_background":false}`
 				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "active"}, "turns": []map[string]any{{"id": "turn-1", "status": "completed", "items": []map[string]string{{"id": "background", "type": "commandExecution"}, {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": final}}}}}})
@@ -147,7 +150,7 @@ func init() {
 			}
 		case "turn/start":
 			turnNo++
-			if nestedRecovery || recoveredNewTurn {
+			if nestedRecovery || recoveredNewTurn || cancelOnlyRecovery {
 				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "recovery must not start an original turn"}})
 				continue
 			}
@@ -260,6 +263,10 @@ func init() {
 		case "thread/goal/clear":
 			reply(m.ID, map[string]any{})
 		case "thread/backgroundTerminals/terminate":
+			if cancelOnlyRecovery && os.Getenv("STRANDOCK_FAKE_STOP_UNCONFIRMED") == "1" {
+				reply(m.ID, map[string]bool{"terminated": false})
+				continue
+			}
 			if childCancel {
 				var params struct {
 					ThreadID  string `json:"threadId"`
@@ -1015,5 +1022,50 @@ func TestRecoveredNewNativeTurnIsAnnouncedBeforeQuestion(t *testing.T) {
 	}
 	if !answered || !completed || turns != 1 {
 		t.Fatalf("recovery did not expose exact turn: starts=%d answered=%v completed=%v", turns, answered, completed)
+	}
+}
+
+func TestRecoveredCancellationStopsNativeBackgroundWithoutStartingTurn(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+			t.Setenv("STRANDOCK_FAKE_CANCEL_ONLY_RECOVERY", "1")
+			if fail {
+				t.Setenv("STRANDOCK_FAKE_STOP_UNCONFIRMED", "1")
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			finished, interrupted := false, false
+			err = s.Run(ctx, provider.Run{Recovery: true, CancelOnly: true, Thread: protocol.Thread{ID: "thread", ExecutionID: "exec", NativeID: "native", TurnID: "turn-1", Model: "example", Effort: "medium"}, Prompt: "must not run", Dir: t.TempDir()}, func(k, _ string, _ any) error {
+				switch k {
+				case "thread.execution.completed":
+					return errors.New("cancel-only recovery continued original work")
+				case "thread.background_finished":
+					finished = true
+				case "thread.execution.interrupted":
+					if !finished {
+						return errors.New("interrupted before confirming native background")
+					}
+					interrupted = true
+				}
+				return nil
+			})
+			if fail {
+				if !errors.Is(err, provider.ErrCancellationUnconfirmed) || finished || interrupted {
+					t.Fatalf("unconfirmed termination treated as success: %v", err)
+				}
+			} else if err != nil || !finished || !interrupted {
+				t.Fatalf("native cancellation was not verified: %v", err)
+			}
+		})
 	}
 }

@@ -235,7 +235,7 @@ func TestQueuedAttachmentStageResumesAfterCrash(t *testing.T) {
 	if rec.State != "pending" || rec.Command.Recovery {
 		t.Fatalf("prestart command did not requeue: %+v", rec)
 	}
-	if !w.claim(ctx, rec.Command.ID) {
+	if _, ok := w.claimRecord(ctx, rec.Command.ID); !ok {
 		t.Fatal("queued command not claimable")
 	}
 	r := &running{cmd: rec.Command, cancel: cancel}
@@ -413,5 +413,142 @@ func TestUserExecutionCancellationDoesNotBecomeRestartRecovery(t *testing.T) {
 	}
 	if rec.State != "done" || loc.Thread.State != "interrupted" {
 		t.Fatalf("explicit execution cancellation lost: %s %s", rec.State, loc.Thread.State)
+	}
+}
+
+type cancelledRecoveryEngine struct {
+	runs        chan provider.Run
+	unconfirmed bool
+}
+
+func (e cancelledRecoveryEngine) Probe(context.Context) protocol.Provider {
+	return protocol.Provider{Name: "codex", Ready: true}
+}
+func (e cancelledRecoveryEngine) Open(context.Context) (provider.Session, error) {
+	return cancelledRecoverySession{e}, nil
+}
+
+type cancelledRecoverySession struct{ engine cancelledRecoveryEngine }
+
+func (s cancelledRecoverySession) Close() error                                    { return nil }
+func (s cancelledRecoverySession) Control(context.Context, protocol.Command) error { return nil }
+func (s cancelledRecoverySession) Run(_ context.Context, r provider.Run, emit provider.Emit) error {
+	s.engine.runs <- r
+	if !r.Recovery || !r.CancelOnly || r.Thread.NativeID != "native" || r.Prompt != "" {
+		return errors.New("cancel-only recovery started original task")
+	}
+	if s.engine.unconfirmed {
+		return provider.ErrCancellationUnconfirmed
+	}
+	if err := emit("thread.background_finished", "turn-1", map[string]bool{"background_active": false}); err != nil {
+		return err
+	}
+	return emit("thread.execution.interrupted", "turn-1", map[string]string{"reason": "native terminal verification"})
+}
+
+func TestPersistedCancellationRecoversBeforeRetiringNativeExecution(t *testing.T) {
+	for _, unconfirmed := range []bool{false, true} {
+		t.Run(fmt.Sprint(unconfirmed), func(t *testing.T) {
+			root := t.TempDir()
+			cfg := config.Defaults(root)
+			cfg.ID = "worker"
+			th := protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID, ExecutionID: "exec", Provider: "codex", NativeID: "native", TurnID: "turn-1", State: "running", FilesAvailable: true, Background: true}
+			dir := filepath.Join(cfg.WorkspaceRoot, th.ID)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			db, err := store.Open(filepath.Join(root, "worker.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := protocol.Command{ID: "work", Kind: "start", Thread: th, ExecutionID: th.ExecutionID, Prompt: "do not replay", Files: []protocol.FileInput{{Path: "input.txt", Data: []byte("original")}}}
+			stop := protocol.Command{ID: "stop", Kind: "interrupt", Thread: th, ExecutionID: th.ExecutionID, Control: protocol.Control{Scope: "execution"}}
+			if err := db.Update(ctx, func(tx *store.Tx) error {
+				if err := tx.Put("local_threads", th.ID, localThread{Thread: th, Path: dir}); err != nil {
+					return err
+				}
+				if err := tx.Put("cancelled", th.ExecutionID, true); err != nil {
+					return err
+				}
+				if err := tx.Put("commands", cmd.ID, record{Command: cmd, State: "running"}); err != nil {
+					return err
+				}
+				return tx.Put("commands", stop.ID, record{Command: stop, State: "running"})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			runs := make(chan provider.Run, 2)
+			w := New(cfg, db, map[string]provider.Engine{"codex": cancelledRecoveryEngine{runs, unconfirmed}}, "test", slog.Default())
+			if err := w.reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var rec record
+			if err := db.Update(ctx, func(tx *store.Tx) error { return tx.Get("commands", cmd.ID, &rec) }); err != nil {
+				t.Fatal(err)
+			}
+			if rec.State != "pending" || !rec.CancelOnly || len(rec.Command.Files) != 0 || rec.Command.Prompt != "" {
+				t.Fatalf("stop intent was compacted or original task preserved: %+v", rec)
+			}
+			// Replayed stop runs before the recovered native execution. Even
+			// under central event backpressure, this is a cleanup control.
+			w.serverBackpressure = true
+			for i := 0; i < 3; i++ {
+				w.schedule(ctx)
+				w.wg.Wait()
+			}
+			select {
+			case r := <-runs:
+				if !r.CancelOnly || r.Prompt != "" {
+					t.Fatalf("not cancellation-only: %+v", r)
+				}
+			default:
+				t.Fatal("native cancellation was never recovered")
+			}
+			select {
+			case <-runs:
+				t.Fatal("duplicate recovery")
+			default:
+			}
+			var events []protocol.Event
+			var loc localThread
+			if err := db.Update(ctx, func(tx *store.Tx) error {
+				var err error
+				events, err = tx.Events(th.ID, 0, 100)
+				if err != nil {
+					return err
+				}
+				return tx.Get("local_threads", th.ID, &loc)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			finished, interrupted, unknown := false, false, false
+			for _, ev := range events {
+				switch ev.Type {
+				case "thread.background_finished":
+					finished = true
+				case "thread.execution.interrupted":
+					if !finished {
+						t.Fatal("interruption reported before verification")
+					}
+					interrupted = true
+				case "thread.background_unknown":
+					unknown = true
+				}
+			}
+			if unconfirmed {
+				if interrupted || finished || !unknown || !loc.Thread.Background || loc.Thread.State != "blocked" {
+					t.Fatalf("unconfirmed native cancellation hidden: %+v", loc.Thread)
+				}
+				// A subsequent explicit stop remains possible and preserves the saved native identity.
+				if queued, err := w.queueNativeCancellation(ctx, stop); err != nil || !queued {
+					t.Fatalf("explicit retry unavailable: %v", err)
+				}
+			} else if !finished || !interrupted || unknown || loc.Thread.Background || loc.Thread.State != "interrupted" {
+				t.Fatalf("native stop not verified: %+v", loc.Thread)
+			}
+		})
 	}
 }

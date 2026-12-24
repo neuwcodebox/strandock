@@ -12,11 +12,16 @@ import (
 // Workers may reconcile an existing native session, never blindly replay it.
 var ErrSessionLost = errors.New("provider session lost")
 
+// ErrCancellationUnconfirmed means the adapter cannot prove the saved
+// native execution and its owned work stopped. Never treat this as success.
+var ErrCancellationUnconfirmed = errors.New("provider cancellation unconfirmed")
+
 type Run struct {
-	Recovery bool
-	Thread   protocol.Thread
-	Prompt   string
-	Dir      string
+	Recovery   bool
+	CancelOnly bool
+	Thread     protocol.Thread
+	Prompt     string
+	Dir        string
 }
 type Emit func(kind, turn string, payload any) error
 type Engine interface {

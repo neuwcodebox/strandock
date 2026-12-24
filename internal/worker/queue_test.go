@@ -135,7 +135,7 @@ func TestRestartOnlyReplaysSafeControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, cmd := range commands {
-		if !w.claim(ctx, cmd.ID) {
+		if _, ok := w.claimRecord(ctx, cmd.ID); !ok {
 			t.Fatal("claim failed")
 		}
 	}
@@ -183,7 +183,7 @@ func TestRestartDoesNotReadArtifactAgainWhenResponseIsDurable(t *testing.T) {
 	if err := w.accept(ctx, protocol.Reply{Commands: []protocol.Command{cmd}}); err != nil {
 		t.Fatal(err)
 	}
-	if !w.claim(ctx, cmd.ID) {
+	if _, ok := w.claimRecord(ctx, cmd.ID); !ok {
 		t.Fatal("claim failed")
 	}
 	if err := w.emit(cmd, "thread.artifact_ready", "", map[string]any{"id": "request", "command_id": cmd.ID, "name": "result.txt", "data": []byte("result")}); err != nil {

@@ -471,3 +471,22 @@ func TestQuestionNormalizationMatchesMaterializedLimit(t *testing.T) {
 		t.Fatalf("invalid question materialization: %v", err)
 	}
 }
+
+func TestAttachmentFanoutRejectedForStartAndDraft(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	x := protocol.Start{WorkerID: "worker", Provider: "codex", Prompt: "test", RequestID: "request"}
+	for i := 0; i <= protocol.MaxAttachmentFiles; i++ {
+		x.Files = append(x.Files, protocol.FileInput{Path: fmt.Sprintf("empty-%d", i)})
+	}
+	_, err := c.Start(ctx, x)
+	errorCode(t, err, "invalid")
+	_, err = c.createDraft(ctx, Draft{Start: &x})
+	errorCode(t, err, "invalid")
+	// A preexisting draft must not bypass the execution-time check.
+	d := Draft{ID: "legacy", Start: &x, Expires: time.Now().Add(time.Hour)}
+	if err := c.db.Update(ctx, func(tx *store.Tx) error { return tx.Put("drafts", d.ID, d) }); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.draft(ctx, d.ID, true)
+	errorCode(t, err, "invalid")
+}

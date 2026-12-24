@@ -1,8 +1,10 @@
 package worker
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/neuwcodebox/strandock/internal/protocol"
@@ -108,5 +110,38 @@ func TestPrestartRepairDoesNotWriteThroughHardlink(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, attachmentStageDir)); !os.IsNotExist(err) {
 		t.Fatalf("staging directory not removed: %v", err)
+	}
+}
+
+func TestAttachmentFanoutRejectedBeforeCreatingAnything(t *testing.T) {
+	dir := t.TempDir()
+	var files []protocol.FileInput
+	for i := 0; i <= protocol.MaxAttachmentFiles; i++ {
+		files = append(files, protocol.FileInput{Path: fmt.Sprintf("empty-%d", i)})
+	}
+	if err := writeAttachments(dir, files); err == nil {
+		t.Fatal("empty file fanout accepted")
+	}
+	files = nil
+	for i := 0; i < protocol.MaxAttachmentFiles; i++ {
+		files = append(files, protocol.FileInput{Path: fmt.Sprintf("%d/a/b/c/file", i)})
+	}
+	if err := writeAttachments(dir, files); err == nil {
+		t.Fatal("directory fanout accepted")
+	}
+	for _, files := range [][]protocol.FileInput{
+		{{Path: strings.Repeat("a/", protocol.MaxAttachmentDepth) + "file"}},
+		{{Path: "folder"}, {Path: "folder/file"}},
+		{{Path: "Folder/a"}, {Path: "folder/b"}},
+		{{Path: "foo"}, {Path: "Foo"}},
+		{{Path: "good"}, {Path: protocol.AttachmentStageDir + "/bad"}},
+	} {
+		if err := writeAttachments(dir, files); err == nil {
+			t.Fatalf("unsafe plan accepted: %+v", files)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("invalid plans partially staged: %v %v", entries, err)
 	}
 }

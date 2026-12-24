@@ -158,12 +158,8 @@ func (c *Core) revoke(ctx context.Context, id string) error {
 	})
 }
 func validateStart(x protocol.Start) error {
-	total := 0
-	for _, f := range x.Files {
-		total += len(f.Data)
-		if !safeRelative(f.Path) || len(f.Data) > 1<<20 || total > 2<<20 {
-			return problem("invalid", "unsafe or oversized thread attachment")
-		}
+	if _, err := protocol.ValidateAttachments(x.Files); err != nil {
+		return problem("invalid", err.Error())
 	}
 	if x.WorkerID == "" || x.Provider == "" || strings.TrimSpace(x.Prompt) == "" || len(x.Prompt) > 1<<20 || x.RequestID == "" || len(x.RequestID) > 128 {
 		return problem("invalid", "worker_id, provider, prompt and request_id are required")
@@ -197,6 +193,10 @@ func (c *Core) checkRequest(t *store.Tx, id, fp string) (StartResult, bool, erro
 	return StartResult{prior.ThreadID, prior.ExecutionID, ex.State}, true, nil
 }
 func (c *Core) startTx(t *store.Tx, x protocol.Start) (StartResult, error) {
+	// Revalidate stored drafts at execution time as well as direct requests.
+	if err := validateStart(x); err != nil {
+		return StartResult{}, err
+	}
 	fp := fingerprint(x)
 	if ret, exists, e := c.checkRequest(t, x.RequestID, fp); exists || e != nil {
 		return ret, e

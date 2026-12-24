@@ -37,20 +37,11 @@ func writeAttachments(dir string, files []protocol.FileInput) error {
 	return writeAttachmentFiles(root, files, false)
 }
 
-const attachmentStageDir = ".strandock-attachment-stage"
+const attachmentStageDir = protocol.AttachmentStageDir
 
 func writeAttachmentFiles(root *os.Root, files []protocol.FileInput, prestartReplay bool) (retErr error) {
-	total := 0
-	seen := map[string]bool{}
-	for _, v := range files {
-		if !safeName(v.Path) || strings.EqualFold(strings.Split(v.Path, "/")[0], attachmentStageDir) || len(v.Data) > 1<<20 || seen[v.Path] {
-			return errors.New("unsafe or duplicate attachment")
-		}
-		seen[v.Path] = true
-		total += len(v.Data)
-		if total > 2<<20 {
-			return errors.New("attachments exceed limit")
-		}
+	if _, err := protocol.ValidateAttachments(files); err != nil {
+		return err
 	}
 	if prestartReplay {
 		// Any staging debris belongs to this not-yet-started workspace. A
@@ -70,6 +61,41 @@ func writeAttachmentFiles(root *os.Root, files []protocol.FileInput, prestartRep
 		}
 	}
 	return nil
+}
+
+func (w *Worker) stageAttachments(id string, files []protocol.FileInput, replay bool) error {
+	plan, err := protocol.ValidateAttachments(files)
+	if err != nil {
+		return err
+	}
+	w.storageMu.Lock()
+	defer w.storageMu.Unlock()
+	// Include the workspace root and temporary staging metadata as a
+	// conservative reservation. The periodic scan replaces estimates.
+	entries := int64(plan.Entries + 2)
+	reserve := plan.Bytes + entries*workspaceEntryCharge
+	w.mu.Lock()
+	remaining := w.cfg.CapacityBytes - w.storageBytes
+	if reserve > remaining {
+		w.mu.Unlock()
+		return errors.New("attachment staging exceeds remaining workspace capacity")
+	}
+	if free, err := availableDisk(w.cfg.WorkspaceRoot); err == nil {
+		if free.Bytes < uint64(minFreeDisk+reserve) || free.HasInodes && free.Inodes < uint64(minFreeInodes+entries) {
+			w.mu.Unlock()
+			return errors.New("attachment staging exceeds available filesystem capacity")
+		}
+	}
+	// Keep the charge even if a partial staging operation fails. The next
+	// successful scan reconciles the actual retained workspace footprint.
+	w.storageBytes += reserve
+	w.mu.Unlock()
+	root, err := openOwnedWorkspace(w.cfg.WorkspaceRoot, id)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return writeAttachmentFiles(root, files, replay)
 }
 
 // Only a durably queued, never-started Thread may replay attachment staging.
