@@ -193,14 +193,14 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	if !found {
 		t.Fatal("missing start tool")
 	}
-	arg := map[string]any{"worker_id": cfg.ID, "provider": "codex", "prompt": "question please", "request_id": "first"}
+	arg := map[string]any{"worker_id": cfg.ID, "provider": "codex", "prompt": "question please", "request_id": "first", "files": []protocol.FileInput{{Path: "input.txt", Data: []byte("fixture input")}}}
 	result, e := sess.CallTool(ctx, &mcp.CallToolParams{Name: "start_thread", Arguments: arg})
 	if e != nil || result.IsError {
 		t.Fatalf("MCP result %+v %v", result, e)
 	}
-	_ = sess.Close()
+	defer sess.Close()
 	// The same request returns the identical durable ID, even if the original client has disconnected.
-	x := protocol.Start{WorkerID: cfg.ID, Provider: "codex", Prompt: "question please", RequestID: "first"}
+	x := protocol.Start{WorkerID: cfg.ID, Provider: "codex", Prompt: "question please", RequestID: "first", Files: []protocol.FileInput{{Path: "input.txt", Data: []byte("fixture input")}}}
 	var ret server.StartResult
 	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads", x, &ret); status != 200 {
 		t.Fatal(status)
@@ -213,6 +213,14 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 		return call(t, ctx, srv.URL, clientToken, "GET", "/v1/threads/"+ret.ThreadID, nil, &view) == 200
 	}
 	until(t, ctx, func() bool { return get() && view.Thread.State == "waiting_input" && len(view.Thread.Questions) == 1 })
+	pending, e := sess.CallTool(ctx, &mcp.CallToolParams{Name: "read_thread", Arguments: map[string]any{"thread_id": ret.ThreadID}})
+	if e != nil || pending.IsError {
+		t.Fatalf("MCP read pending question: %v", e)
+	}
+	input, e := os.ReadFile(filepath.Join(cfg.WorkspaceRoot, ret.ThreadID, "input.txt"))
+	if e != nil || string(input) != "fixture input" {
+		t.Fatalf("MCP file input: %q %v", input, e)
+	}
 	// A draft-only credential cannot directly launch work.
 	if status := call(t, ctx, srv.URL, draftToken, "POST", "/v1/threads", x, nil); status != 403 {
 		t.Fatal(status)
@@ -243,8 +251,10 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	if status := call(t, ctx, srv.URL, draftToken, "POST", "/v1/threads/"+ret.ThreadID+"/answer", answer, nil); status != 403 {
 		t.Fatalf("draft credential answered question: %d", status)
 	}
-	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads/"+ret.ThreadID+"/answer", answer, nil); status != 200 {
-		t.Fatal(status)
+	answer.ThreadID = ret.ThreadID
+	control, e := sess.CallTool(ctx, &mcp.CallToolParams{Name: "answer_question", Arguments: answer})
+	if e != nil || control.IsError {
+		t.Fatalf("MCP answer failed: %v", e)
 	}
 	until(t, ctx, func() bool { return get() && view.Thread.State == "completed" })
 	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads/"+ret.ThreadID+"/resume", protocol.Control{Prompt: "resume", RequestID: "resume1"}, &ret); status != 200 {
@@ -261,6 +271,9 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	if e != nil || string(b) != "parallel\n" {
 		t.Fatalf("independent workspace: %q %v", b, e)
 	}
+	if status := call(t, ctx, srv.URL, draftToken, "POST", "/v1/threads/"+ret.ThreadID+"/artifact", protocol.Control{FilePath: "result.txt", RequestID: "unauthorized"}, nil); status != 403 {
+		t.Fatalf("draft requested file retrieval: %d", status)
+	}
 	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads/"+ret.ThreadID+"/artifact", protocol.Control{FilePath: "result.txt", RequestID: "artifact1"}, nil); status != 200 {
 		t.Fatal(status)
 	}
@@ -274,6 +287,60 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	if e := json.Unmarshal(artifact.Data, &content); e != nil || string(content.Data) != "question please\nresume\n" {
 		t.Fatalf("artifact mismatch %s %v", string(content.Data), e)
 	}
+	delivered, e := sess.CallTool(ctx, &mcp.CallToolParams{Name: "read_artifact", Arguments: map[string]any{"id": "artifact1"}})
+	if e != nil || delivered.IsError {
+		t.Fatalf("MCP artifact: %v", e)
+	}
+	if status := call(t, ctx, srv.URL, draftToken, "GET", "/v1/artifacts/artifact1", nil, nil); status != 403 {
+		t.Fatalf("draft read artifact: %d", status)
+	}
+	var restricted server.ThreadView
+	if status := call(t, ctx, srv.URL, draftToken, "GET", "/v1/threads/"+ret.ThreadID, nil, &restricted); status != 200 {
+		t.Fatalf("draft thread read: %d", status)
+	}
+	assertRedacted := func(v server.ThreadView) {
+		t.Helper()
+		found := false
+		for _, event := range v.Events {
+			if event.Type == "thread.artifact_ready" {
+				found = true
+				if len(event.Data) != 0 && string(event.Data) != "null" {
+					t.Fatal("draft exposed artifact payload")
+				}
+			}
+		}
+		if !found {
+			t.Fatal("artifact event not present")
+		}
+	}
+	assertRedacted(restricted)
+	ds, e := mc.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp", HTTPClient: &http.Client{Transport: bearerTransport{draftToken}}}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer ds.Close()
+	dtools, e := ds.ListTools(ctx, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, x := range dtools.Tools {
+		if x.Name == "request_artifact" || x.Name == "read_artifact" {
+			t.Fatalf("draft exposed %s", x.Name)
+		}
+	}
+	denied, e := ds.CallTool(ctx, &mcp.CallToolParams{Name: "request_artifact", Arguments: map[string]any{"thread_id": ret.ThreadID, "file_path": "result.txt", "request_id": "unauthorized-mcp"}})
+	if e == nil && !denied.IsError {
+		t.Fatal("draft retrieved artifact via MCP")
+	}
+	dr, e := ds.CallTool(ctx, &mcp.CallToolParams{Name: "read_thread", Arguments: map[string]any{"thread_id": ret.ThreadID}})
+	if e != nil || dr.IsError {
+		t.Fatalf("draft read_thread failed: %v", e)
+	}
+	raw, e := json.Marshal(dr.StructuredContent)
+	if e != nil || json.Unmarshal(raw, &restricted) != nil {
+		t.Fatalf("draft MCP result decode: %v", e)
+	}
+	assertRedacted(restricted)
 	fmt.Fprintln(io.Discard, result)
 }
 

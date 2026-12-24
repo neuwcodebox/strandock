@@ -61,8 +61,8 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("POST /v1/threads/{id}/steer", h.only("execute", h.control("steer")))
 	mux.HandleFunc("POST /v1/threads/{id}/interrupt", h.only("execute", h.control("interrupt")))
 	mux.HandleFunc("POST /v1/threads/{id}/answer", h.only("execute", h.control("answer")))
-	mux.HandleFunc("POST /v1/threads/{id}/artifact", h.only("read", h.control("artifact")))
-	mux.HandleFunc("GET /v1/artifacts/{id}", h.only("read", h.artifact))
+	mux.HandleFunc("POST /v1/threads/{id}/artifact", h.only("execute", h.control("artifact")))
+	mux.HandleFunc("GET /v1/artifacts/{id}", h.only("execute", h.artifact))
 	mux.HandleFunc("POST /v1/threads/{id}/approve", h.only("admin", h.control("approve")))
 	mux.HandleFunc("POST /v1/drafts", h.only("read", h.createDraft))
 	mux.HandleFunc("GET /v1/drafts/{id}", h.only("read", h.getDraft))
@@ -234,7 +234,7 @@ func (h *HTTP) read(w http.ResponseWriter, r *http.Request) {
 	fmt.Sscan(q.Get("after"), &after)
 	fmt.Sscan(q.Get("limit"), &limit)
 	v, e := h.core.read(r.Context(), r.PathValue("id"), q.Get("execution_id"), after, limit)
-	h.addReviewURLs(&v)
+	h.prepareThreadView(&v, h.role(r) == "draft")
 	reply(w, v, e)
 }
 func (h *HTTP) resume(w http.ResponseWriter, r *http.Request) {
@@ -384,7 +384,17 @@ func (h *HTTP) artifact(w http.ResponseWriter, r *http.Request) {
 	reply(w, v, e)
 }
 
-func (h *HTTP) addReviewURLs(view *ThreadView) {
+func (h *HTTP) prepareThreadView(view *ThreadView, draftOnly bool) {
+	// Draft clients can monitor outcomes but cannot retrieve arbitrary workspace
+	// files, including copies embedded in the thread event history.
+	if draftOnly {
+		for i := range view.Events {
+			switch view.Events[i].Type {
+			case "thread.artifact_ready", "thread.artifact_failed":
+				view.Events[i].Data = nil
+			}
+		}
+	}
 	for i := range view.Thread.Questions {
 		q := &view.Thread.Questions[i]
 		q.ReviewURL = h.cfg.PublicURL + "/requests/" + url.PathEscape(view.Thread.ID) + "/" + url.PathEscape(q.ID)

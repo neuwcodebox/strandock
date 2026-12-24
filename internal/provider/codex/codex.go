@@ -129,10 +129,11 @@ func (s *session) wasCancelled() bool { s.mu.Lock(); defer s.mu.Unlock(); return
 func (s *session) cancelExecution()   { s.mu.Lock(); s.cancelled = true; s.mu.Unlock() }
 
 type recoveredItem struct {
-	ID    string `json:"id"`
-	Type  string `json:"type"`
-	Text  string `json:"text"`
-	Phase string `json:"phase"`
+	ID     string                     `json:"id"`
+	Type   string                     `json:"type"`
+	Text   string                     `json:"text"`
+	Phase  string                     `json:"phase"`
+	Agents map[string]json.RawMessage `json:"agentsStates"`
 }
 type recoveredTurn struct {
 	ID     string          `json:"id"`
@@ -342,7 +343,16 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 	}
 	var lastIncomplete string
 	outstanding := map[string]bool{}
+	// A known descendant remains tracked until its thread and terminals are
+	// independently quiescent. Turn completion alone is not a process exit.
 	children := map[string]bool{}
+	if initial != nil {
+		for _, item := range initial.Items {
+			for id := range item.Agents {
+				children[id] = true
+			}
+		}
+	}
 	backgroundReported, finishedReported := false, false
 	nativeBackgroundObserved := false
 	var retryAt time.Time
@@ -368,10 +378,16 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				if !children[n.ThreadID] {
 					continue
 				}
-				if m.Method == "turn/completed" {
-					delete(children, n.ThreadID)
+				if m.Method == "item/started" || m.Method == "item/completed" {
+					if n.Item.Type == "collabAgentToolCall" {
+						for id := range n.Item.Agents {
+							children[id] = true
+						}
+					}
 				}
-				continue
+				if m.Method != "serverRequest/resolved" {
+					continue
+				}
 			}
 			_, active := s.native()
 			switch m.Method {
@@ -396,12 +412,8 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					delete(outstanding, n.Item.ID)
 				}
 				if n.Item.Type == "collabAgentToolCall" {
-					for id, a := range n.Item.Agents {
-						if a.Status == "running" || a.Status == "pendingInit" {
-							children[id] = true
-						} else {
-							delete(children, id)
-						}
+					for id := range n.Item.Agents {
+						children[id] = true
 					}
 				}
 				if m.Method == "item/completed" && n.Item.Type == "agentMessage" && n.Item.Text != "" {
@@ -511,7 +523,16 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				qctx, cancel = context.WithTimeout(ctx, 5*time.Second)
 				err := s.rpc.call(qctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &state)
 				cancel()
-				if err == nil && state.Thread.Status.Type == "idle" {
+				if err != nil || state.Thread.Status.Type != "idle" && state.Thread.Status.Type != "notLoaded" {
+					continue
+				}
+				qctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+				var terminals struct {
+					Data []json.RawMessage `json:"data"`
+				}
+				err = s.rpc.call(qctx, "thread/backgroundTerminals/list", map[string]string{"threadId": id}, &terminals)
+				cancel()
+				if err == nil && len(terminals.Data) == 0 {
 					delete(children, id)
 				}
 			}

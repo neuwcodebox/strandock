@@ -30,6 +30,8 @@ func init() {
 	interruptError := os.Getenv("STRANDOCK_FAKE_INTERRUPT_ERROR")
 	followup := os.Getenv("STRANDOCK_FAKE_FOLLOWUP") == "1"
 	blockedGoal := os.Getenv("STRANDOCK_FAKE_GOAL_BLOCKED") == "1"
+	childBackground := os.Getenv("STRANDOCK_FAKE_CHILD_BACKGROUND") == "1"
+	childPolls := 0
 	turnNo := 0
 	var cwd string
 	reply := func(id json.RawMessage, v any) { _ = enc.Encode(map[string]any{"id": id, "result": v}) }
@@ -71,6 +73,21 @@ func init() {
 			}
 		case "turn/start":
 			turnNo++
+			if childBackground {
+				var params struct {
+					CWD string `json:"cwd"`
+				}
+				_ = json.Unmarshal(m.Params, &params)
+				cwd = params.CWD
+				reply(m.ID, map[string]any{"turn": map[string]string{"id": "turn-1", "status": "inProgress"}})
+				event("turn/started", map[string]any{"threadId": "native", "turn": map[string]string{"id": "turn-1"}})
+				event("item/started", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]any{"id": "spawn", "type": "collabAgentToolCall", "agentsStates": map[string]any{"child": map[string]string{"status": "running"}}}})
+				event("turn/completed", map[string]any{"threadId": "child", "turn": map[string]string{"id": "child-turn", "status": "completed"}})
+				event("item/completed", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]any{"id": "spawn", "type": "collabAgentToolCall", "agentsStates": map[string]any{"child": map[string]string{"status": "completed"}}}})
+				event("item/completed", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"result","evidence":"fixture","retained_background":false}`}})
+				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": "turn-1", "status": "completed"}})
+				continue
+			}
 			if followup {
 				id := fmt.Sprintf("turn-%d", turnNo)
 				bg = 0
@@ -123,7 +140,21 @@ func init() {
 			reply(m.ID, map[string]bool{"terminated": true})
 		case "thread/backgroundTerminals/list":
 			bg++
-			if interruptError != "" {
+			if childBackground {
+				var params struct {
+					ThreadID string `json:"threadId"`
+				}
+				_ = json.Unmarshal(m.Params, &params)
+				if params.ThreadID == "child" {
+					childPolls++
+					if childPolls == 1 {
+						reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "child-bg", "processId": "child-process"}}})
+						continue
+					}
+					_ = os.WriteFile(filepath.Join(cwd, "child-background-confirmed"), []byte("done"), 0600)
+				}
+				reply(m.ID, map[string]any{"data": []any{}})
+			} else if interruptError != "" {
 				reply(m.ID, map[string]any{"data": []any{}})
 			} else if blockedGoal {
 				if bg == 1 {
@@ -478,5 +509,43 @@ func TestBlockedGoalKeepsBackgroundSupervised(t *testing.T) {
 				t.Fatal("blocked goal completed")
 			}
 		}
+	}
+}
+
+func TestCompletedChildTurnKeepsBackgroundSupervised(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_CHILD_BACKGROUND", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	dir := t.TempDir()
+	var active, finished, completed bool
+	err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "fixture", Dir: dir}, func(k, _ string, _ any) error {
+		switch k {
+		case "thread.background_active":
+			active = true
+		case "thread.background_finished":
+			finished = true
+		case "thread.execution.completed":
+			completed = true
+			if _, err := os.Stat(filepath.Join(dir, "child-background-confirmed")); err != nil {
+				return fmt.Errorf("completed before child terminal exited: %w", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !active || !finished || !completed {
+		t.Fatalf("child supervision active=%v finished=%v completed=%v", active, finished, completed)
 	}
 }
