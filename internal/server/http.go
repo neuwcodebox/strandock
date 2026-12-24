@@ -28,9 +28,11 @@ type HTTPConfig struct {
 	Release                                        func(protocol.Worker) *protocol.Release
 }
 type HTTP struct {
-	core *Core
-	cfg  HTTPConfig
-	log  *slog.Logger
+	core              *Core
+	cfg               HTTPConfig
+	log               *slog.Logger
+	publicBodySlots   chan struct{}
+	publicBodyTimeout time.Duration
 }
 
 func validAccessToken(token string) bool {
@@ -46,12 +48,12 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"))) {
 		return nil, errors.New("public URL must be HTTPS or loopback HTTP")
 	}
-	h := &HTTP{c, cfg, log}
+	h := &HTTP{core: c, cfg: cfg, log: log, publicBodySlots: make(chan struct{}, 16), publicBodyTimeout: 5 * time.Second}
 	direct, draft := h.mcp(false), h.mcp(true)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { jsonOut(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("GET /readyz", h.ready)
-	mux.HandleFunc("POST /v1/register", h.register)
+	mux.HandleFunc("POST /v1/register", h.publicBody(8<<10, h.register))
 	mux.HandleFunc("GET /v1/worker/connect", h.connect)
 	mux.HandleFunc("GET /v1/releases/{file}", h.releaseFile)
 	mux.HandleFunc("POST /v1/admin/codes", h.only("admin", h.code))
@@ -73,9 +75,9 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("GET /v1/drafts/{id}", h.only("read", h.getDraft))
 	mux.HandleFunc("POST /v1/drafts/{id}/execute", h.only("admin", h.executeDraft))
 	mux.HandleFunc("GET /approve/{id}", h.approvalPage)
-	mux.HandleFunc("POST /approve/{id}", h.approvalSubmit)
+	mux.HandleFunc("POST /approve/{id}", h.publicBody(4096, h.approvalSubmit))
 	mux.HandleFunc("GET /requests/{thread}/{question}", h.requestPage)
-	mux.HandleFunc("POST /requests/{thread}/{question}", h.requestSubmit)
+	mux.HandleFunc("POST /requests/{thread}/{question}", h.publicBody(65536, h.requestSubmit))
 	mux.Handle("/mcp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" {
 			if r.ContentLength > protocol.MaxMessage {
@@ -105,6 +107,34 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 		mux.ServeHTTP(w, r)
 	}), nil
 }
+
+// These endpoints receive credentials in the body, so authentication cannot
+// precede reading it. Bound both the body-read lifetime and concurrency. The
+// response closes the connection rather than draining a rejected slow body.
+func (h *HTTP) publicBody(limit int64, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r.Close = true
+		w.Header().Set("Connection", "close")
+		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.publicBodyTimeout)); err != nil {
+			jsonOut(w, http.StatusServiceUnavailable, Problem{"unavailable", "body read deadline unavailable"})
+			return
+		}
+		if r.ContentLength > limit {
+			jsonOut(w, http.StatusRequestEntityTooLarge, Problem{"invalid", "request body exceeds size limit"})
+			return
+		}
+		select {
+		case h.publicBodySlots <- struct{}{}:
+			defer func() { <-h.publicBodySlots }()
+		default:
+			jsonOut(w, http.StatusTooManyRequests, Problem{"rate_limit", "registration or approval requests busy"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		next(w, r)
+	}
+}
+
 func (h *HTTP) role(r *http.Request) string {
 	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	switch {
@@ -315,7 +345,6 @@ func (h *HTTP) approvalSubmit(w http.ResponseWriter, r *http.Request) {
 		reply(w, nil, problem("forbidden", "origin mismatch"))
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if e := r.ParseForm(); e != nil || !same(r.PostForm.Get("token"), h.cfg.AdminToken) {
 		reply(w, nil, problem("unauthorized", "operator token required"))
 		return
@@ -448,7 +477,6 @@ func (h *HTTP) requestSubmit(w http.ResponseWriter, r *http.Request) {
 		reply(w, nil, problem("forbidden", "origin mismatch"))
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 65536)
 	if e := r.ParseForm(); e != nil || !same(r.PostForm.Get("token"), h.cfg.AdminToken) {
 		reply(w, nil, problem("unauthorized", "operator token required"))
 		return

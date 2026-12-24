@@ -49,3 +49,64 @@ func TestWorkspaceRootCannotBeReplacedBySymlink(t *testing.T) {
 	}
 	r.Close()
 }
+
+func TestPrestartAttachmentReplayRepairsOnlyExactPrefix(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const name = "input.txt"
+	files := []protocol.FileInput{{Path: name, Data: []byte("original attachment")}}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := writeAttachmentFiles(root, files, true); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(b) != "original attachment" {
+			t.Fatalf("attachment replay: %q %v", b, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAttachmentFiles(root, files, true); err == nil {
+		t.Fatal("different existing content overwritten")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil || string(b) != "changed" {
+		t.Fatalf("existing data modified: %q %v", b, err)
+	}
+}
+
+func TestPrestartRepairDoesNotWriteThroughHardlink(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	original := filepath.Join(outside, "original.txt")
+	if err := os.WriteFile(original, []byte("ori"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(original, filepath.Join(dir, "attachment.txt")); err != nil {
+		t.Skip("hard links unavailable")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := writeAttachmentFiles(root, []protocol.FileInput{{Path: "attachment.txt", Data: []byte("original")}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(original); err != nil || string(b) != "ori" {
+		t.Fatalf("external hardlink modified: %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "attachment.txt")); err != nil || string(b) != "original" {
+		t.Fatalf("repaired data: %q %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, attachmentStageDir)); !os.IsNotExist(err) {
+		t.Fatalf("staging directory not removed: %v", err)
+	}
+}

@@ -95,6 +95,12 @@ func (c *Core) issueCode(ctx context.Context) (string, error) {
 	return code, err
 }
 func (c *Core) Register(ctx context.Context, r protocol.Registration) (protocol.Credentials, error) {
+	if len(r.Code) != 32 {
+		return protocol.Credentials{}, problem("unauthorized", "registration code invalid or expired")
+	}
+	if _, err := hex.DecodeString(r.Code); err != nil {
+		return protocol.Credentials{}, problem("unauthorized", "registration code invalid or expired")
+	}
 	if len(r.Name) > 80 || len(r.Description) > 1000 || strings.TrimSpace(r.Name) == "" || strings.TrimSpace(r.Description) == "" {
 		return protocol.Credentials{}, problem("invalid", "name and description required")
 	}

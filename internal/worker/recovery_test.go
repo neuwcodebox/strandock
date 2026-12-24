@@ -81,6 +81,9 @@ func (s *recoverySession) Run(ctx context.Context, r provider.Run, emit provider
 		if r.Recovery {
 			return errors.New("unexpected initial recovery")
 		}
+		if b, err := os.ReadFile(p); err != nil || string(b) != "original" {
+			return errors.New("initial attachment not fully staged")
+		}
 		if err := emit("thread.execution.started", "", map[string]string{"native_id": "native"}); err != nil {
 			return err
 		}
@@ -188,5 +191,61 @@ func TestClaimedResumeDoesNotRecoverPreviousExecution(t *testing.T) {
 	}
 	if rec.State != "pending" || rec.Command.Recovery || rec.Command.Thread.ExecutionID != "new" || rec.Command.Thread.TurnID != "" {
 		t.Fatalf("claimed resume incorrectly adopted old execution: %+v", rec)
+	}
+}
+
+func TestQueuedAttachmentStageResumesAfterCrash(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Defaults(root)
+	cfg.ID = "worker"
+	id := protocol.ID()
+	path := filepath.Join(cfg.WorkspaceRoot, id)
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "input.txt"), []byte("ori"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(root, "worker.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	th := protocol.Thread{ID: id, WorkerID: cfg.ID, ExecutionID: "exec", Provider: "codex", State: "queued", FilesAvailable: true}
+	cmd := protocol.Command{ID: "command", Kind: "start", Thread: th, ExecutionID: th.ExecutionID, Prompt: "fixture", Files: []protocol.FileInput{{Path: "input.txt", Data: []byte("original")}}}
+	if err := db.Update(ctx, func(tx *store.Tx) error {
+		if err := tx.Put("local_threads", id, localThread{Thread: th, Path: path}); err != nil {
+			return err
+		}
+		return tx.Put("commands", cmd.ID, record{Command: cmd, State: "running"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	engine := &recoveryEngine{}
+	w := New(cfg, db, map[string]provider.Engine{"codex": engine}, "test", slog.Default())
+	if err := w.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var rec record
+	if err := db.Update(ctx, func(tx *store.Tx) error { return tx.Get("commands", cmd.ID, &rec) }); err != nil {
+		t.Fatal(err)
+	}
+	if rec.State != "pending" || rec.Command.Recovery {
+		t.Fatalf("prestart command did not requeue: %+v", rec)
+	}
+	if !w.claim(ctx, rec.Command.ID) {
+		t.Fatal("queued command not claimable")
+	}
+	r := &running{cmd: rec.Command, cancel: cancel}
+	w.live[id] = r
+	w.run(ctx, r)
+	var loc localThread
+	if err := db.Update(context.Background(), func(tx *store.Tx) error { return tx.Get("local_threads", id, &loc) }); err != nil {
+		t.Fatal(err)
+	}
+	if loc.Thread.State != "completed" || engine.attempts != 2 {
+		t.Fatalf("staged restart did not complete: %+v attempts=%d", loc.Thread, engine.attempts)
 	}
 }

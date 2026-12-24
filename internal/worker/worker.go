@@ -618,8 +618,16 @@ func (w *Worker) run(ctx context.Context, x *running) {
 		_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": err.Error()})
 		return
 	}
-	if !cmd.Recovery {
-		if e := writeAttachments(loc.Path, cmd.Files); e != nil {
+	if !cmd.Recovery && len(cmd.Files) > 0 {
+		// A matching queued Thread cannot have launched native work yet:
+		// the durable starting state is written only after attachment staging.
+		replay := cmd.Kind == "start" && loc.Thread.NativeID == "" && loc.Thread.ExecutionID == cmd.ExecutionID && loc.Thread.State == "queued"
+		root, e := openOwnedWorkspace(w.cfg.WorkspaceRoot, cmd.Thread.ID)
+		if e == nil {
+			e = writeAttachmentFiles(root, cmd.Files, replay)
+			_ = root.Close()
+		}
+		if e != nil {
 			_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": e.Error()})
 			return
 		}

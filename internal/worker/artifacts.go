@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -28,38 +29,115 @@ func writeAttachments(dir string, files []protocol.FileInput) error {
 	if len(files) == 0 {
 		return nil
 	}
-	root, e := os.OpenRoot(dir)
-	if e != nil {
-		return e
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
 	}
 	defer root.Close()
+	return writeAttachmentFiles(root, files, false)
+}
+
+const attachmentStageDir = ".strandock-attachment-stage"
+
+func writeAttachmentFiles(root *os.Root, files []protocol.FileInput, prestartReplay bool) (retErr error) {
 	total := 0
+	seen := map[string]bool{}
 	for _, v := range files {
-		if !safeName(v.Path) || len(v.Data) > 1<<20 {
-			return errors.New("unsafe attachment")
+		if !safeName(v.Path) || strings.EqualFold(strings.Split(v.Path, "/")[0], attachmentStageDir) || len(v.Data) > 1<<20 || seen[v.Path] {
+			return errors.New("unsafe or duplicate attachment")
 		}
+		seen[v.Path] = true
 		total += len(v.Data)
 		if total > 2<<20 {
 			return errors.New("attachments exceed limit")
 		}
-		path := filepath.FromSlash(v.Path)
-		if e = root.MkdirAll(filepath.Dir(path), 0700); e != nil {
-			return e
+	}
+	if prestartReplay {
+		// Any staging debris belongs to this not-yet-started workspace. A
+		// failed replacement can be retried without exposing temporary files.
+		if err := root.RemoveAll(attachmentStageDir); err != nil {
+			return err
 		}
-		f, e := root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if e != nil {
-			return e
+		defer func() { retErr = errors.Join(retErr, root.RemoveAll(attachmentStageDir)) }()
+	}
+	for _, v := range files {
+		name := filepath.FromSlash(v.Path)
+		if err := root.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			return err
 		}
-		_, e = f.Write(v.Data)
-		ce := f.Close()
-		if e != nil {
-			return e
-		}
-		if ce != nil {
-			return ce
+		if err := writeAttachment(root, name, v.Data, prestartReplay); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// Only a durably queued, never-started Thread may replay attachment staging.
+// An interrupted write can leave an exact prefix, but not unrelated content.
+// Replace the verified partial file atomically rather than writing through a
+// potentially hard-linked existing file.
+func writeAttachment(root *os.Root, name string, data []byte, prestartReplay bool) error {
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err == nil {
+		return writeAndSync(f, data)
+	}
+	if !errors.Is(err, os.ErrExist) || !prestartReplay {
+		return err
+	}
+	st, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() > int64(len(data)) {
+		return errors.New("existing attachment is not a matching regular file")
+	}
+	f, err = root.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	actual, err := f.Stat()
+	if err != nil || !actual.Mode().IsRegular() || !os.SameFile(st, actual) {
+		f.Close()
+		return errors.New("attachment changed during staging")
+	}
+	prefix, err := io.ReadAll(io.LimitReader(f, int64(len(data))+1))
+	if err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if len(prefix) > len(data) || !bytes.Equal(prefix, data[:len(prefix)]) {
+		_ = f.Close()
+		return errors.New("existing attachment differs from staged input")
+	}
+	if len(prefix) == len(data) {
+		return errors.Join(f.Sync(), f.Close())
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err := root.MkdirAll(attachmentStageDir, 0700); err != nil {
+		return err
+	}
+	temp := filepath.Join(attachmentStageDir, protocol.ID())
+	staged, err := root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if err := writeAndSync(staged, data); err != nil {
+		return err
+	}
+	current, err := root.Lstat(name)
+	if err != nil || !os.SameFile(st, current) || current.Size() != int64(len(prefix)) || !current.ModTime().Equal(st.ModTime()) {
+		return errors.New("attachment changed before staging commit")
+	}
+	return root.Rename(temp, name)
+}
+
+func writeAndSync(f *os.File, data []byte) (retErr error) {
+	defer func() { retErr = errors.Join(retErr, f.Close()) }()
+	if _, err := io.Copy(f, bytes.NewReader(data)); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // Open an owned thread directory through the configured root, never through a
