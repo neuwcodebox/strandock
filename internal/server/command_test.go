@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"github.com/neuwcodebox/strandock/internal/store"
 	"strings"
 	"testing"
@@ -178,4 +179,70 @@ func TestModelResumeAcceptsProviderResolvedID(t *testing.T) {
 		t.Fatal(err)
 	}
 	errorCode(t, validateModel(p, "claude-opus", "unsupported"), "unsupported")
+}
+
+func TestEmergencyInterruptQueueIsBoundedAndCoalesces(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.limits.pendingCommands = 3
+	c.limits.pendingInterrupts = 1
+	c.limits.interruptCount = 2
+	cred := registeredWorker(t, c, ctx, "worker")
+	poll := func(acks ...string) protocol.Reply {
+		now = now.Add(time.Second)
+		rep, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}, CommandAcks: acks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	poll()
+	a, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "first", RequestID: "start-first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "second", RequestID: "start-second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	x := protocol.Control{ThreadID: a.ThreadID, ExecutionID: a.ExecutionID, Scope: "execution", RequestID: "stop1"}
+	if err := c.Control(ctx, "interrupt", x, false); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100; i++ {
+		x.RequestID = fmt.Sprintf("duplicate-%d", i)
+		if err := c.Control(ctx, "interrupt", x, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	y := protocol.Control{ThreadID: b.ThreadID, ExecutionID: b.ExecutionID, Scope: "execution", RequestID: "stop2"}
+	errorCode(t, c.Control(ctx, "interrupt", y, false), "capacity")
+	rep := poll()
+	var id string
+	for _, cmd := range rep.Commands {
+		if cmd.Kind == "interrupt" {
+			if id != "" {
+				t.Fatal("duplicate interrupt persisted")
+			}
+			id = cmd.ID
+		}
+	}
+	if id == "" {
+		t.Fatal("interrupt not delivered")
+	}
+	poll(id)
+	if err := c.Control(ctx, "interrupt", y, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.db.Update(ctx, func(tx *store.Tx) error {
+		n, e := tx.RetainedControlCount(cred.ID, true)
+		if e == nil && n != 2 {
+			t.Fatalf("retained interrupt records=%d", n)
+		}
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

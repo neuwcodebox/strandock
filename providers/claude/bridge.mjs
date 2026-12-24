@@ -114,7 +114,14 @@ if (mode === "probe") {
           }
           if(event.type==="result"){
             terminal=event;
-            if(event.stop_reason==="tool_deferred"){send("event",{kind:"thread.execution.blocked",data:{reason:"Claude deferred tool requires provider-specific resume"}});stopInput();break;}
+            if(event.stop_reason==="tool_deferred"){
+              if(!resultReported) send("event",{kind:"thread.execution.blocked",data:{reason:"Claude deferred tool requires provider-specific resume"}});
+              resultReported=true;
+              executionStopped=true;
+              messages.length=0;
+              // A deferred tool ends the execution, not the lifetime of tasks
+              // the SDK has already started. Keep reading task notifications.
+            }
             maybeFinish();
           }
         }

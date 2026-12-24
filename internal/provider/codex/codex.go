@@ -104,7 +104,7 @@ func (e Engine) Open(ctx context.Context) (provider.Session, error) {
 		r.close()
 		return nil, err
 	}
-	return &session{rpc: r, engine: e, requests: map[string]provider.NativeRequest{}, ownedItems: map[string]bool{}}, nil
+	return &session{rpc: r, engine: e, requests: map[string]provider.NativeRequest{}, ownedItems: map[string]bool{}, descendants: map[string]bool{}}, nil
 }
 
 type session struct {
@@ -115,6 +115,7 @@ type session struct {
 	nativeID, turnID string
 	requests         map[string]provider.NativeRequest
 	ownedItems       map[string]bool
+	descendants      map[string]bool
 	cancelled        bool
 }
 
@@ -127,6 +128,40 @@ func (s *session) native() (string, string) {
 func (s *session) setTurn(id string)  { s.mu.Lock(); s.turnID = id; s.mu.Unlock() }
 func (s *session) wasCancelled() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.cancelled }
 func (s *session) cancelExecution()   { s.mu.Lock(); s.cancelled = true; s.mu.Unlock() }
+
+// Descendant identities come only from collaboration items of the owned
+// native thread (or a previously identified descendant). Retain the identity
+// after quiescence so later activity can re-enter supervision.
+func (s *session) trackChild(id string) {
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	s.descendants[id] = true
+	s.mu.Unlock()
+}
+func (s *session) knownChild(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.descendants[id]
+	return ok
+}
+func (s *session) childFinished(id string) {
+	s.mu.Lock()
+	s.descendants[id] = false
+	s.mu.Unlock()
+}
+func (s *session) activeChildren() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []string
+	for id, active := range s.descendants {
+		if active {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
 
 type recoveredItem struct {
 	ID     string                     `json:"id"`
@@ -345,11 +380,10 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 	outstanding := map[string]bool{}
 	// A known descendant remains tracked until its thread and terminals are
 	// independently quiescent. Turn completion alone is not a process exit.
-	children := map[string]bool{}
 	if initial != nil {
 		for _, item := range initial.Items {
 			for id := range item.Agents {
-				children[id] = true
+				s.trackChild(id)
 			}
 		}
 	}
@@ -375,13 +409,16 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				continue
 			}
 			if n.ThreadID != "" && n.ThreadID != thread {
-				if !children[n.ThreadID] {
+				if !s.knownChild(n.ThreadID) {
 					continue
+				}
+				if m.Method == "turn/started" || m.Method == "item/started" {
+					s.trackChild(n.ThreadID)
 				}
 				if m.Method == "item/started" || m.Method == "item/completed" {
 					if n.Item.Type == "collabAgentToolCall" {
 						for id := range n.Item.Agents {
-							children[id] = true
+							s.trackChild(id)
 						}
 					}
 				}
@@ -413,7 +450,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				}
 				if n.Item.Type == "collabAgentToolCall" {
 					for id := range n.Item.Agents {
-						children[id] = true
+						s.trackChild(id)
 					}
 				}
 				if m.Method == "item/completed" && n.Item.Type == "agentMessage" && n.Item.Text != "" {
@@ -512,7 +549,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				}
 			}
 			goalBlocked := !s.wasCancelled() && (goal == "usageLimited" || goal == "budgetLimited" || goal == "paused" || goal == "blocked")
-			for id := range children {
+			for _, id := range s.activeChildren() {
 				var state struct {
 					Thread struct {
 						Status struct {
@@ -533,7 +570,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				err = s.rpc.call(qctx, "thread/backgroundTerminals/list", map[string]string{"threadId": id}, &terminals)
 				cancel()
 				if err == nil && len(terminals.Data) == 0 {
-					delete(children, id)
+					s.childFinished(id)
 				}
 			}
 			qctx, cancel = context.WithTimeout(ctx, 5*time.Second)
@@ -571,7 +608,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					continue
 				}
 			}
-			running := len(outstanding) > 0 || len(children) > 0 || be == nil && len(bg.Data) > 0
+			running := len(outstanding) > 0 || len(s.activeChildren()) > 0 || be == nil && len(bg.Data) > 0
 			if running {
 				if !backgroundReported {
 					if err := emit("thread.background_active", active, map[string]any{"background_active": true}); err != nil {
@@ -588,7 +625,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					finishedReported = true
 				}
 				// Intentionally retained services stay supervised, with a distinct execution result.
-				if !s.wasCancelled() && !finishedReported && structured && report.Status == "completed" && report.RetainedBackground && report.Evidence != "" && be == nil && len(bg.Data) > 0 && len(children) == 0 {
+				if !s.wasCancelled() && !finishedReported && structured && report.Status == "completed" && report.RetainedBackground && report.Evidence != "" && be == nil && len(bg.Data) > 0 && len(s.activeChildren()) == 0 {
 					if err := emit("thread.execution.completed", active, map[string]string{"result": bounded(report.Summary + "\nVerification: " + report.Evidence)}); err != nil {
 						return err
 					}
@@ -705,6 +742,98 @@ func (s *session) turnEnded(ctx context.Context, threadID, turnID string) bool {
 	return false
 }
 
+func (s *session) clearGoal(ctx context.Context, native string) error {
+	err := s.rpc.call(ctx, "thread/goal/clear", map[string]string{"threadId": native}, nil)
+	if err == nil {
+		return nil
+	}
+	var rpcErr *rpcError
+	if errors.As(err, &rpcErr) && rpcErr.Code == -32601 {
+		return nil
+	}
+	var state struct {
+		Goal *struct {
+			Status string `json:"status"`
+		} `json:"goal"`
+	}
+	if getErr := s.rpc.call(ctx, "thread/goal/get", map[string]string{"threadId": native}, &state); getErr == nil && (state.Goal == nil || state.Goal.Status == "complete") {
+		return nil
+	}
+	return fmt.Errorf("native goal clearance failed: %w", err)
+}
+
+func (s *session) stopBackground(ctx context.Context, native string, descendant bool) error {
+	var bg struct {
+		Data []struct {
+			ItemID    string `json:"itemId"`
+			ProcessID string `json:"processId"`
+		} `json:"data"`
+	}
+	if err := s.rpc.call(ctx, "thread/backgroundTerminals/list", map[string]string{"threadId": native}, &bg); err != nil {
+		return err
+	}
+	var result error
+	unknown := 0
+	for _, item := range bg.Data {
+		s.mu.Lock()
+		owned := s.ownedItems[item.ItemID]
+		s.mu.Unlock()
+		// Each identified child is a separate native session owned by this
+		// execution, unlike the resumed parent whose older items are unrelated.
+		if !owned && !descendant {
+			unknown++
+			continue
+		}
+		var stopped struct {
+			Terminated bool `json:"terminated"`
+		}
+		if err := s.rpc.call(ctx, "thread/backgroundTerminals/terminate", map[string]string{"threadId": native, "processId": item.ProcessID}, &stopped); err != nil {
+			result = errors.Join(result, err)
+			continue
+		}
+		if !stopped.Terminated {
+			result = errors.Join(result, errors.New("provider did not confirm background termination"))
+		}
+	}
+	if unknown > 0 {
+		result = errors.Join(result, fmt.Errorf("%d background terminals could not be safely attributed to this execution", unknown))
+	}
+	return result
+}
+
+func (s *session) interruptChild(ctx context.Context, id string) error {
+	if !s.knownChild(id) {
+		return errors.New("unknown descendant")
+	}
+	var live struct {
+		Thread struct {
+			Status struct {
+				Type string `json:"type"`
+			} `json:"status"`
+			Turns []recoveredTurn `json:"turns"`
+		} `json:"thread"`
+	}
+	var result error
+	if err := s.rpc.call(ctx, "thread/read", map[string]any{"threadId": id, "includeTurns": true}, &live); err != nil {
+		result = err
+	} else if live.Thread.Status.Type == "active" {
+		found := false
+		for _, turn := range live.Thread.Turns {
+			if turn.Status != "inProgress" {
+				continue
+			}
+			found = true
+			if err := s.rpc.call(ctx, "turn/interrupt", map[string]string{"threadId": id, "turnId": turn.ID}, nil); err != nil && !s.turnEnded(ctx, id, turn.ID) {
+				result = errors.Join(result, err)
+			}
+		}
+		if !found {
+			result = errors.Join(result, errors.New("active descendant turn could not be identified"))
+		}
+	}
+	return errors.Join(result, s.clearGoal(ctx, id), s.stopBackground(ctx, id, true))
+}
+
 func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 	x := cmd.Control
 	if cmd.Kind == "interrupt" && x.Scope == "execution" {
@@ -745,51 +874,10 @@ func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 			}
 		}
 		if x.Scope == "execution" {
-			if err := s.rpc.call(ctx, "thread/goal/clear", map[string]string{"threadId": native}, nil); err != nil {
-				var clearRPC *rpcError
-				if !errors.As(err, &clearRPC) || clearRPC.Code != -32601 {
-					var state struct {
-						Goal *struct {
-							Status string `json:"status"`
-						} `json:"goal"`
-					}
-					if getErr := s.rpc.call(ctx, "thread/goal/get", map[string]string{"threadId": native}, &state); getErr != nil || state.Goal != nil && state.Goal.Status != "complete" {
-						interruptErr = errors.Join(interruptErr, fmt.Errorf("native goal clearance failed: %w", err))
-					}
-				}
+			interruptErr = errors.Join(interruptErr, s.clearGoal(ctx, native), s.stopBackground(ctx, native, false))
+			for _, child := range s.activeChildren() {
+				interruptErr = errors.Join(interruptErr, s.interruptChild(ctx, child))
 			}
-			var bg struct {
-				Data []struct {
-					ItemID    string `json:"itemId"`
-					ProcessID string `json:"processId"`
-				} `json:"data"`
-			}
-			if e := s.rpc.call(ctx, "thread/backgroundTerminals/list", map[string]string{"threadId": native}, &bg); e != nil {
-				return errors.Join(interruptErr, e)
-			}
-			unknown := 0
-			for _, item := range bg.Data {
-				s.mu.Lock()
-				owned := s.ownedItems[item.ItemID]
-				s.mu.Unlock()
-				if owned {
-					var stopped struct {
-						Terminated bool `json:"terminated"`
-					}
-					if e := s.rpc.call(ctx, "thread/backgroundTerminals/terminate", map[string]string{"threadId": native, "processId": item.ProcessID}, &stopped); e != nil {
-						return errors.Join(interruptErr, e)
-					}
-					if !stopped.Terminated {
-						return errors.Join(interruptErr, errors.New("provider did not confirm background termination"))
-					}
-				} else {
-					unknown++
-				}
-			}
-			if unknown > 0 {
-				return errors.Join(interruptErr, fmt.Errorf("%d background terminals could not be safely attributed to this execution", unknown))
-			}
-			return interruptErr
 		}
 		return interruptErr
 	case "answer", "approve":

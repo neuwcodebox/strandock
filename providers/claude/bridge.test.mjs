@@ -92,3 +92,44 @@ test("execution interruption discards locally queued steering", { timeout: 10000
     assert.ok(!kinds.includes("turn.started")&&!kinds.includes("thread.execution.blocked"),kinds.join(","));
   }finally{child.kill();}
 });
+
+test("deferred tool reports blocker but retains interruptible background", { timeout: 10000 }, async () => {
+  const fixture=`
+    export function query({prompt}){
+      let stop;
+      const run=(async function*(){
+        yield {type:"system",subtype:"init",session_id:"native",model:"fixture"};
+        for await(const message of prompt){
+          yield {type:"system",subtype:"task_started",task_id:"retained"};
+          yield {type:"result",stop_reason:"tool_deferred"};
+          await new Promise(resolve=>stop=resolve);
+          yield {type:"system",subtype:"task_notification",task_id:"retained"};
+        }
+      })();
+      run.interrupt=async()=>{};
+      run.stopTask=async(id)=>{if(id!=="retained")throw Error("wrong task");stop?.();};
+      run.close=()=>{};
+      return run;
+    }
+  `;
+  const loader=`import {registerHooks} from "node:module";registerHooks({resolve(specifier,context,next){if(specifier==="@anthropic-ai/claude-agent-sdk")return {url:"data:text/javascript,"+encodeURIComponent(${JSON.stringify(fixture)}),shortCircuit:true};return next(specifier,context);}});`;
+  const bridge=fileURLToPath(new URL("./bridge.mjs",import.meta.url));
+  const child=spawn(process.execPath,["--import","data:text/javascript,"+encodeURIComponent(loader),bridge,"run"]);
+  let stdout="",stderr="",sent=false;
+  child.stdout.on("data",b=>{
+    stdout+=b;
+    if(!sent&&stdout.includes("thread.execution.blocked")){
+      sent=true;
+      child.stdin.write(JSON.stringify({type:"interrupt",scope:"execution"})+"\n");
+    }
+  });
+  child.stderr.on("data",b=>stderr+=b);
+  child.stdin.write(JSON.stringify({type:"start",cwd:process.cwd(),prompt:"fixture"})+"\n");
+  try{
+    const [code]=await once(child,"close");
+    assert.equal(code,0,stderr);
+    const kinds=stdout.trim().split("\n").map(JSON.parse).map(e=>e.kind);
+    assert.ok(sent&&kinds.indexOf("thread.background_active")<kinds.indexOf("thread.execution.blocked")&&kinds.indexOf("thread.background_finished")>kinds.indexOf("thread.execution.blocked"),kinds.join(","));
+    assert.equal(kinds.filter(k=>k==="thread.execution.blocked").length,1);
+  }finally{child.kill();}
+});

@@ -32,6 +32,8 @@ func init() {
 	blockedGoal := os.Getenv("STRANDOCK_FAKE_GOAL_BLOCKED") == "1"
 	childBackground := os.Getenv("STRANDOCK_FAKE_CHILD_BACKGROUND") == "1"
 	childPolls := 0
+	childCancel := os.Getenv("STRANDOCK_FAKE_CHILD_CANCEL") == "1"
+	childTerminated := false
 	turnNo := 0
 	var cwd string
 	reply := func(id json.RawMessage, v any) { _ = enc.Encode(map[string]any{"id": id, "result": v}) }
@@ -135,6 +137,20 @@ func init() {
 		case "thread/goal/clear":
 			reply(m.ID, map[string]any{})
 		case "thread/backgroundTerminals/terminate":
+			if childCancel {
+				var params struct {
+					ThreadID  string `json:"threadId"`
+					ProcessID string `json:"processId"`
+				}
+				_ = json.Unmarshal(m.Params, &params)
+				if params.ThreadID != "child" || params.ProcessID != "child-process" {
+					reply(m.ID, map[string]bool{"terminated": false})
+					continue
+				}
+				childTerminated = true
+				reply(m.ID, map[string]bool{"terminated": true})
+				continue
+			}
 			terminated = true
 			event("item/completed", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]string{"id": "background", "type": "commandExecution", "status": "completed"}})
 			reply(m.ID, map[string]bool{"terminated": true})
@@ -147,7 +163,7 @@ func init() {
 				_ = json.Unmarshal(m.Params, &params)
 				if params.ThreadID == "child" {
 					childPolls++
-					if childPolls == 1 {
+					if childPolls == 1 || childCancel && !childTerminated {
 						reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "child-bg", "processId": "child-process"}}})
 						continue
 					}
@@ -547,5 +563,53 @@ func TestCompletedChildTurnKeepsBackgroundSupervised(t *testing.T) {
 	}
 	if !active || !finished || !completed {
 		t.Fatalf("child supervision active=%v finished=%v completed=%v", active, finished, completed)
+	}
+}
+
+func TestExecutionInterruptStopsDescendantBackground(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_CHILD_BACKGROUND", "1")
+	t.Setenv("STRANDOCK_FAKE_CHILD_CANCEL", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	dir := t.TempDir()
+	events := make(chan string, 50)
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "test", Dir: dir}, func(k, _ string, _ any) error { events <- k; return nil })
+	}()
+	var sent bool
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case k := <-events:
+			if k == "thread.background_active" && !sent {
+				sent = true
+				if err := s.Control(ctx, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution"}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sent {
+				t.Fatal("no child background observed")
+			}
+			if _, err := os.Stat(filepath.Join(dir, "child-background-confirmed")); err != nil {
+				t.Fatal("child terminal exit not confirmed", err)
+			}
+			return
+		}
 	}
 }

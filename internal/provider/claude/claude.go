@@ -103,7 +103,7 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	s.mu.Lock()
 	s.turnID = turn
 	s.mu.Unlock()
-	terminal := false
+	terminal, background := false, false
 	for scanner.Scan() {
 		var m struct {
 			Type   string          `json:"type"`
@@ -143,12 +143,19 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 			return e
 		}
 		switch m.Kind {
+		case "thread.background_active":
+			background = true
+		case "thread.background_finished":
+			background = false
 		case "thread.execution.completed", "thread.execution.blocked", "thread.execution.failed", "thread.execution.interrupted":
 			terminal = true
 		}
 	}
 	if e := scanner.Err(); e != nil {
 		return e
+	}
+	if background {
+		return errors.New("Claude SDK process ended before background termination was verified")
 	}
 	if !terminal {
 		return errors.New("Claude SDK process ended without a terminal result")

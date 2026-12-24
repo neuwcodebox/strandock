@@ -477,6 +477,29 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 		default:
 			return problem("invalid", "unknown control")
 		}
+		if kind == "interrupt" {
+			// An already queued equivalent interruption needs no new command
+			// or alias record. This also bounds repeated requests while offline.
+			pending, err := t.PendingInterrupts(th.WorkerID)
+			if err != nil {
+				return err
+			}
+			for _, cmd := range pending {
+				if cmd.Thread.ID == th.ID && cmd.ExecutionID == th.ExecutionID && cmd.Control.Scope == x.Scope && cmd.Control.TurnID == x.TurnID {
+					return nil
+				}
+			}
+			if len(pending) >= c.limits.pendingInterrupts {
+				return problem("capacity", "worker emergency command queue is full")
+			}
+			count, err := t.RetainedControlCount(th.WorkerID, true)
+			if err != nil {
+				return err
+			}
+			if count >= c.limits.interruptCount {
+				return problem("capacity", "worker emergency control retention limit reached")
+			}
+		}
 		if kind != "interrupt" && kind != "approve" {
 			if e := c.checkPending(t, th.WorkerID); e != nil {
 				return e
@@ -486,7 +509,7 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 			return e
 		}
 		if kind == "artifact" || kind == "answer" || kind == "steer" {
-			count, e := t.OwnedObjectCount("control_requests", th.WorkerID)
+			count, e := t.RetainedControlCount(th.WorkerID, false)
 			if e != nil {
 				return e
 			}

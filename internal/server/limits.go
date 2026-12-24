@@ -10,20 +10,22 @@ import (
 )
 
 type resourceLimits struct {
-	controlCount    int
-	pendingCommands int
-	artifactCount   int
-	artifactRate    int
-	controlRate     int
-	eventBytes      int64
-	eventCount      int
-	draftBytes      int64
-	draftCount      int
-	draftRate       int
+	controlCount      int
+	interruptCount    int
+	pendingInterrupts int
+	pendingCommands   int
+	artifactCount     int
+	artifactRate      int
+	controlRate       int
+	eventBytes        int64
+	eventCount        int
+	draftBytes        int64
+	draftCount        int
+	draftRate         int
 }
 
 func defaultResourceLimits() resourceLimits {
-	return resourceLimits{eventBytes: 256 << 20, eventCount: 100000, draftBytes: 32 << 20, draftCount: 64, draftRate: 30, pendingCommands: 256, artifactCount: 1024, artifactRate: 30, controlRate: 120, controlCount: 4096}
+	return resourceLimits{eventBytes: 256 << 20, eventCount: 100000, draftBytes: 32 << 20, draftCount: 64, draftRate: 30, pendingCommands: 256, artifactCount: 1024, artifactRate: 30, controlRate: 120, controlCount: 4096, interruptCount: 4096, pendingInterrupts: 1024}
 }
 
 // Registered workers can submit only bounded lifecycle events they actually own.
@@ -217,7 +219,7 @@ func (c *Core) checkRate(t *store.Tx, key string, limit int) error {
 	return t.Put("limits", key, rate)
 }
 func (c *Core) checkPending(t *store.Tx, worker string) error {
-	n, err := t.PendingCommandCount(worker)
+	n, err := t.PendingRegularCommandCount(worker)
 	if err != nil {
 		return err
 	}

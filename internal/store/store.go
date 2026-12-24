@@ -190,6 +190,28 @@ func (t *Tx) PendingCommandCount(worker string) (int, error) {
 	return n, err
 }
 
+func (t *Tx) PendingRegularCommandCount(worker string) (int, error) {
+	var n int
+	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.thread.worker_id')=? AND json_extract(CAST(data AS TEXT),'$.delivered')=0 AND json_extract(CAST(data AS TEXT),'$.kind')<>'interrupt'", worker).Scan(&n)
+	return n, err
+}
+
+// Emergency controls have a separate bounded queue and retention budget.
+func (t *Tx) PendingInterrupts(worker string) ([]protocol.Command, error) {
+	rows, err := t.tx.Query("SELECT data FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.thread.worker_id')=? AND json_extract(CAST(data AS TEXT),'$.delivered')=0 AND json_extract(CAST(data AS TEXT),'$.kind')='interrupt'", worker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collect[protocol.Command](rows)
+}
+
+func (t *Tx) RetainedControlCount(worker string, interrupt bool) (int, error) {
+	var n int
+	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='control_requests' AND json_extract(CAST(data AS TEXT),'$.WorkerID')=? AND (json_extract(CAST(data AS TEXT),'$.Kind')='interrupt')=?", worker, interrupt).Scan(&n)
+	return n, err
+}
+
 func (t *Tx) OwnedObjectCount(kind, worker string) (int, error) {
 	var n int
 	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind=? AND json_extract(CAST(data AS TEXT),'$.WorkerID')=?", kind, worker).Scan(&n)
