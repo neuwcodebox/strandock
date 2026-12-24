@@ -50,6 +50,11 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 	if e != nil {
 		return e
 	}
+	anchor, e := os.OpenRoot(root)
+	if e != nil {
+		return e
+	}
+	defer anchor.Close()
 	size, e = dirSize(root)
 	if e != nil {
 		return e
@@ -90,7 +95,7 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 		}
 		w.mu.Lock()
 		_, busy := w.live[id]
-		if busy {
+		if busy || w.controls[id] {
 			w.mu.Unlock()
 			continue
 		}
@@ -118,7 +123,7 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 			w.mu.Unlock()
 			continue
 		}
-		if e = os.RemoveAll(p); e == nil {
+		if e = anchor.RemoveAll(id); e == nil {
 			loc.Thread.FilesAvailable = false
 			_ = w.db.Update(ctx, func(t *store.Tx) error {
 				if e := t.Put("local_threads", id, loc); e != nil {

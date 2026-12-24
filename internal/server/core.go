@@ -729,6 +729,10 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 		if e.Type == "thread.background_finished" {
 			th.Background = false
 		}
+		if e.Type == "thread.background_unknown" {
+			th.Background = true
+			th.Reason = v.Reason
+		}
 		if v.Question != nil && (e.Type == "thread.input_required" || e.Type == "thread.approval_required") {
 			v.Question.ExecutionID = e.ExecutionID
 			exists := false
@@ -769,7 +773,7 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 			return err
 		}
 	}
-	if ex.Notify != "" && (state == "completed" || state == "failed" || state == "blocked" || state == "interrupted" || state == "waiting_input" || state == "waiting_approval") {
+	if ex.Notify != "" && (state == "completed" || state == "failed" || state == "blocked" || state == "interrupted" || state == "waiting_input" || state == "waiting_approval" || e.Type == "thread.background_unknown" || e.Type == "thread.control_failed") {
 		return t.Put("outbox", e.ID, Delivery{ID: e.ID, HookID: ex.Notify, Event: e, Next: c.now()})
 	}
 	return nil

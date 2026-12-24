@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -356,6 +357,15 @@ func (w *Worker) schedule(ctx context.Context) {
 		w.log.Error("schedule read failed", "error", err)
 		return
 	}
+	sort.SliceStable(rs, func(i, j int) bool {
+		if rs[i].Command.Kind == "interrupt" && rs[j].Command.Kind != "interrupt" {
+			return true
+		}
+		if rs[j].Command.Kind == "interrupt" && rs[i].Command.Kind != "interrupt" {
+			return false
+		}
+		return rs[i].Command.CreatedAt.Before(rs[j].Command.CreatedAt)
+	})
 	// Process controls first, including cancellation of pending start/resume.
 	for _, r := range rs {
 		if r.State != "pending" || r.Command.Kind == "start" || r.Command.Kind == "resume" {
@@ -470,6 +480,8 @@ func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 				loc.Thread.Background = true
 			case "thread.background_finished":
 				loc.Thread.Background = false
+			case "thread.background_unknown":
+				loc.Thread.Background = true
 			}
 			var info struct {
 				NativeID string `json:"native_id"`
@@ -568,7 +580,10 @@ func (w *Worker) run(ctx context.Context, x *running) {
 	w.mu.Unlock()
 	if e = s.Run(ctx, provider.Run{Thread: th, Prompt: cmd.Prompt, Dir: loc.Path, Recovery: cmd.Recovery}, func(k, t string, v any) error { return w.emit(cmd, k, t, v) }); e != nil {
 		typ := "thread.execution.blocked"
-		if errors.Is(e, context.Canceled) {
+		var state localThread
+		if w.db.Update(context.Background(), func(t *store.Tx) error { return t.Get("local_threads", cmd.Thread.ID, &state) }) == nil && state.Thread.Background && !protocol.Active(state.Thread.State) {
+			typ = "thread.background_unknown"
+		} else if errors.Is(e, context.Canceled) {
 			typ = "thread.execution.interrupted"
 		}
 		_ = w.emit(cmd, typ, "", map[string]string{"reason": e.Error()})

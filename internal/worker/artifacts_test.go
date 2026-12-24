@@ -25,3 +25,26 @@ func TestAttachmentBoundary(t *testing.T) {
 		t.Fatal("existing file overwritten")
 	}
 }
+
+func TestWorkspaceRootCannotBeReplacedBySymlink(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	id := protocol.ID()
+	if err := os.Symlink(outside, filepath.Join(root, id)); err != nil {
+		t.Skip("symlink unavailable on this system")
+	}
+	if r, err := openOwnedWorkspace(root, id); err == nil {
+		r.Close()
+		t.Fatal("external workspace symlink accepted")
+	}
+	if err := os.Remove(filepath.Join(root, id)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r, err := openOwnedWorkspace(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+}

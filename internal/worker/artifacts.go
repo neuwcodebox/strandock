@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"github.com/neuwcodebox/strandock/internal/protocol"
 	"github.com/neuwcodebox/strandock/internal/store"
@@ -59,7 +60,29 @@ func writeAttachments(dir string, files []protocol.FileInput) error {
 	}
 	return nil
 }
+
+// Open an owned thread directory through the configured root, never through a
+// path that the local provider could replace with an external symlink.
+func openOwnedWorkspace(rootPath, id string) (*os.Root, error) {
+	if decoded, err := hex.DecodeString(id); err != nil || len(decoded) != 16 {
+		return nil, errors.New("invalid thread ID")
+	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	st, err := root.Lstat(id)
+	if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("thread workspace is not an owned directory")
+	}
+	return root.OpenRoot(id)
+}
+
 func (w *Worker) artifact(ctx context.Context, c protocol.Command) {
+	w.storageMu.Lock()
+	defer w.storageMu.Unlock()
+
 	fail := func(e error) {
 		_ = w.emit(c, "thread.artifact_failed", "", map[string]string{"id": c.Control.RequestID, "reason": e.Error()})
 	}
@@ -79,7 +102,11 @@ func (w *Worker) artifact(ctx context.Context, c protocol.Command) {
 		fail(errors.New("thread active or workspace unavailable"))
 		return
 	}
-	root, e := os.OpenRoot(loc.Path)
+	if filepath.Clean(loc.Path) != filepath.Join(w.cfg.WorkspaceRoot, c.Thread.ID) {
+		fail(errors.New("workspace identity mismatch"))
+		return
+	}
+	root, e := openOwnedWorkspace(w.cfg.WorkspaceRoot, c.Thread.ID)
 	if e != nil {
 		fail(e)
 		return
