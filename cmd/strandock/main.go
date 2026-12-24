@@ -81,6 +81,14 @@ func serve(ctx context.Context, args []string) error {
 	if e := f.Parse(args); e != nil {
 		return e
 	}
+	if e := os.MkdirAll(*data, 0700); e != nil {
+		return e
+	}
+	lock, e := service.InstanceLock(filepath.Join(*data, "server.lock"))
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
 	db, e := store.Open(filepath.Join(*data, "server.sqlite"))
 	if e != nil {
 		return e
@@ -330,6 +338,11 @@ func workerCmd(ctx context.Context, args []string) error {
 			}
 			return nil
 		}
+		lock, e := service.InstanceLock(filepath.Join(*home, "worker.lock"))
+		if e != nil {
+			return e
+		}
+		defer lock.Close()
 		db, e := store.Open(filepath.Join(*home, "worker.sqlite"))
 		if e != nil {
 			return e

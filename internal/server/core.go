@@ -414,6 +414,9 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 			if q == nil {
 				return problem("conflict", "request is no longer pending")
 			}
+			if x.ExecutionID == "" || x.ExecutionID != q.ExecutionID || q.TurnID != "" && x.TurnID != q.TurnID {
+				return problem("conflict", "exact execution and request turn required")
+			}
 			if q.Kind == "approval" && (!owner || kind != "approve") {
 				return problem("forbidden", "owner approval required")
 			}
@@ -687,6 +690,10 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 		state = "waiting_approval"
 	case "thread.background_active":
 		state = "background_active"
+	}
+	if e.ExecutionID != "" && state != "" && !protocol.Active(ex.State) && ex.State != "" {
+		// A late event must not rewrite a durable terminal outcome.
+		state = ""
 	}
 	if e.ExecutionID != "" && state != "" {
 		ex.State = state

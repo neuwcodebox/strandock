@@ -43,6 +43,9 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 		p.Models = append(p.Models, protocol.Model{ID: m.Value, Name: m.DisplayName, Efforts: m.SupportedEffortLevels})
 	}
 	p.Ready = out.Ready && len(p.Models) > 0
+	if !p.Ready {
+		p.Reason = "Claude account or model not ready"
+	}
 	return p
 }
 func (e Engine) Open(ctx context.Context) (provider.Session, error) {
@@ -59,15 +62,16 @@ func (e Engine) Open(ctx context.Context) (provider.Session, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &session{cmd: cmd, in: in, out: out}, nil
+	return &session{cmd: cmd, in: in, out: out, model: e.Model, effort: e.Effort}, nil
 }
 
 type session struct {
-	cmd  *exec.Cmd
-	in   io.WriteCloser
-	out  io.Reader
-	mu   sync.Mutex
-	once sync.Once
+	cmd           *exec.Cmd
+	in            io.WriteCloser
+	out           io.Reader
+	mu            sync.Mutex
+	once          sync.Once
+	model, effort string
 }
 
 func (s *session) send(v any) error {
@@ -76,6 +80,17 @@ func (s *session) send(v any) error {
 	return json.NewEncoder(s.in).Encode(v)
 }
 func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) error {
+	if r.Thread.NativeID == "" {
+		if r.Thread.Model == "" {
+			r.Thread.Model = s.model
+		}
+		if r.Thread.Effort == "" {
+			r.Thread.Effort = s.effort
+		}
+	}
+	if r.Recovery {
+		r.Prompt = "Recover the previous authorized task. Inspect existing state and avoid duplicating side effects. Continue safe remaining work, or report a genuine blocker. Original request:\n" + r.Prompt
+	}
 	if e := s.send(map[string]any{"type": "start", "cwd": r.Dir, "prompt": r.Prompt, "native_id": r.Thread.NativeID, "model": r.Thread.Model, "effort": r.Thread.Effort}); e != nil {
 		return e
 	}
@@ -95,6 +110,20 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		if m.Kind == "thread.execution.started" {
 			if e := emit("turn.started", turn, nil); e != nil {
 				return e
+			}
+		}
+		if m.Kind == "thread.input_required" || m.Kind == "thread.approval_required" {
+			var v struct {
+				Question protocol.Question `json:"question"`
+			}
+			if err := json.Unmarshal(m.Data, &v); err != nil {
+				return err
+			}
+			v.Question.TurnID = turn
+			if b, err := json.Marshal(v); err == nil {
+				m.Data = b
+			} else {
+				return err
 			}
 		}
 		if e := emit(m.Kind, turn, m.Data); e != nil {

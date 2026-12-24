@@ -60,7 +60,7 @@ func openRPC(ctx context.Context, binary string) (*rpc, error) {
 func (c *rpc) read(out io.Reader) {
 	defer close(c.done)
 	defer close(c.events)
-	defer c.process.Wait()
+	defer func() { _ = c.process.Process.Kill(); _ = c.process.Wait() }()
 	scan := bufio.NewScanner(out)
 	scan.Buffer(make([]byte, 64*1024), 8<<20)
 	for scan.Scan() {
@@ -80,8 +80,16 @@ func (c *rpc) read(out io.Reader) {
 			}
 			continue
 		}
-		if len(c.events) >= cap(c.events)-512 && (m.Method == "item/agentMessage/delta" || m.Method == "item/commandExecution/outputDelta") {
-			continue
+		if len(m.ID) == 0 {
+			switch m.Method {
+			case "turn/started", "turn/completed", "item/started", "item/completed", "thread/goal/updated", "thread/goal/cleared", "serverRequest/resolved":
+			case "item/agentMessage/delta":
+				if len(c.events) >= cap(c.events)-512 {
+					continue
+				}
+			default:
+				continue // Do not buffer notifications that the adapter does not consume.
+			}
 		}
 		select {
 		case c.events <- m:

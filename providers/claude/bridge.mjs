@@ -5,17 +5,28 @@ import { randomUUID } from "node:crypto";
 
 const send = (type, payload) => process.stdout.write(JSON.stringify({type,...payload})+"\n");
 const mode = process.argv[2];
+const outcomeSchema = {
+  type: "object", additionalProperties: false,
+  required: ["status", "summary", "evidence", "retained_background"],
+  properties: {
+    status: {type: "string", enum: ["completed", "blocked", "incomplete"]},
+    summary: {type: "string"}, evidence: {type: "string"}, retained_background: {type: "boolean"}
+  }
+};
+const bound = (text) => String(text ?? "").slice(0, 128 * 1024);
 if (mode === "probe") {
   // Do not use a paid model request for discovery. Initialization is empty.
   const empty = async function*(){};
   const session = query({prompt:empty(), options:{cwd:process.cwd(), settingSources:["user","project","local"]}});
   try {
     const models = await session.supportedModels();
-    send("probe",{models,ready:models.length>0});
+    const account = await session.accountInfo();
+    const ready = Boolean(account.tokenSource || account.apiKeySource || (account.apiProvider && account.apiProvider !== "firstParty"));
+    send("probe",{models,ready:ready && models.length>0});
   } finally {session.close();}
 } else if (mode === "run") {
   const lines=createInterface({input:process.stdin, crlfDelay:Infinity});
-  let q, initial, terminal, interrupted=false, open=true;
+  let q, initial, terminal, interrupted=false, open=true, lastIncomplete="", resultReported=false;
   const pending=new Map(), tasks=new Map(), messages=[];
   let wake;
   async function* input(){
@@ -28,8 +39,26 @@ if (mode === "probe") {
   const enqueue=text=>{messages.push(text);wake?.();wake=null;};
   const stopInput=()=>{open=false;wake?.();wake=null;};
   const maybeFinish=()=>{
-    if(!terminal||[...tasks.values()].some(x=>x==="running")||pending.size)return;
-    send("event",{kind:interrupted?"thread.execution.interrupted":terminal.is_error?"thread.execution.failed":"thread.execution.completed",data:{result:terminal.result??"",reason:terminal.stop_reason??""}});
+    if(!terminal || pending.size || (terminal.queued_turn_count ?? 0) > 0) return;
+    const report = terminal.structured_output;
+    const running = [...tasks.values()].some(x=>x==="running");
+    if (running) {
+      if (!resultReported && !interrupted && report?.status==="completed" && report.retained_background && report.evidence) {
+        send("event",{kind:"thread.execution.completed",data:{result:bound(report.summary+"\nVerification: "+report.evidence)}});
+        resultReported=true;
+      }
+      return;
+    }
+    if (resultReported) { stopInput(); terminal=null; return; }
+    if (!interrupted && !terminal.is_error && report?.status==="incomplete" && report.summary!==lastIncomplete) {
+      lastIncomplete=report.summary;
+      terminal=null;
+      enqueue("Continue the original task using existing work. Avoid duplicate side effects. Finish and verify the result or report a real blocker.");
+      return;
+    }
+    const kind=interrupted?"thread.execution.interrupted":terminal.is_error?"thread.execution.failed":
+      report?.status==="completed" && report.evidence?"thread.execution.completed":"thread.execution.blocked";
+    send("event",{kind,data:{result:bound(report?.summary ?? terminal.result),reason:kind==="thread.execution.blocked"?"Provider reported incomplete or unverified outcome":terminal.stop_reason??"",...(report?.evidence ? {result:bound(report.summary+"\nVerification: "+report.evidence)}:{})}});
     terminal=null;
     stopInput();
   };
@@ -39,8 +68,8 @@ if (mode === "probe") {
     if(!initial){
       if(x.type!=="start")return;
       initial=x;
-      enqueue(x.prompt+"\nComplete the requested task, resolve routine decisions within scope, verify and report the actual result.");
-      const options={cwd:x.cwd,settingSources:["user","project","local"],permissionMode:"default",
+      enqueue(x.prompt+"\nComplete the requested task, resolve routine decisions within scope, verify and report the actual result as structured status, summary, evidence and retained_background.");
+      const options={cwd:x.cwd,settingSources:["user","project","local"],permissionMode:"default",outputFormat:{type:"json_schema",schema:outcomeSchema},
         canUseTool:async(name,toolInput,context)=>{
           const id=randomUUID(),kind=name==="AskUserQuestion"?"question":"approval";
           send("event",{kind:kind==="question"?"thread.input_required":"thread.approval_required",data:{question:{id,kind,method:name,params:toolInput}}});
@@ -64,7 +93,7 @@ if (mode === "probe") {
           if(event.type==="system"&&event.subtype==="init")send("event",{kind:"thread.execution.started",data:{native_id:event.session_id,model:event.model}});
           if(event.type==="assistant"){
             const text=event.message.content.filter(x=>x.type==="text").map(x=>x.text).join("\n");
-            if(text)send("event",{kind:"message.completed",data:{text}});
+            if(text)send("event",{kind:"message.completed",data:{text:bound(text)}});
           }
           if(event.type==="system"&&event.subtype==="task_started"){
             tasks.set(event.task_id,"running");

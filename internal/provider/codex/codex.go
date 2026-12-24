@@ -75,7 +75,11 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 		Account  json.RawMessage `json:"account"`
 		Requires bool            `json:"requiresOpenaiAuth"`
 	}
-	if err = native.rpc.call(ctx, "account/read", map[string]any{"refreshToken": false}, &account); err == nil && account.Requires && (len(account.Account) == 0 || string(account.Account) == "null") {
+	if err = native.rpc.call(ctx, "account/read", map[string]any{"refreshToken": false}, &account); err != nil {
+		p.Reason = "account readiness unavailable"
+		return p
+	}
+	if account.Requires && (len(account.Account) == 0 || string(account.Account) == "null") {
 		p.Reason = "Codex login required"
 		return p
 	}
@@ -129,6 +133,15 @@ type rawThread struct {
 }
 
 func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) error {
+	if r.Thread.NativeID == "" {
+		if r.Thread.Model == "" {
+			r.Thread.Model = s.engine.Model
+		}
+		if r.Thread.Effort == "" {
+			r.Thread.Effort = s.engine.Effort
+		}
+	}
+
 	setup, cancel := context.WithTimeout(ctx, 60*time.Second)
 	params := map[string]any{"cwd": r.Dir}
 	if r.Thread.Model != "" {
@@ -341,6 +354,8 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				}
 			case "thread/goal/updated":
 				goal = n.Goal.Status
+			case "thread/goal/cleared":
+				goal = ""
 			case "serverRequest/resolved":
 				id := string(n.RequestID)
 				s.mu.Lock()
@@ -375,8 +390,11 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					Status string `json:"status"`
 				} `json:"goal"`
 			}
-			if s.rpc.call(qctx, "thread/goal/get", map[string]string{"threadId": thread}, &g) == nil && g.Goal != nil {
-				goal = g.Goal.Status
+			if s.rpc.call(qctx, "thread/goal/get", map[string]string{"threadId": thread}, &g) == nil {
+				goal = ""
+				if g.Goal != nil {
+					goal = g.Goal.Status
+				}
 			}
 			cancel()
 			if terminal != "interrupted" && goal == "active" {
@@ -444,6 +462,10 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			cancel()
 			var report completionReport
 			structured := json.Unmarshal([]byte(result), &report) == nil && report.Status != ""
+			if backgroundReported && be != nil {
+				// A previously observed background job cannot be declared stopped merely because polling failed.
+				continue
+			}
 			running := len(outstanding) > 0 || len(children) > 0 || be == nil && len(bg.Data) > 0
 			if running {
 				if !backgroundReported {

@@ -17,6 +17,7 @@ import (
 	"github.com/neuwcodebox/strandock/internal/config"
 	"github.com/neuwcodebox/strandock/internal/protocol"
 	"github.com/neuwcodebox/strandock/internal/release"
+	"github.com/neuwcodebox/strandock/internal/service"
 )
 
 type installed struct {
@@ -96,6 +97,11 @@ func supervise(ctx context.Context, home string) error {
 	if e != nil {
 		return e
 	}
+	lock, e := service.InstanceLock(filepath.Join(home, "supervisor.lock"))
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
 	current, e := os.Executable()
 	if e != nil {
 		return e

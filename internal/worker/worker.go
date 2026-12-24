@@ -138,6 +138,7 @@ func (w *Worker) reconcile(ctx context.Context) error {
 						r.State = "pending"
 						r.Command.Kind = "resume"
 						r.Command.Recovery = true
+						r.Command.Files = nil // Existing native session already owns the attached files.
 						r.Command.Thread = loc.Thread
 						r.Command.ExpiresAt = nil
 						_, e = t.Append(protocol.NewEvent(w.cfg.ID, loc.Thread.ID, r.Command.ExecutionID, "", "thread.execution.recovering", map[string]string{"reason": "worker restarting existing provider session; reconcile before continuation"}))
@@ -452,7 +453,7 @@ func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 			return e
 		}
 		var loc localThread
-		if t.Get("local_threads", cmd.Thread.ID, &loc) == nil {
+		if t.Get("local_threads", cmd.Thread.ID, &loc) == nil && loc.Thread.ExecutionID == cmd.ExecutionID {
 			switch kind {
 			case "thread.execution.started", "turn.started":
 				loc.Thread.State = "running"
@@ -525,9 +526,11 @@ func (w *Worker) run(ctx context.Context, x *running) {
 		_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": err.Error()})
 		return
 	}
-	if e := writeAttachments(loc.Path, cmd.Files); e != nil {
-		_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": e.Error()})
-		return
+	if !cmd.Recovery {
+		if e := writeAttachments(loc.Path, cmd.Files); e != nil {
+			_ = w.emit(cmd, "thread.execution.blocked", "", map[string]string{"reason": e.Error()})
+			return
+		}
 	}
 	th := loc.Thread
 	th.ExecutionID = cmd.ExecutionID
@@ -639,6 +642,12 @@ func (w *Worker) handleControl(ctx context.Context, cmd protocol.Command) {
 		_ = w.db.Update(ctx, func(t *store.Tx) error { return t.Put("cancelled", cmd.ExecutionID, true) })
 	}
 	if live == nil && cmd.Kind == "interrupt" {
+		var loc localThread
+		if w.db.Update(ctx, func(t *store.Tx) error { return t.Get("local_threads", cmd.Thread.ID, &loc) }) == nil &&
+			loc.Thread.ExecutionID == cmd.ExecutionID && !protocol.Active(loc.Thread.State) {
+			_ = w.emit(cmd, "thread.control_failed", "", map[string]string{"reason": "execution already ended; background status may require local inspection"})
+			return
+		}
 		// Cancel a queued start/resume, including a delayed duplicate queue delivery.
 		_ = w.db.Update(ctx, func(t *store.Tx) error {
 			if e := t.Put("cancelled", cmd.ExecutionID, true); e != nil {

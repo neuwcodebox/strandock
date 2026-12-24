@@ -5,7 +5,7 @@
 - Go 1.27.5 Linux에서 `go test ./...`, `go vet ./...`, `gofmt` 확인. 공식 MCP Go SDK의 클라이언트→HTTP 서버→WebSocket Worker 통합 테스트, 별도 subprocess를 구동하는 App Server JSON-RPC fixture를 사용했다.
 - Codex CLI 0.172.0-alpha.2의 App Server 공식 JSON schema를 생성하고 시작/재개/중단/goal/질문 및 experimental background terminal 메서드를 대조했다. 별도 테스트 홈으로 실제 initialize, model/list(11개 모델), account/read가 응답했다. 인증이 없는 별도 테스트 홈은 작업 수행이 불가능했고 실제 thread/start는 실행 환경의 sandbox helper socket 제약으로 실패했다. 사용자의 기존 세션/인증 저장소는 변경하지 않았다.
 - 실제 사용자 권한으로 모델을 호출한 결과는 없다. Windows/ARM64 실제 Worker 서비스 및 Claude 구독/인증 환경은 이 검증 시 연결되어 있지 않았다.
-- Claude 공식 SDK는 패키지 잠금 파일과 브리지 문법 검증까지 진행했다. 실행 권한이 있는 환경에서 실제 question/permission, resume, background 상태를 검증해야 한다.
+- Claude 공식 SDK를 실제 설치하고 의존성·브리지 문법·초기화 및 5개 모델의 목록/계정 준비 조회를 확인했다. 실제 모델 호출은 하지 않았다. 실행 권한이 있는 환경에서 실제 question/permission, resume, background 상태를 검증해야 한다.
 
 ## 자동 검증 범위
 
@@ -14,7 +14,7 @@
 - `TestAppServerQuestionAndLateBackgroundCompletion`: 표준 JSON-RPC subprocess 질문 응답, Turn 완료 뒤 발생하는 터미널 종료까지 기다린 결과 완료.
 - `TestOfflineExpiryAndNotification`: 연결하지 않는 Worker의 만료·중복 만료 방지·Webhook outbox 상태.
 - `TestAttachmentBoundary`, `TestSignedRelease`: 상대 경로/크기/서명/무결성 검증.
-- CI: Linux/Windows 실제 러너의 테스트, Linux amd64/arm64·Windows amd64 cross-build, Claude 브리지 문법과 의존성, Docker 이미지 준비 상태. 최초 Windows CI의 포맷 확인은 checkout의 CRLF 차이로 실패하여 Go 파일의 LF를 명시했다.
+- CI: Linux/Windows 실제 러너의 테스트, Linux amd64/arm64·Windows amd64 cross-build, Claude 브리지 문법과 의존성, Docker 이미지 준비 상태. 최초 Windows CI의 포맷 확인은 checkout의 CRLF 차이로 실패하여 Go 파일의 LF를 명시했고, 이후 CI 7개 작업(Windows 및 Linux 테스트, 3개 cross-build, Claude 브리지, Docker readiness)이 모두 통과했다. 추가로 Linux race detector와 로컬 OS 잠금 및 복구 시 파일 보존 테스트를 진행했다.
 
 ## 출시 전 확인 항목
 
