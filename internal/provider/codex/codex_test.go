@@ -26,6 +26,9 @@ func init() {
 	bg := 0
 	terminated := false
 	cancelling := os.Getenv("STRANDOCK_FAKE_CANCEL") == "1"
+	recovering := os.Getenv("STRANDOCK_FAKE_RECOVERY") == "1"
+	followup := os.Getenv("STRANDOCK_FAKE_FOLLOWUP") == "1"
+	turnNo := 0
 	var cwd string
 	reply := func(id json.RawMessage, v any) { _ = enc.Encode(map[string]any{"id": id, "result": v}) }
 	event := func(k string, v any) { _ = enc.Encode(map[string]any{"method": k, "params": v}) }
@@ -51,7 +54,29 @@ func init() {
 				continue
 			}
 			reply(m.ID, map[string]any{"thread": map[string]string{"id": "native"}, "model": "example", "reasoningEffort": "medium"})
+		case "thread/read":
+			if recovering {
+				final := `{"status":"completed","summary":"recovered result","evidence":"fixture","retained_background":false}`
+				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "active"}, "turns": []map[string]any{{"id": "turn-1", "status": "completed", "items": []map[string]string{{"id": "background", "type": "commandExecution"}, {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": final}}}}}})
+			} else {
+				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "idle"}}})
+			}
 		case "turn/start":
+			turnNo++
+			if followup {
+				id := fmt.Sprintf("turn-%d", turnNo)
+				bg = 0
+				status := "incomplete"
+				if turnNo > 1 {
+					status = "completed"
+				}
+				final := fmt.Sprintf(`{"status":%q,"summary":"result %d","evidence":"fixture","retained_background":false}`, status, turnNo)
+				reply(m.ID, map[string]any{"turn": map[string]string{"id": id, "status": "inProgress"}})
+				event("turn/started", map[string]any{"threadId": "native", "turn": map[string]string{"id": id}})
+				event("item/completed", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": final}})
+				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": id, "status": "completed"}})
+				continue
+			}
 			var params struct {
 				CWD string `json:"cwd"`
 			}
@@ -80,7 +105,13 @@ func init() {
 			reply(m.ID, map[string]bool{"terminated": true})
 		case "thread/backgroundTerminals/list":
 			bg++
-			if cancelling {
+			if followup {
+				if bg == 1 {
+					reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "background", "processId": "p"}}})
+				} else {
+					reply(m.ID, map[string]any{"data": []any{}})
+				}
+			} else if cancelling || recovering {
 				if terminated {
 					reply(m.ID, map[string]any{"data": []any{}})
 				} else {
@@ -230,6 +261,92 @@ func TestInterruptAfterTurnCompletion(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestBackgroundIntervalsAcrossFollowup(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_FOLLOWUP", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	active, finished, completed := 0, 0, 0
+	err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "test", Dir: t.TempDir()}, func(k, _ string, _ any) error {
+		switch k {
+		case "thread.background_active":
+			active++
+		case "thread.background_finished":
+			finished++
+		case "thread.execution.completed":
+			completed++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active != 2 || finished != 2 || completed != 1 {
+		t.Fatalf("intervals: active=%d finished=%d completed=%d", active, finished, completed)
+	}
+}
+
+func TestRecoveredBackgroundOwnershipCanBeInterrupted(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_RECOVERY", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	events := make(chan string, 100)
+	done := make(chan error, 1)
+	dir := t.TempDir()
+	go func() {
+		done <- s.Run(ctx, provider.Run{Recovery: true, Thread: protocol.Thread{ID: "thread", ExecutionID: "exec", NativeID: "native", TurnID: "turn-1", Model: "example", Effort: "medium"}, Prompt: "test", Dir: dir}, func(k, _ string, _ any) error { events <- k; return nil })
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case k := <-events:
+				if k == "thread.execution.interrupted" {
+					return
+				}
+			default:
+			}
+			t.Fatal("recovered execution did not report interruption")
+		case k := <-events:
+			if k == "thread.background_active" {
+				if err = s.Control(ctx, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution"}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if k == "thread.execution.completed" {
+				t.Fatal("recovered interrupted task reported completion")
+			}
+			if k == "thread.execution.interrupted" {
+				return
 			}
 		}
 	}

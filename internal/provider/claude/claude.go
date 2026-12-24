@@ -31,6 +31,7 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 		Ready  bool `json:"ready"`
 		Models []struct {
 			Value                 string   `json:"value"`
+			ResolvedModel         string   `json:"resolvedModel"`
 			DisplayName           string   `json:"displayName"`
 			Description           string   `json:"description"`
 			SupportedEffortLevels []string `json:"supportedEffortLevels"`
@@ -41,7 +42,7 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 		return p
 	}
 	for _, m := range out.Models {
-		p.Models = append(p.Models, protocol.Model{ID: m.Value, Name: m.DisplayName, Efforts: m.SupportedEffortLevels})
+		p.Models = append(p.Models, protocol.Model{ID: m.Value, ResolvedID: m.ResolvedModel, Name: m.DisplayName, Efforts: m.SupportedEffortLevels})
 	}
 	p.Ready = out.Ready && len(p.Models) > 0
 	if !p.Ready {

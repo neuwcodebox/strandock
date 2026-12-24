@@ -10,15 +10,20 @@ import (
 )
 
 type resourceLimits struct {
-	eventBytes int64
-	eventCount int
-	draftBytes int64
-	draftCount int
-	draftRate  int
+	controlCount    int
+	pendingCommands int
+	artifactCount   int
+	artifactRate    int
+	controlRate     int
+	eventBytes      int64
+	eventCount      int
+	draftBytes      int64
+	draftCount      int
+	draftRate       int
 }
 
 func defaultResourceLimits() resourceLimits {
-	return resourceLimits{eventBytes: 256 << 20, eventCount: 100000, draftBytes: 32 << 20, draftCount: 64, draftRate: 30}
+	return resourceLimits{eventBytes: 256 << 20, eventCount: 100000, draftBytes: 32 << 20, draftCount: 64, draftRate: 30, pendingCommands: 256, artifactCount: 1024, artifactRate: 30, controlRate: 120, controlCount: 4096}
 }
 
 // Registered workers can submit only bounded lifecycle events they actually own.
@@ -49,6 +54,14 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 			}
 			if !allowedThreadEvent(event.Type) {
 				return false, problem("invalid", "unsupported event type")
+			}
+		}
+		if event.Type == "thread.artifact_ready" || event.Type == "thread.artifact_failed" {
+			if _, _, err := artifactEventContext(t, event); errors.Is(err, store.ErrNotFound) {
+				reply.EventAcks = append(reply.EventAcks, event.ID)
+				continue
+			} else if err != nil {
+				return false, err
 			}
 		}
 		duplicate, err := t.EventExists(event.ID)
@@ -118,7 +131,7 @@ func allowedThreadEvent(kind string) bool {
 	return false
 }
 
-type draftRate struct {
+type rateLimitState struct {
 	Window time.Time
 	Count  int
 }
@@ -148,18 +161,7 @@ func (c *Core) storeDraft(t *store.Tx, d Draft) error {
 	if bytes+int64(len(b)) > c.limits.draftBytes {
 		return problem("capacity", "draft storage quota exceeded")
 	}
-	var rate draftRate
-	if err = t.Get("limits", "draft_rate", &rate); err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
-	}
-	if rate.Window.IsZero() || c.now().Sub(rate.Window) >= time.Minute {
-		rate = draftRate{Window: c.now()}
-	}
-	if rate.Count >= c.limits.draftRate {
-		return problem("rate_limit", "draft creation rate exceeded")
-	}
-	rate.Count++
-	if err = t.Put("limits", "draft_rate", rate); err != nil {
+	if err = c.checkRate(t, "draft_rate", c.limits.draftRate); err != nil {
 		return err
 	}
 	return t.Put("drafts", d.ID, d)
@@ -181,4 +183,29 @@ func reclaimDrafts(t *store.Tx, now time.Time) ([]Draft, error) {
 		}
 	}
 	return kept, nil
+}
+
+func (c *Core) checkRate(t *store.Tx, key string, limit int) error {
+	var rate rateLimitState
+	if err := t.Get("limits", key, &rate); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if rate.Window.IsZero() || c.now().Sub(rate.Window) >= time.Minute {
+		rate = rateLimitState{Window: c.now()}
+	}
+	if rate.Count >= limit {
+		return problem("rate_limit", "request rate limit exceeded")
+	}
+	rate.Count++
+	return t.Put("limits", key, rate)
+}
+func (c *Core) checkPending(t *store.Tx, worker string) error {
+	n, err := t.PendingCommandCount(worker)
+	if err != nil {
+		return err
+	}
+	if n >= c.limits.pendingCommands {
+		return problem("capacity", "worker pending-command limit reached")
+	}
+	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/neuwcodebox/strandock/internal/protocol"
 	"github.com/neuwcodebox/strandock/internal/store"
@@ -48,8 +49,7 @@ func relevantControl(kind string, x protocol.Control) protocol.Control {
 // A legacy oversized command may not be deliverable. Isolate its failure rather
 // than continuously blocking subsequent work for the same worker.
 func (c *Core) rejectOversizedCommand(t *store.Tx, cmd protocol.Command) error {
-	cmd.Delivered = true
-	if err := t.Put("commands", cmd.ID, cmd); err != nil {
+	if err := t.Delete("commands", cmd.ID); err != nil {
 		return err
 	}
 	kind := "thread.control_failed"
@@ -60,10 +60,11 @@ func (c *Core) rejectOversizedCommand(t *store.Tx, cmd protocol.Command) error {
 	if cmd.Kind == "artifact" {
 		kind = "thread.artifact_failed"
 		data["id"] = cmd.Control.RequestID
+		data["command_id"] = cmd.ID
 		// Backfill an issued legacy command instead of trusting an unsolicited worker event.
 		var existing artifactRequest
 		if err := t.Get("artifact_requests", cmd.Control.RequestID, &existing); errors.Is(err, store.ErrNotFound) {
-			if err = t.Put("artifact_requests", cmd.Control.RequestID, artifactRequest{WorkerID: cmd.Thread.WorkerID, ThreadID: cmd.Thread.ID, ExecutionID: cmd.ExecutionID, Path: cmd.Control.FilePath}); err != nil {
+			if err = t.Put("artifact_requests", cmd.Control.RequestID, artifactRequest{ID: cmd.Control.RequestID, CommandID: cmd.ID, WorkerID: cmd.Thread.WorkerID, ThreadID: cmd.Thread.ID, ExecutionID: cmd.ExecutionID, Path: cmd.Control.FilePath, CreatedAt: c.now()}); err != nil {
 				return err
 			}
 		} else if err != nil {
@@ -78,34 +79,110 @@ func (c *Core) rejectOversizedCommand(t *store.Tx, cmd protocol.Command) error {
 }
 
 type artifactRequest struct {
+	ID          string
+	CommandID   string
 	WorkerID    string
 	ThreadID    string
 	ExecutionID string
 	Path        string
+	CreatedAt   time.Time
+}
+type controlRecord struct {
+	WorkerID    string
+	Kind        string
+	ID          string
+	CommandID   string
+	Fingerprint string
+	CreatedAt   time.Time
+}
+type artifactResponse struct {
+	ID        string `json:"id"`
+	CommandID string `json:"command_id"`
+	Name      string `json:"name"`
+	Data      []byte `json:"data"`
+	Reason    string `json:"reason"`
 }
 
-func (c *Core) storeArtifactEvent(t *store.Tx, e protocol.Event) error {
-	var response struct {
-		ID     string `json:"id"`
-		Name   string `json:"name"`
-		Data   []byte `json:"data"`
-		Reason string `json:"reason"`
+const requestRetention = 30 * 24 * time.Hour
+
+func (c *Core) createArtifactRequest(t *store.Tx, cmd protocol.Command) error {
+	if e := c.checkRate(t, "artifact:"+cmd.Thread.WorkerID, c.limits.artifactRate); e != nil {
+		return e
 	}
-	if err := json.Unmarshal(e.Data, &response); err != nil || response.ID == "" {
-		return problem("invalid", "invalid artifact response")
+	count, err := t.OwnedObjectCount("artifact_requests", cmd.Thread.WorkerID)
+	if err != nil {
+		return err
 	}
+	if count >= c.limits.artifactCount {
+		return problem("capacity", "worker artifact-request retention limit reached")
+	}
+	req := artifactRequest{ID: cmd.Control.RequestID, CommandID: cmd.ID, WorkerID: cmd.Thread.WorkerID, ThreadID: cmd.Thread.ID, ExecutionID: cmd.ExecutionID, Path: cmd.Control.FilePath, CreatedAt: c.now()}
+	return t.Put("artifact_requests", req.ID, req)
+}
+
+func (c *Core) reclaimRequests(t *store.Tx) error {
+	cutoff := c.now().Add(-requestRetention)
+	reqs, err := store.ExpiredObjects[artifactRequest](t, "artifact_requests", cutoff)
+	if err != nil {
+		return err
+	}
+	for _, r := range reqs {
+		if r.CreatedAt.After(cutoff) {
+			continue
+		}
+		for _, x := range []struct{ kind, id string }{{"commands", r.CommandID}, {"artifacts", r.ID}, {"artifact_requests", r.ID}, {"control_requests", r.ID}} {
+			if err = t.Delete(x.kind, x.id); err != nil {
+				return err
+			}
+		}
+	}
+	controls, err := store.ExpiredObjects[controlRecord](t, "control_requests", cutoff)
+	if err != nil {
+		return err
+	}
+	for _, r := range controls {
+		if r.CreatedAt.After(cutoff) {
+			continue
+		}
+		var cmd protocol.Command
+		if err = t.Get("commands", r.CommandID, &cmd); errors.Is(err, store.ErrNotFound) {
+			if err = t.Delete("control_requests", r.ID); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func artifactEventContext(t *store.Tx, e protocol.Event) (artifactRequest, artifactResponse, error) {
+	var response artifactResponse
 	var req artifactRequest
-	if err := t.Get("artifact_requests", response.ID, &req); err != nil || req.WorkerID != e.WorkerID || req.ThreadID != e.ThreadID || req.ExecutionID != e.ExecutionID {
-		return problem("invalid", "artifact response does not match issued command")
+	if err := json.Unmarshal(e.Data, &response); err != nil || response.ID == "" || response.CommandID == "" {
+		return req, response, problem("invalid", "invalid artifact response")
+	}
+	if err := t.Get("artifact_requests", response.ID, &req); err != nil {
+		return req, response, err
+	}
+	if req.CommandID != response.CommandID || req.WorkerID != e.WorkerID || req.ThreadID != e.ThreadID || req.ExecutionID != e.ExecutionID {
+		return req, response, problem("invalid", "artifact response does not match issued command")
 	}
 	if e.Type == "thread.artifact_ready" && (strings.ReplaceAll(response.Name, "\\", "/") != req.Path || len(response.Data) > 1<<20) {
-		return problem("invalid", "artifact name or size does not match issued command")
+		return req, response, problem("invalid", "artifact name or size does not match issued command")
 	}
 	if e.Type == "thread.artifact_failed" && (response.Reason == "" || len(response.Reason) > 4096) {
-		return problem("invalid", "invalid artifact failure")
+		return req, response, problem("invalid", "invalid artifact failure")
+	}
+	return req, response, nil
+}
+func (c *Core) storeArtifactEvent(t *store.Tx, e protocol.Event) error {
+	_, response, err := artifactEventContext(t, e)
+	if err != nil {
+		return err
 	}
 	var prior protocol.Event
-	if err := t.Get("artifacts", response.ID, &prior); err == nil {
+	if err = t.Get("artifacts", response.ID, &prior); err == nil {
 		return nil
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return err

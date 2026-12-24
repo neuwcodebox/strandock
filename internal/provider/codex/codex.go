@@ -128,6 +128,37 @@ func (s *session) setTurn(id string)  { s.mu.Lock(); s.turnID = id; s.mu.Unlock(
 func (s *session) wasCancelled() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.cancelled }
 func (s *session) cancelExecution()   { s.mu.Lock(); s.cancelled = true; s.mu.Unlock() }
 
+type recoveredItem struct {
+	ID    string `json:"id"`
+	Type  string `json:"type"`
+	Text  string `json:"text"`
+	Phase string `json:"phase"`
+}
+type recoveredTurn struct {
+	ID     string          `json:"id"`
+	Status string          `json:"status"`
+	Items  []recoveredItem `json:"items"`
+}
+
+func (s *session) restoreOwnedItems(turn recoveredTurn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, item := range turn.Items {
+		if item.Type == "commandExecution" && item.ID != "" {
+			s.ownedItems[item.ID] = true
+		}
+	}
+}
+func (t recoveredTurn) finalText() string {
+	result := ""
+	for _, item := range t.Items {
+		if item.Type == "agentMessage" && (item.Phase == "" || item.Phase == "final_answer") {
+			result = item.Text
+		}
+	}
+	return result
+}
+
 type rawThread struct {
 	Thread struct {
 		ID string `json:"id"`
@@ -183,10 +214,7 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 				Status struct {
 					Type string `json:"type"`
 				} `json:"status"`
-				Turns []struct {
-					ID     string `json:"id"`
-					Status string `json:"status"`
-				} `json:"turns"`
+				Turns []recoveredTurn `json:"turns"`
 			} `json:"thread"`
 		}
 		err := s.rpc.call(qctx, "thread/read", map[string]any{"threadId": th.Thread.ID, "includeTurns": true}, &live)
@@ -194,13 +222,31 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		if err != nil {
 			return fmt.Errorf("cannot reconcile recovered thread: %w", err)
 		}
+		var latest *recoveredTurn
+		for i := range live.Thread.Turns {
+			t := &live.Thread.Turns[i]
+			if t.ID == r.Thread.TurnID {
+				s.restoreOwnedItems(*t)
+			}
+			if i == len(live.Thread.Turns)-1 {
+				latest = t
+			}
+		}
 		if live.Thread.Status.Type == "active" {
-			if len(live.Thread.Turns) == 0 {
+			if latest == nil {
 				return errors.New("active native turn cannot be identified safely")
 			}
-			id := live.Thread.Turns[len(live.Thread.Turns)-1].ID
-			s.setTurn(id)
-			return s.observe(ctx, th.Thread.ID, emit)
+			if latest.ID == r.Thread.TurnID {
+				s.restoreOwnedItems(*latest)
+			}
+			s.setTurn(latest.ID)
+			return s.observe(ctx, th.Thread.ID, emit, latest)
+		}
+		// A persisted completed Turn may still own a background job. Recover
+		// its recorded result rather than launching the original request again.
+		if latest != nil && latest.ID == r.Thread.TurnID && latest.Status == "completed" && latest.finalText() != "" {
+			s.setTurn(latest.ID)
+			return s.observe(ctx, th.Thread.ID, emit, latest)
 		}
 		r.Prompt = "Recover the previous authorized task. Inspect the existing workspace and existing external effects before doing anything; NEVER repeat a potentially committed side effect if its state is uncertain. Continue safe remaining work, or report a genuine blocker. Original request:\n" + r.Prompt
 	}
@@ -246,7 +292,7 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		gcancel()
 	}
 	s.launchMu.Unlock()
-	return s.observe(ctx, th.Thread.ID, emit)
+	return s.observe(ctx, th.Thread.ID, emit, nil)
 }
 
 type notice struct {
@@ -286,9 +332,14 @@ func completionSchema() map[string]any {
 		"status":  map[string]any{"type": "string", "enum": []string{"completed", "blocked", "incomplete"}},
 		"summary": map[string]string{"type": "string"}, "evidence": map[string]string{"type": "string"}, "retained_background": map[string]string{"type": "boolean"}}}
 }
-func (s *session) observe(ctx context.Context, thread string, emit provider.Emit) error {
+func (s *session) observe(ctx context.Context, thread string, emit provider.Emit, initial *recoveredTurn) error {
 	var result, terminal, goal string
 	var terminalAt time.Time
+	if initial != nil && (initial.Status == "completed" || initial.Status == "failed" || initial.Status == "interrupted") {
+		terminal = initial.Status
+		result = initial.finalText()
+		terminalAt = time.Now()
+	}
 	var lastIncomplete string
 	outstanding := map[string]bool{}
 	children := map[string]bool{}
@@ -516,6 +567,8 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				if err := emit("thread.background_finished", active, map[string]bool{"background_active": false}); err != nil {
 					return err
 				}
+				backgroundReported = false
+				nativeBackgroundObserved = false
 			}
 			if finishedReported {
 				return nil
@@ -664,15 +717,27 @@ func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 			if e := s.rpc.call(ctx, "thread/backgroundTerminals/list", map[string]string{"threadId": native}, &bg); e != nil {
 				return e
 			}
+			unknown := 0
 			for _, item := range bg.Data {
 				s.mu.Lock()
 				owned := s.ownedItems[item.ItemID]
 				s.mu.Unlock()
 				if owned {
-					if e := s.rpc.call(ctx, "thread/backgroundTerminals/terminate", map[string]string{"threadId": native, "processId": item.ProcessID}, nil); e != nil {
+					var stopped struct {
+						Terminated bool `json:"terminated"`
+					}
+					if e := s.rpc.call(ctx, "thread/backgroundTerminals/terminate", map[string]string{"threadId": native, "processId": item.ProcessID}, &stopped); e != nil {
 						return e
 					}
+					if !stopped.Terminated {
+						return errors.New("provider did not confirm background termination")
+					}
+				} else {
+					unknown++
 				}
+			}
+			if unknown > 0 {
+				return fmt.Errorf("%d background terminals could not be safely attributed to this execution", unknown)
 			}
 			return nil
 		}

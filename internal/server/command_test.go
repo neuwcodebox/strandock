@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"github.com/neuwcodebox/strandock/internal/store"
 	"strings"
 	"testing"
 	"time"
@@ -41,14 +42,18 @@ func TestArtifactResponseMustMatchIssuedCommand(t *testing.T) {
 	if err := c.Control(ctx, "artifact", ctl, false); err != nil {
 		t.Fatal(err)
 	}
+	var req artifactRequest
+	if err := c.db.Update(ctx, func(tx *store.Tx) error { return tx.Get("artifact_requests", ctl.RequestID, &req) }); err != nil {
+		t.Fatal(err)
+	}
 	poll := func(cred protocol.Credentials, e protocol.Event) error {
 		now = now.Add(time.Second)
 		_, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID}, Events: []protocol.Event{e}})
 		return err
 	}
-	forged := protocol.NewEvent(second.ID, b.ThreadID, b.ExecutionID, "", "thread.artifact_ready", map[string]any{"id": ctl.RequestID, "name": ctl.FilePath, "data": []byte("forged")})
+	forged := protocol.NewEvent(second.ID, b.ThreadID, b.ExecutionID, "", "thread.artifact_ready", map[string]any{"id": ctl.RequestID, "command_id": req.CommandID, "name": ctl.FilePath, "data": []byte("forged")})
 	errorCode(t, poll(second, forged), "invalid")
-	actual := protocol.NewEvent(first.ID, a.ThreadID, a.ExecutionID, "", "thread.artifact_ready", map[string]any{"id": ctl.RequestID, "name": ctl.FilePath, "data": []byte("verified")})
+	actual := protocol.NewEvent(first.ID, a.ThreadID, a.ExecutionID, "", "thread.artifact_ready", map[string]any{"id": ctl.RequestID, "command_id": req.CommandID, "name": ctl.FilePath, "data": []byte("verified")})
 	if err := poll(first, actual); err != nil {
 		t.Fatal(err)
 	}
@@ -89,4 +94,88 @@ func TestOversizedControlCannotBlockOtherCommands(t *testing.T) {
 		}
 	}
 	t.Fatal("valid artifact command was not delivered")
+}
+
+func TestArtifactQuotaOfflineAndReclamation(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.limits.artifactCount = 1
+	c.limits.artifactRate = 1
+	cred := registeredWorker(t, c, ctx, "worker")
+	r := readyAndComplete(t, c, ctx, cred, &now, "task")
+	ctl := protocol.Control{ThreadID: r.ThreadID, RequestID: "artifact1", FilePath: "report.txt"}
+	if err := c.Control(ctx, "artifact", ctl, false); err != nil {
+		t.Fatal(err)
+	}
+	ctl.RequestID = "artifact2"
+	errorCode(t, c.Control(ctx, "artifact", ctl, false), "rate_limit")
+	now = now.Add(time.Minute)
+	errorCode(t, c.Control(ctx, "artifact", ctl, false), "offline")
+	heartbeat := func() {
+		now = now.Add(time.Second)
+		if _, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat()
+	errorCode(t, c.Control(ctx, "artifact", ctl, false), "capacity")
+	now = now.Add(requestRetention + time.Minute)
+	if err := c.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	heartbeat()
+	if err := c.Control(ctx, "artifact", ctl, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommandAcknowledgementsReclaimRecords(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	cred := registeredWorker(t, c, ctx, "worker")
+	poll := func(acks ...string) protocol.Reply {
+		now = now.Add(time.Second)
+		rep, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}, CommandAcks: acks})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	poll()
+	if _, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "test", RequestID: "key"}); err != nil {
+		t.Fatal(err)
+	}
+	rep := poll()
+	if len(rep.Commands) != 1 {
+		t.Fatalf("expected one command: %+v", rep)
+	}
+	id := rep.Commands[0].ID
+	for i := 0; i < 2; i++ {
+		rep = poll(id)
+		if len(rep.CommandAcks) != 1 || rep.CommandAcks[0] != id || len(rep.Commands) != 0 {
+			t.Fatalf("ack not idempotent: %+v", rep)
+		}
+	}
+	if err := c.db.Update(ctx, func(tx *store.Tx) error {
+		n, e := tx.PendingCommandCount(cred.ID)
+		if e != nil {
+			return e
+		}
+		if n != 0 {
+			t.Fatalf("pending=%d", n)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestModelResumeAcceptsProviderResolvedID(t *testing.T) {
+	p := protocol.Provider{Name: "claude", Models: []protocol.Model{{ID: "opus", ResolvedID: "claude-opus", Efforts: []string{"medium", "high"}}}}
+	if err := validateModel(p, "claude-opus", "high"); err != nil {
+		t.Fatal(err)
+	}
+	errorCode(t, validateModel(p, "claude-opus", "unsupported"), "unsupported")
 }

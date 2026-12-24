@@ -85,7 +85,7 @@ func (w *Worker) artifact(ctx context.Context, c protocol.Command) {
 	defer w.storageMu.Unlock()
 
 	fail := func(e error) {
-		_ = w.emit(c, "thread.artifact_failed", "", map[string]string{"id": c.Control.RequestID, "reason": e.Error()})
+		_ = w.emit(c, "thread.artifact_failed", "", map[string]string{"id": c.Control.RequestID, "command_id": c.ID, "reason": e.Error()})
 	}
 	if !safeName(c.Control.FilePath) {
 		fail(errors.New("unsafe relative path"))
@@ -135,5 +135,5 @@ func (w *Worker) artifact(ctx context.Context, c protocol.Command) {
 		fail(errors.New("artifact size limit exceeded"))
 		return
 	}
-	_ = w.emit(c, "thread.artifact_ready", "", map[string]any{"id": c.Control.RequestID, "name": name, "data": b})
+	_ = w.emit(c, "thread.artifact_ready", "", map[string]any{"id": c.Control.RequestID, "command_id": c.ID, "name": name, "data": b})
 }

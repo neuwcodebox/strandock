@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/neuwcodebox/strandock/internal/protocol"
 	_ "modernc.org/sqlite"
@@ -31,6 +32,8 @@ func Open(path string) (*DB, error) {
 	if _, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS objects(kind TEXT NOT NULL,id TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(kind,id));
  CREATE TABLE IF NOT EXISTS events(cursor INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,thread_id TEXT NOT NULL,data BLOB NOT NULL);
+ CREATE INDEX IF NOT EXISTS command_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.thread.worker_id'));
+ CREATE INDEX IF NOT EXISTS owned_object ON objects(kind,json_extract(CAST(data AS TEXT),'$.WorkerID'),json_extract(CAST(data AS TEXT),'$.Kind'));
  CREATE INDEX IF NOT EXISTS event_thread_cursor ON events(thread_id,cursor);
  CREATE INDEX IF NOT EXISTS event_worker_kind ON events(json_extract(CAST(data AS TEXT),'$.worker_id'),json_extract(CAST(data AS TEXT),'$.type'),cursor);`); err != nil {
 		db.Close()
@@ -80,6 +83,9 @@ func List[T any](t *Tx, kind string) ([]T, error) {
 		return nil, err
 	}
 	defer rows.Close()
+	return collect[T](rows)
+}
+func collect[T any](rows *sql.Rows) ([]T, error) {
 	out := make([]T, 0)
 	for rows.Next() {
 		var b []byte
@@ -165,4 +171,33 @@ func (t *Tx) TrimProgress(worker string, limit int) (int64, error) {
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+// Pending commands are small per-worker queues, not historical command scans.
+func (t *Tx) PendingCommands(worker string) ([]protocol.Command, error) {
+	rows, err := t.tx.Query("SELECT data FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.thread.worker_id')=? AND json_extract(CAST(data AS TEXT),'$.delivered')=0", worker)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collect[protocol.Command](rows)
+}
+func (t *Tx) PendingCommandCount(worker string) (int, error) {
+	var n int
+	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.thread.worker_id')=? AND json_extract(CAST(data AS TEXT),'$.delivered')=0", worker).Scan(&n)
+	return n, err
+}
+
+func (t *Tx) OwnedObjectCount(kind, worker string) (int, error) {
+	var n int
+	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind=? AND json_extract(CAST(data AS TEXT),'$.WorkerID')=?", kind, worker).Scan(&n)
+	return n, err
+}
+func ExpiredObjects[T any](t *Tx, kind string, cutoff time.Time) ([]T, error) {
+	rows, err := t.tx.Query("SELECT data FROM objects WHERE kind=? AND julianday(json_extract(CAST(data AS TEXT),'$.CreatedAt'))<=julianday(?)", kind, cutoff.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collect[T](rows)
 }

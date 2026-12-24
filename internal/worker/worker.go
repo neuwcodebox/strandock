@@ -439,6 +439,9 @@ func (w *Worker) done(ctx context.Context, id string) {
 			return e
 		}
 		r.State = "done"
+		r.Command.Prompt = ""
+		r.Command.Files = nil
+		r.Command.Control = protocol.Control{}
 		return t.Put("commands", id, r)
 	})
 }

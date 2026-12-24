@@ -32,9 +32,10 @@ type Provider struct {
 	Capabilities  []string `json:"capabilities,omitempty"`
 }
 type Model struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name,omitempty"`
-	Efforts []string `json:"efforts,omitempty"`
+	ResolvedID string   `json:"resolved_id,omitempty"`
+	ID         string   `json:"id"`
+	Name       string   `json:"name,omitempty"`
+	Efforts    []string `json:"efforts,omitempty"`
 }
 type Worker struct {
 	ID                       string     `json:"id"`

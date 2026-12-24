@@ -90,7 +90,7 @@ if (mode === "probe") {
       try{
         q=query({prompt:input(),options});
         for await (const event of q){
-          if(event.type==="system"&&event.subtype==="init")send("event",{kind:"thread.execution.started",data:{native_id:event.session_id,model:event.model}});
+          if(event.type==="system"&&event.subtype==="init")send("event",{kind:"thread.execution.started",data:{native_id:event.session_id,model:event.model,effort:x.effort??""}});
           if(event.type==="assistant"){
             const text=event.message.content.filter(x=>x.type==="text").map(x=>x.text).join("\n");
             if(text)send("event",{kind:"message.completed",data:{text:bound(text)}});

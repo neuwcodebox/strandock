@@ -252,7 +252,7 @@ func validateModel(p protocol.Provider, model, effort string) error {
 		return nil
 	}
 	for _, m := range p.Models {
-		if m.ID != actual {
+		if m.ID != actual && m.ResolvedID != actual {
 			continue
 		}
 		if effort != "" && len(m.Efforts) > 0 {
@@ -271,6 +271,10 @@ func validateModel(p protocol.Provider, model, effort string) error {
 	return nil
 }
 func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind string, ctl protocol.Control, notify string, expires *time.Time, files []protocol.FileInput) (StartResult, error) {
+	if e := c.checkPending(t, th.WorkerID); e != nil {
+		return StartResult{}, e
+	}
+
 	if notify == "" {
 		var h Hook
 		if t.Get("hooks", "default", &h) == nil {
@@ -373,9 +377,9 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 			Kind string
 			Ctl  protocol.Control
 		}{kind, x})
-		var existing string
+		var existing controlRecord
 		if e := t.Get("control_requests", x.RequestID, &existing); e == nil {
-			if existing != fp {
+			if existing.Fingerprint != fp {
 				return problem("conflict", "request_id reused")
 			}
 			return nil
@@ -415,6 +419,10 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 			}
 		// A not-yet-acknowledged start may have been sent; cancellation is an ordered command, not a blind rewrite.
 		case "artifact":
+			var w workerRecord
+			if err := t.Get("workers", th.WorkerID, &w); err != nil || w.Revoked || w.Info.SeenAt.IsZero() || c.now().Sub(w.Info.SeenAt) >= 45*time.Second {
+				return problem("offline", "artifact worker is offline")
+			}
 			if !safeRelative(x.FilePath) || protocol.Active(th.State) || th.Background || !th.FilesAvailable {
 				return problem("invalid", "artifact requires an existing inactive thread and safe relative file path")
 			}
@@ -444,17 +452,34 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 		default:
 			return problem("invalid", "unknown control")
 		}
+		if kind != "interrupt" && kind != "approve" {
+			if e := c.checkPending(t, th.WorkerID); e != nil {
+				return e
+			}
+		}
+		if e := c.checkRate(t, "control:"+th.WorkerID+":"+kind, c.limits.controlRate); e != nil {
+			return e
+		}
+		if kind == "artifact" || kind == "answer" || kind == "steer" {
+			count, e := t.OwnedObjectCount("control_requests", th.WorkerID)
+			if e != nil {
+				return e
+			}
+			if count >= c.limits.controlCount {
+				return problem("capacity", "worker retained-control limit reached")
+			}
+		}
 		x = relevantControl(kind, x)
 		cmd := protocol.Command{ID: protocol.ID(), Thread: commandThread(th), Kind: kind, ExecutionID: th.ExecutionID, Control: x, CreatedAt: c.now()}
 		if e := validateCommandSize(cmd); e != nil {
 			return e
 		}
 		if kind == "artifact" {
-			if e := t.Put("artifact_requests", x.RequestID, artifactRequest{WorkerID: th.WorkerID, ThreadID: th.ID, ExecutionID: th.ExecutionID, Path: x.FilePath}); e != nil {
+			if e := c.createArtifactRequest(t, cmd); e != nil {
 				return e
 			}
 		}
-		if e := t.Put("control_requests", x.RequestID, fp); e != nil {
+		if e := t.Put("control_requests", x.RequestID, controlRecord{ID: x.RequestID, WorkerID: th.WorkerID, Kind: kind, Fingerprint: fp, CommandID: cmd.ID, CreatedAt: c.now()}); e != nil {
 			return e
 		}
 		return t.Put("commands", cmd.ID, cmd)
@@ -555,12 +580,21 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 			return e
 		}
 		for _, ack := range p.CommandAcks {
+			if len(ack) > 128 || ack == "" {
+				return problem("invalid", "invalid command acknowledgement")
+			}
 			var cmd protocol.Command
-			if e := t.Get("commands", ack, &cmd); e != nil || cmd.Thread.WorkerID != id {
+			if e := t.Get("commands", ack, &cmd); errors.Is(e, store.ErrNotFound) {
+				// Acknowledgement of an already reclaimed command is idempotent.
+				rep.CommandAcks = append(rep.CommandAcks, ack)
+				continue
+			} else if e != nil {
+				return e
+			}
+			if cmd.Thread.WorkerID != id {
 				continue
 			}
-			cmd.Delivered = true
-			if e := t.Put("commands", ack, cmd); e != nil {
+			if e := t.Delete("commands", ack); e != nil {
 				return e
 			}
 			rep.CommandAcks = append(rep.CommandAcks, ack)
@@ -591,7 +625,7 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 		if e := t.Put("workers", id, w); e != nil {
 			return e
 		}
-		cs, e := store.List[protocol.Command](t, "commands")
+		cs, e := t.PendingCommands(id)
 		if e != nil {
 			return e
 		}
@@ -649,8 +683,7 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 	return rep, nil
 }
 func (c *Core) expireCommand(t *store.Tx, cmd protocol.Command) error {
-	cmd.Delivered = true
-	if err := t.Put("commands", cmd.ID, cmd); err != nil {
+	if err := t.Delete("commands", cmd.ID); err != nil {
 		return err
 	}
 	ev := protocol.NewEvent(cmd.Thread.WorkerID, cmd.Thread.ID, cmd.ExecutionID, "", "thread.execution.failed", map[string]string{"reason": "offline queue expired"})
@@ -666,11 +699,20 @@ func (c *Core) Sweep(ctx context.Context) error {
 		if _, err := reclaimDrafts(t, c.now()); err != nil {
 			return err
 		}
+		if e := c.reclaimRequests(t); e != nil {
+			return e
+		}
 		cs, err := store.List[protocol.Command](t, "commands")
 		if err != nil {
 			return err
 		}
 		for _, cmd := range cs {
+			if cmd.Delivered {
+				if e := t.Delete("commands", cmd.ID); e != nil {
+					return e
+				}
+				continue
+			}
 			if !cmd.Delivered && !cmd.Dispatched && cmd.ExpiresAt != nil && !c.now().Before(*cmd.ExpiresAt) {
 				if err := c.expireCommand(t, cmd); err != nil {
 					return err
