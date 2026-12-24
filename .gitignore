@@ -10,5 +10,19 @@ Desktop.ini
 !.env.example
 !.env.*.example
 
-# Add dependency/build/cache rules for the chosen stack during initialization.
 # Keep lockfiles and shared project configuration trackable.
+
+# Go build, test and release outputs.
+/bin/
+/dist/
+*.test
+*.out
+coverage.out
+
+# Runtime state, local workspaces and credentials.
+/data/
+/workspaces/
+/config.local.*
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
