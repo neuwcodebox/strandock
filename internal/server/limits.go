@@ -22,38 +22,38 @@ func defaultResourceLimits() resourceLimits {
 }
 
 // Registered workers can submit only bounded lifecycle events they actually own.
-func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Event, w *workerRecord, reply *protocol.Reply) error {
+func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Event, w *workerRecord, reply *protocol.Reply) (bool, error) {
 	if len(events) == 0 {
-		return nil
+		return false, nil
 	}
 	count, bytes, err := t.EventUsage(id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, event := range events {
 		if event.WorkerID != id || event.ID == "" || len(event.ID) > 128 || len(event.Data) > 3<<20 {
-			return problem("invalid", "invalid worker event")
+			return false, problem("invalid", "invalid worker event")
 		}
 		if event.ThreadID == "" {
 			if event.Type != "worker.update_failed" || event.ExecutionID != "" || event.TurnID != "" || len(event.Data) > 4096 {
-				return problem("invalid", "unsupported worker-level event")
+				return false, problem("invalid", "unsupported worker-level event")
 			}
 		} else {
 			var th protocol.Thread
 			if err := t.Get("threads", event.ThreadID, &th); err != nil || th.WorkerID != id {
-				return problem("invalid", "event belongs to another worker")
+				return false, problem("invalid", "event belongs to another worker")
 			}
 			var ex protocol.Execution
 			if err := t.Get("executions", event.ExecutionID, &ex); err != nil || ex.ThreadID != event.ThreadID {
-				return problem("invalid", "event execution mismatch")
+				return false, problem("invalid", "event execution mismatch")
 			}
 			if !allowedThreadEvent(event.Type) {
-				return problem("invalid", "unsupported event type")
+				return false, problem("invalid", "unsupported event type")
 			}
 		}
 		duplicate, err := t.EventExists(event.ID)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if duplicate {
 			reply.EventAcks = append(reply.EventAcks, event.ID)
@@ -61,13 +61,13 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 		}
 		payload, err := json.Marshal(event)
 		if err != nil {
-			return err
+			return false, err
 		}
 		n := int64(len(payload))
 		for count+1 > c.limits.eventCount || bytes+n > c.limits.eventBytes {
 			removed, err := t.TrimProgress(id, 1000)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if removed == 0 {
 				break
@@ -75,7 +75,7 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 			w.Info.ProgressHistoryTruncated = true
 			count, bytes, err = t.EventUsage(id)
 			if err != nil {
-				return err
+				return false, err
 			}
 		}
 		if count+1 > c.limits.eventCount || bytes+n > c.limits.eventBytes {
@@ -85,22 +85,25 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 				reply.EventAcks = append(reply.EventAcks, event.ID)
 				continue
 			}
-			return problem("capacity", "worker retained-event storage quota exceeded; archive before continuing")
+			// Unaccepted durable events remain in the Worker journal. Stop
+			// ingesting this batch, but still acknowledge earlier events and
+			// deliver controls in the same authenticated poll.
+			return true, nil
 		}
 		inserted, err := t.Append(event)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if inserted {
 			count++
 			bytes += n
 			if err = c.applyEvent(t, event); err != nil {
-				return err
+				return false, err
 			}
 		}
 		reply.EventAcks = append(reply.EventAcks, event.ID)
 	}
-	return nil
+	return false, nil
 }
 
 func allowedThreadEvent(kind string) bool {

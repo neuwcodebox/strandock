@@ -565,19 +565,29 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 			}
 			rep.CommandAcks = append(rep.CommandAcks, ack)
 		}
-		if e := c.acceptWorkerEvents(t, id, p.Events, &w, &rep); e != nil {
+		wasBlocked := w.Info.EventStorageBlocked
+		blocked, e := c.acceptWorkerEvents(t, id, p.Events, &w, &rep)
+		if e != nil {
 			return e
 		}
-		if w.Info.EventStorageBlocked {
-			count, bytes, e := t.EventUsage(id)
-			if e != nil {
-				return e
+		if blocked {
+			w.Info.EventStorageBlocked = true
+			w.Info.Reason = "worker retained-event storage quota exceeded; archive before continuing"
+			if !wasBlocked {
+				var hook Hook
+				if t.Get("hooks", "default", &hook) == nil {
+					ev := protocol.NewEvent(id, "", "", "", "worker.storage_blocked", map[string]string{"reason": w.Info.Reason})
+					if e := t.Put("outbox", ev.ID, Delivery{ID: ev.ID, HookID: "default", Event: ev, Next: c.now()}); e != nil {
+						return e
+					}
+				}
 			}
-			if count < c.limits.eventCount && bytes < c.limits.eventBytes {
-				w.Info.EventStorageBlocked = false
-				w.Info.Reason = reportedReason
-			}
+		} else if len(p.Events) > 0 {
+			w.Info.EventStorageBlocked = false
+			w.Info.Reason = reportedReason
 		}
+		rep.EventStorageBlocked = w.Info.EventStorageBlocked
+
 		if e := t.Put("workers", id, w); e != nil {
 			return e
 		}
@@ -634,30 +644,6 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 		return nil
 	})
 	if err != nil {
-		var p *Problem
-		if errors.As(err, &p) && p.Code == "capacity" {
-			// Keep the operational blocker visible even though the event batch was rolled back.
-			_ = c.db.Update(ctx, func(t *store.Tx) error {
-				var w workerRecord
-				if e := t.Get("workers", id, &w); e != nil {
-					return e
-				}
-				if w.Info.EventStorageBlocked {
-					return nil
-				}
-				w.Info.EventStorageBlocked = true
-				w.Info.Reason = p.Message
-				if e := t.Put("workers", id, w); e != nil {
-					return e
-				}
-				var hook Hook
-				if t.Get("hooks", "default", &hook) == nil {
-					ev := protocol.NewEvent(id, "", "", "", "worker.storage_blocked", map[string]string{"reason": p.Message})
-					return t.Put("outbox", ev.ID, Delivery{ID: ev.ID, HookID: "default", Event: ev, Next: c.now()})
-				}
-				return nil
-			})
-		}
 		return protocol.Reply{}, err
 	}
 	return rep, nil
@@ -733,7 +719,7 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 	_ = json.Unmarshal(e.Data, &v)
 	state := ""
 	switch e.Type {
-	case "thread.execution.started":
+	case "thread.execution.started", "turn.started":
 		state = "running"
 	case "thread.execution.recovering":
 		state = "recovering"

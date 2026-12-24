@@ -106,8 +106,10 @@ func TestWorkerEventRateOwnershipAndIndependentQuotas(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Second)
-	_, err = poll(first, protocol.NewEvent(first.ID, "", "", "", "worker.update_failed", nil))
-	errorCode(t, err, "capacity")
+	rep, err := poll(first, protocol.NewEvent(first.ID, "", "", "", "worker.update_failed", nil))
+	if err != nil || !rep.EventStorageBlocked || len(rep.EventAcks) != 0 {
+		t.Fatalf("quota backpressure not preserved: %+v %v", rep, err)
+	}
 	if _, err = poll(second, protocol.NewEvent(second.ID, "", "", "", "worker.update_failed", nil)); err != nil {
 		t.Fatalf("one worker affected another: %v", err)
 	}
@@ -146,5 +148,74 @@ func TestProgressQuotaPreservesTerminalOutcome(t *testing.T) {
 	}
 	if !v.ProgressHistoryTruncated || v.Execution.State != "completed" || v.Execution.Result != "verified" {
 		t.Fatalf("terminal record lost: %+v", v)
+	}
+}
+
+func TestEventQuotaBackpressureDoesNotPreventInterrupt(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.limits.eventCount = 1
+	cred := registeredWorker(t, c, ctx, "worker")
+	poll := func(events ...protocol.Event) (protocol.Reply, error) {
+		now = now.Add(time.Second)
+		return c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}, Events: events})
+	}
+	if _, err := poll(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "test", RequestID: "key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl := protocol.Control{ThreadID: r.ThreadID, ExecutionID: r.ExecutionID, Scope: "execution", RequestID: "interrupt"}
+	if err = c.Control(ctx, "interrupt", ctl, false); err != nil {
+		t.Fatal(err)
+	}
+	e := protocol.NewEvent(cred.ID, r.ThreadID, r.ExecutionID, "", "thread.execution.started", map[string]string{"native_id": "native"})
+	rep, err := poll(e)
+	if err != nil || !rep.EventStorageBlocked || len(rep.EventAcks) != 0 {
+		t.Fatalf("invalid backpressure reply: %+v %v", rep, err)
+	}
+	for _, cmd := range rep.Commands {
+		if cmd.Kind == "interrupt" {
+			return
+		}
+		if cmd.Kind == "start" || cmd.Kind == "resume" {
+			t.Fatal("new work dispatched during event backpressure")
+		}
+	}
+	t.Fatal("urgent interrupt was blocked by event quota")
+}
+
+func TestFollowupTurnRestoresRunningState(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	cred := registeredWorker(t, c, ctx, "worker")
+	poll := func(events ...protocol.Event) error {
+		now = now.Add(time.Second)
+		_, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}, Events: events})
+		return err
+	}
+	if err := poll(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "test", RequestID: "key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(kind, turn string) protocol.Event {
+		return protocol.NewEvent(cred.ID, r.ThreadID, r.ExecutionID, turn, kind, nil)
+	}
+	if err = poll(event("turn.started", "first"), event("thread.background_active", "first"), event("thread.background_finished", "first"), event("turn.started", "followup")); err != nil {
+		t.Fatal(err)
+	}
+	v, err := c.read(ctx, r.ThreadID, r.ExecutionID, 0, 100)
+	if err != nil || v.Thread.State != "running" || v.Execution.State != "running" || v.Thread.TurnID != "followup" {
+		t.Fatalf("followup not running: %+v %v", v, err)
+	}
+	if err = c.Control(ctx, "steer", protocol.Control{ThreadID: r.ThreadID, ExecutionID: r.ExecutionID, TurnID: "followup", RequestID: "steer", Prompt: "additional instruction"}, false); err != nil {
+		t.Fatal(err)
 	}
 }

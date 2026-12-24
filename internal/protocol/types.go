@@ -162,11 +162,12 @@ type Poll struct {
 	CommandAcks []string `json:"command_acks,omitempty"`
 }
 type Reply struct {
-	Protocol    int       `json:"protocol"`
-	Commands    []Command `json:"commands,omitempty"`
-	EventAcks   []string  `json:"event_acks,omitempty"`
-	CommandAcks []string  `json:"command_acks,omitempty"`
-	Release     *Release  `json:"release,omitempty"`
+	EventStorageBlocked bool      `json:"event_storage_blocked,omitempty"`
+	Protocol            int       `json:"protocol"`
+	Commands            []Command `json:"commands,omitempty"`
+	EventAcks           []string  `json:"event_acks,omitempty"`
+	CommandAcks         []string  `json:"command_acks,omitempty"`
+	Release             *Release  `json:"release,omitempty"`
 }
 type Release struct {
 	Version   string `json:"version"`

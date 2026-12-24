@@ -17,6 +17,7 @@
 - `TestAttachmentBoundary`, `TestWorkspaceRootCannotBeReplacedBySymlink`, `TestSignedRelease`: 상대 경로/워크스페이스 경계/크기/서명/무결성 검증.
 - `TestDraftQuotasAndExpiry`, `TestWorkerEventRateOwnershipAndIndependentQuotas`, `TestProgressQuotaPreservesTerminalOutcome`: 만료, 권한·저장용량·요청률 제한, 필수 결과 보존 검증.
 - `TestArtifactResponseMustMatchIssuedCommand`, `TestOversizedControlCannotBlockOtherCommands`: 다른 Worker의 파일 응답 위조 방지, 과대 명령 차단 및 뒤따르는 명령의 정상 전달.
+- `TestEventQuotaBackpressureDoesNotPreventInterrupt`, `TestFollowupTurnRestoresRunningState`: 이벤트 적체 중에도 실행 중단 제어 전달, 후속 Turn의 running 상태·추가 지시 검증.
 - 임시 키로 서명한 Linux v0.1.1 바이너리를 별도 서버에서 배포해 v0.1.0 Worker 자동 갱신 및 실 heartbeat 성공을 확인했다. 이어서 실패하도록 만든 임시 v0.1.2 아티팩트를 서명·배포하고, v0.1.1로 롤백되어 이전 서명 실행 파일의 활성 포인터가 복원됨을 확인했다. 실제 운영 키·서버는 변경하지 않았다.
 - CI: Linux/Windows 실제 러너의 테스트, Linux amd64/arm64·Windows amd64 cross-build, Claude 브리지 문법과 의존성, Docker 이미지 준비 상태. 최초 Windows CI의 포맷 확인은 checkout의 CRLF 차이로 실패하여 Go 파일의 LF를 명시했고, 이후 CI 7개 작업(Windows 및 Linux 테스트, 3개 cross-build, Claude 브리지, Docker readiness)이 모두 통과했다. 추가로 Linux race detector와 로컬 OS 잠금 및 복구 시 파일 보존 테스트를 진행했다.
 

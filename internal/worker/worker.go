@@ -46,22 +46,23 @@ type running struct {
 var ErrUpdateReady = errors.New("verified worker update ready")
 
 type Worker struct {
-	controls      map[string]bool
-	wg            sync.WaitGroup
-	update        *protocol.Release
-	updatePath    string
-	updateFailed  map[string]time.Time
-	cfg           config.Worker
-	db            *store.DB
-	engines       map[string]provider.Engine
-	log           *slog.Logger
-	version       string
-	mu            sync.Mutex
-	live          map[string]*running
-	providers     []protocol.Provider
-	storageBytes  int64
-	storageReason string
-	storageMu     sync.Mutex
+	serverBackpressure bool
+	controls           map[string]bool
+	wg                 sync.WaitGroup
+	update             *protocol.Release
+	updatePath         string
+	updateFailed       map[string]time.Time
+	cfg                config.Worker
+	db                 *store.DB
+	engines            map[string]provider.Engine
+	log                *slog.Logger
+	version            string
+	mu                 sync.Mutex
+	live               map[string]*running
+	providers          []protocol.Provider
+	storageBytes       int64
+	storageReason      string
+	storageMu          sync.Mutex
 }
 
 func New(cfg config.Worker, db *store.DB, engines map[string]provider.Engine, version string, l *slog.Logger) *Worker {
@@ -292,6 +293,9 @@ func (w *Worker) poll(ctx context.Context) (protocol.Poll, error) {
 	return p, err
 }
 func (w *Worker) accept(ctx context.Context, r protocol.Reply) error {
+	w.mu.Lock()
+	w.serverBackpressure = r.EventStorageBlocked
+	w.mu.Unlock()
 	return w.db.Update(ctx, func(t *store.Tx) error {
 		if e := t.AckEvents(r.EventAcks); e != nil {
 			return e
@@ -392,7 +396,7 @@ func (w *Worker) schedule(ctx context.Context) {
 		}
 		w.mu.Lock()
 		_, busy := w.live[r.Command.Thread.ID]
-		full := len(w.live) >= w.cfg.Slots || w.update != nil
+		full := len(w.live) >= w.cfg.Slots || w.update != nil || w.serverBackpressure
 		if busy || full || w.controls[r.Command.Thread.ID] {
 			w.mu.Unlock()
 			continue
