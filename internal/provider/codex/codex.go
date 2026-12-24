@@ -325,6 +325,14 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 				s.restoreOwnedItems(*latest)
 			}
 			s.setTurn(latest.ID)
+			if latest.ID != r.Thread.TurnID {
+				// A native start may have succeeded just before the Worker
+				// lost its transport. Persist its identity before forwarding
+				// replayed questions, controls, or completion notifications.
+				if err := emit("turn.started", latest.ID, map[string]string{"native_id": th.Thread.ID}); err != nil {
+					return err
+				}
+			}
 			if err := s.applyRecoveredCancellation(ctx); err != nil {
 				return err
 			}

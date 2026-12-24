@@ -199,6 +199,10 @@ func (t *Tx) ExecutionEvents(thread, execution string, after int64, limit int) (
 	}
 	defer rows.Close()
 	var out = []protocol.Event{}
+	// An event page is bounded by both count and payload bytes. The caller
+	// continues from the last returned cursor; no event is discarded.
+	const pageBytes = 8 << 20
+	used := 0
 	for rows.Next() {
 		var b []byte
 		var n int64
@@ -206,6 +210,10 @@ func (t *Tx) ExecutionEvents(thread, execution string, after int64, limit int) (
 		if err = rows.Scan(&n, &b); err != nil {
 			return nil, err
 		}
+		if len(out) > 0 && len(b) > pageBytes-used {
+			break
+		}
+		used += len(b)
 		if err = json.Unmarshal(b, &e); err != nil {
 			return nil, err
 		}

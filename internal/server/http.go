@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -36,6 +37,12 @@ type HTTP struct {
 	draftBodySlots    chan struct{}
 	authBodyTimeout   time.Duration
 	publicBodyTimeout time.Duration
+	responseSlots     map[string]chan struct{}
+	releaseSlots      chan struct{}
+	responseTimeout   time.Duration
+	releaseTimeout    time.Duration
+	downloadMu        sync.Mutex
+	downloadActive    map[string]int
 }
 
 func validAccessToken(token string) bool {
@@ -51,7 +58,17 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"))) {
 		return nil, errors.New("public URL must be HTTPS or loopback HTTP")
 	}
-	h := &HTTP{core: c, cfg: cfg, log: log, publicBodySlots: make(chan struct{}, 16), authBodySlots: make(chan struct{}, 32), draftBodySlots: make(chan struct{}, 16), authBodyTimeout: 15 * time.Second, publicBodyTimeout: 5 * time.Second}
+	h := &HTTP{
+		core: c, cfg: cfg, log: log,
+		publicBodySlots: make(chan struct{}, 16), authBodySlots: make(chan struct{}, 32), draftBodySlots: make(chan struct{}, 16),
+		authBodyTimeout: 15 * time.Second, publicBodyTimeout: 5 * time.Second,
+		responseSlots: map[string]chan struct{}{
+			"": make(chan struct{}, 16), "admin": make(chan struct{}, 8),
+			"client": make(chan struct{}, 16), "draft": make(chan struct{}, 8),
+		},
+		releaseSlots: make(chan struct{}, 16), responseTimeout: 45 * time.Second, releaseTimeout: 2 * time.Minute,
+		downloadActive: map[string]int{},
+	}
 	direct, draft := h.mcp(false), h.mcp(true)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { jsonOut(w, 200, map[string]string{"status": "ok"}) })
@@ -104,8 +121,54 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 			r.Close = true
 			w.Header().Set("Connection", "close")
 		}
-		mux.ServeHTTP(w, r)
+		h.serveResponse(w, r, mux)
 	}), nil
+}
+
+// The ordinary API and stateless MCP calls return finite responses. Limit
+// concurrent responses per credential before materializing data, and enforce
+// write deadlines without shortening long-lived Worker WebSocket sessions.
+func (h *HTTP) serveResponse(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/worker/connect" {
+		// The WebSocket loop has its own per-poll read/write deadline.
+		next.ServeHTTP(w, r)
+		return
+	}
+	slots, timeout := h.responseSlots[h.role(r)], h.responseTimeout
+	if strings.HasPrefix(r.URL.Path, "/v1/releases/") {
+		slots, timeout = h.releaseSlots, h.releaseTimeout
+	}
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		jsonOut(w, http.StatusServiceUnavailable, Problem{"unavailable", "response write deadline unavailable"})
+		return
+	}
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	default:
+		jsonOut(w, http.StatusTooManyRequests, Problem{"rate_limit", "response capacity exhausted"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	next.ServeHTTP(w, r.WithContext(ctx))
+}
+
+func (h *HTTP) reserveDownload(principal string) (func(), bool) {
+	h.downloadMu.Lock()
+	defer h.downloadMu.Unlock()
+	if h.downloadActive[principal] >= 2 {
+		return nil, false
+	}
+	h.downloadActive[principal]++
+	return func() {
+		h.downloadMu.Lock()
+		defer h.downloadMu.Unlock()
+		h.downloadActive[principal]--
+		if h.downloadActive[principal] == 0 {
+			delete(h.downloadActive, principal)
+		}
+	}, true
 }
 
 // These endpoints receive credentials in the body, so authentication cannot
@@ -381,6 +444,12 @@ func (h *HTTP) connect(w http.ResponseWriter, r *http.Request) {
 		reply(w, nil, e)
 		return
 	}
+	// net/http may leave a response deadline on a hijacked connection.
+	// The authenticated WebSocket instead uses a fresh bounded poll context.
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
+		reply(w, nil, problem("unavailable", "worker transport deadline could not be reset"))
+		return
+	}
 	conn, e := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
 	if e != nil {
 		return
@@ -419,12 +488,20 @@ func (h *HTTP) connect(w http.ResponseWriter, r *http.Request) {
 func (h *HTTP) releaseFile(w http.ResponseWriter, r *http.Request) {
 	id := r.Header.Get("X-Worker-ID")
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	principal := "admin"
 	if h.role(r) != "admin" {
 		if e := h.core.AuthenticateWorker(r.Context(), id, token); e != nil {
 			reply(w, nil, e)
 			return
 		}
+		principal = "worker:" + id
 	}
+	release, ok := h.reserveDownload(principal)
+	if !ok {
+		jsonOut(w, http.StatusTooManyRequests, Problem{"rate_limit", "release download capacity exhausted for credential"})
+		return
+	}
+	defer release()
 	name := r.PathValue("file")
 	if h.cfg.ReleaseDir == "" || name == "" || filepath.Base(name) != name || strings.ContainsAny(name, "/\\") {
 		reply(w, nil, problem("not_found", "release not found"))

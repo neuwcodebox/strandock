@@ -57,6 +57,7 @@ func init() {
 	lateFailure := os.Getenv("STRANDOCK_FAKE_LATE_FAILURE") == "1"
 	retainedFailure := os.Getenv("STRANDOCK_FAKE_RETAINED_FAILURE") == "1"
 	recoveredCancel := os.Getenv("STRANDOCK_FAKE_RECOVERED_CANCEL") == "1"
+	recoveredNewTurn := os.Getenv("STRANDOCK_FAKE_RECOVERED_NEW_TURN") == "1"
 	childFailure := os.Getenv("STRANDOCK_FAKE_CHILD_FAILURE") == "1"
 	nestedRecovery := os.Getenv("STRANDOCK_FAKE_NESTED_RECOVERY") == "1"
 	grandchildPolls := 0
@@ -98,7 +99,11 @@ func init() {
 			}
 			reply(m.ID, map[string]any{"thread": map[string]string{"id": "native"}, "model": "example", "reasoningEffort": "medium"})
 		case "thread/read":
-			if recoveredCancel {
+			if recoveredNewTurn {
+				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "active"}, "turns": []map[string]string{{"id": "old-turn", "status": "completed"}, {"id": "new-turn", "status": "inProgress"}}}})
+				event("turn/started", map[string]any{"threadId": "native", "turn": map[string]string{"id": "new-turn"}})
+				_ = enc.Encode(map[string]any{"id": 78, "method": "item/tool/requestUserInput", "params": map[string]any{"threadId": "native", "turnId": "new-turn", "questions": []map[string]string{{"id": "q", "question": "Continue?"}}}})
+			} else if recoveredCancel {
 				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "active"}, "turns": []map[string]string{{"id": "turn-1", "status": "inProgress"}}}})
 			} else if nestedRecovery {
 				var params struct {
@@ -142,7 +147,7 @@ func init() {
 			}
 		case "turn/start":
 			turnNo++
-			if nestedRecovery {
+			if nestedRecovery || recoveredNewTurn {
 				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "recovery must not start an original turn"}})
 				continue
 			}
@@ -221,6 +226,11 @@ func init() {
 			event("item/started", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]string{"id": "background", "type": "commandExecution", "status": "inProgress"}})
 			_ = enc.Encode(map[string]any{"id": 77, "method": "item/tool/requestUserInput", "params": map[string]any{"threadId": "native", "turnId": "turn-1", "questions": []map[string]string{{"id": "q", "question": "Which path?"}}}})
 		case "":
+			if recoveredNewTurn && string(m.ID) == "78" && len(m.Result) > 0 {
+				event("serverRequest/resolved", map[string]any{"threadId": "native", "requestId": 78})
+				event("item/completed", map[string]any{"threadId": "native", "turnId": "new-turn", "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"recovered","evidence":"fixture","retained_background":false}`}})
+				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": "new-turn", "status": "completed"}})
+			}
 			if string(m.ID) == "77" && len(m.Result) > 0 {
 				event("serverRequest/resolved", map[string]any{"threadId": "native", "requestId": 77})
 				event("item/completed", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"result","evidence":"fixture check","retained_background":false}`}})
@@ -294,7 +304,7 @@ func init() {
 				} else {
 					reply(m.ID, map[string]any{"data": []any{}})
 				}
-			} else if recoveredCancel {
+			} else if recoveredCancel || recoveredNewTurn {
 				reply(m.ID, map[string]any{"data": []any{}})
 			} else if childBackground {
 				var params struct {
@@ -957,5 +967,53 @@ func TestAcceptedInterruptBeforeRecoveredTurnIsApplied(t *testing.T) {
 	}
 	if !interrupted {
 		t.Fatal("accepted cancellation was not applied to recovered turn")
+	}
+}
+
+func TestRecoveredNewNativeTurnIsAnnouncedBeforeQuestion(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_RECOVERED_NEW_TURN", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	turns := 0
+	answered, completed := false, false
+	err = s.Run(ctx, provider.Run{Recovery: true, Thread: protocol.Thread{ID: "thread", ExecutionID: "exec", NativeID: "native", TurnID: "old-turn", Model: "example", Effort: "medium"}, Prompt: "fixture", Dir: t.TempDir()}, func(k, turn string, v any) error {
+		switch k {
+		case "turn.started":
+			if turn != "new-turn" {
+				return fmt.Errorf("wrong recovered turn %s", turn)
+			}
+			turns++
+		case "thread.approval_required":
+			if turns != 1 || turn != "new-turn" {
+				return fmt.Errorf("question preceded durable recovered turn: %d %s", turns, turn)
+			}
+			q := v.(map[string]any)["question"].(protocol.Question)
+			if err := s.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{TurnID: turn, QuestionID: q.ID, Answer: json.RawMessage(`{"answers":{"q":{"answers":["yes"]}}}`)}}); err != nil {
+				return err
+			}
+			answered = true
+		case "thread.execution.completed":
+			if !answered || turn != "new-turn" {
+				return errors.New("recovered result used wrong identity")
+			}
+			completed = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !answered || !completed || turns != 1 {
+		t.Fatalf("recovery did not expose exact turn: starts=%d answered=%v completed=%v", turns, answered, completed)
 	}
 }

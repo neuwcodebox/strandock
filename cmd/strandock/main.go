@@ -113,7 +113,7 @@ func serve(ctx context.Context, args []string) error {
 		return e
 	}
 	go core.Deliver(ctx)
-	srv := &http.Server{Addr: *addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 1 << 20}
+	srv := &http.Server{Addr: *addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 64 << 10}
 	errs := make(chan error, 1)
 	go func() { log.Info("server listening", "address", *addr); errs <- srv.ListenAndServe() }()
 	select {
