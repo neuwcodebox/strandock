@@ -619,6 +619,15 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 	if p.Worker.ID != id || len(p.Events) > 100 || len(p.CommandAcks) > 500 {
 		return rep, problem("invalid", "invalid poll")
 	}
+	// Validate untrusted status before entering the shared SQLite transaction.
+	if e := protocol.ValidateWorkerStatus(p.Worker); e != nil {
+		return rep, problem("invalid", e.Error())
+	}
+	for _, ack := range p.CommandAcks {
+		if len(ack) > 128 || ack == "" {
+			return rep, problem("invalid", "invalid command acknowledgement")
+		}
+	}
 	err := c.db.Update(ctx, func(t *store.Tx) error {
 		var w workerRecord
 		if e := t.Get("workers", id, &w); e != nil || w.Revoked || !same(w.TokenHash, digest(token)) {
@@ -640,9 +649,6 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 			return e
 		}
 		for _, ack := range p.CommandAcks {
-			if len(ack) > 128 || ack == "" {
-				return problem("invalid", "invalid command acknowledgement")
-			}
 			var cmd protocol.Command
 			if e := t.Get("commands", ack, &cmd); errors.Is(e, store.ErrNotFound) {
 				// Acknowledgement of an already reclaimed command is idempotent.

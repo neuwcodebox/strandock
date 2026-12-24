@@ -271,3 +271,49 @@ func TestMaterializedQuestionsCountTowardWorkerStorage(t *testing.T) {
 		t.Fatalf("unaccepted question materialized: %+v %v", v.Thread.Questions, err)
 	}
 }
+
+func TestWorkerStatusLimitsProtectPriorHeartbeatAndOtherWorkers(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	first, second := registeredWorker(t, c, ctx, "first"), registeredWorker(t, c, ctx, "second")
+	poll := func(cred protocol.Credentials, w protocol.Worker) error {
+		w.ID = cred.ID
+		_, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: w})
+		return err
+	}
+	valid := protocol.Worker{Name: "first", Description: "normal", Slots: 32, Providers: []protocol.Provider{{Name: "codex", Ready: true, Models: []protocol.Model{{ID: "example", Efforts: []string{"medium"}}}}}}
+	if err := poll(first, valid); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	wide := valid
+	wide.Description = strings.Repeat("x", 1<<20)
+	errorCode(t, poll(first, wide), "invalid")
+	wide = valid
+	wide.Providers = make([]protocol.Provider, 17)
+	errorCode(t, poll(first, wide), "invalid")
+	wide = valid
+	catalog := make([]protocol.Model, 256)
+	for i := range catalog {
+		catalog[i] = protocol.Model{ID: strings.Repeat("m", 512), Name: strings.Repeat("n", 512)}
+	}
+	wide.Providers = []protocol.Provider{{Name: "codex", Ready: true, Models: catalog}}
+	errorCode(t, poll(first, wide), "invalid")
+	workers, err := c.workers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range workers {
+		if w.ID == first.ID && w.Description != "normal" {
+			t.Fatalf("oversized report replaced valid state: %+v", w)
+		}
+	}
+	if err := poll(second, protocol.Worker{Name: "second", Description: "unrelated worker", Slots: 32}); err != nil {
+		t.Fatal(err)
+	}
+	// Rejected invalid reports must not update the previous worker's rate window.
+	if err := poll(first, valid); err != nil {
+		t.Fatal(err)
+	}
+}

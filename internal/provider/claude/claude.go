@@ -75,6 +75,7 @@ type session struct {
 	once          sync.Once
 	model, effort string
 	turnID        string
+	terminal      bool
 }
 
 func (s *session) send(v any) error {
@@ -139,6 +140,12 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 				return err
 			}
 		}
+		switch m.Kind {
+		case "thread.execution.completed", "thread.execution.blocked", "thread.execution.failed", "thread.execution.interrupted":
+			s.mu.Lock()
+			s.terminal = true
+			s.mu.Unlock()
+		}
 		if e := emit(m.Kind, turn, m.Data); e != nil {
 			return e
 		}
@@ -171,6 +178,9 @@ func (s *session) Control(ctx context.Context, c protocol.Command) error {
 	var message map[string]any
 	switch c.Kind {
 	case "steer":
+		if s.terminal {
+			return errors.New("execution no longer accepts steering")
+		}
 		message = map[string]any{"type": "steer", "prompt": c.Control.Prompt}
 	case "interrupt":
 		message = map[string]any{"type": "interrupt", "scope": c.Control.Scope}

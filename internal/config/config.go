@@ -60,7 +60,7 @@ func (w Worker) Validate() error {
 	if !SecureURL(w.Server) {
 		return errors.New("server must use HTTPS (HTTP allowed only on loopback)")
 	}
-	if w.ID == "" || w.Token == "" || w.Name == "" || w.Description == "" || w.Slots <= 0 || w.Slots > 1024 || w.CapacityBytes <= 0 || w.RetentionDays <= 0 || !filepath.IsAbs(w.WorkspaceRoot) {
+	if w.ID == "" || w.Token == "" || w.Name == "" || len(w.Name) > 80 || w.Description == "" || len(w.Description) > 1000 || w.Slots <= 0 || w.Slots > 1024 || w.CapacityBytes <= 0 || w.RetentionDays <= 0 || !filepath.IsAbs(w.WorkspaceRoot) {
 		return errors.New("invalid/incomplete worker configuration")
 	}
 	return nil

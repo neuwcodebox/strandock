@@ -263,6 +263,12 @@ func (w *Worker) poll(ctx context.Context) (protocol.Poll, error) {
 	info.StorageBytes = w.storageBytes
 	info.Reason = strings.Trim(strings.Join([]string{w.storageReason, w.queueReason}, "; "), "; ")
 	w.mu.Unlock()
+	// Do not let an oversized provider catalog disconnect the entire Worker:
+	// report it as unavailable while existing work and control delivery continue.
+	if e := protocol.ValidateWorkerStatus(info); e != nil {
+		info.Providers = nil
+		info.Reason = "worker provider status exceeds limits; check provider configuration"
+	}
 	p := protocol.Poll{Protocol: protocol.Version, Worker: info}
 	err := w.db.Update(ctx, func(t *store.Tx) error {
 		var e error

@@ -58,23 +58,35 @@ if (mode === "probe") {
     }
   }
   const signalInput=()=>{wake?.();wake=null;};
-  const enqueue=(text,continuation=false)=>{if(!open||executionStopped)return false;messages.push({text,continuation});signalInput();return true;};
+  const enqueue=(text,continuation=false)=>{if(!open||executionStopped||resultReported)return false;messages.push({text,continuation});signalInput();return true;};
   const stopInput=()=>{open=false;messages.length=0;signalInput();};
   const maybeFinish=()=>{
     if(!terminal || pending.size || (!executionStopped&&(terminal.queued_turn_count ?? 0)>0)) return;
     const report = terminal.structured_output;
     const running = tasks.size>0;
-    if (running) {
-      if (!resultReported && !interrupted && report?.status==="completed" && report.retained_background && report.evidence && !failures.length) {
-        send("event",{kind:"thread.execution.completed",data:{result:bound(report.summary+"\nVerification: "+report.evidence)}});
-        resultReported=true;
-      }
+    // A turn can yield a result while a retained service remains alive. Deliver
+    // already accepted steering before freezing the execution's final report.
+    if (!executionStopped && !resultReported && messages.length && !failures.length) {
+      terminal=null;interrupted=false;inFlight=false;signalInput();return;
+    }
+    if (resultReported) {
+      if (!running) { stopInput(); terminal=null; }
       return;
     }
-    if (resultReported) { stopInput(); terminal=null; return; }
-    if (!interrupted && failures.length) {
+    const reportTerminal=(kind,data)=>{
+      send("event",{kind,data});
+      if(running){
+        resultReported=true;
+        executionStopped=true;
+        messages.length=0;
+      } else {
+        terminal=null;
+        stopInput();
+      }
+    };
+    if (!interrupted && failures.length && (!running || report?.retained_background)) {
       const details=failures.join("\n");
-      if(!executionStopped&&!terminal.is_error&&!reconciledFailure){
+      if(!executionStopped&&!terminal.is_error&&!reconciledFailure&&report?.status!=="blocked"){
         reconciledFailure=true;
         failures.length=0;
         terminal=null;
@@ -83,13 +95,16 @@ if (mode === "probe") {
         signalInput();
         return;
       }
-      send("event",{kind:"thread.execution.failed",data:{reason:details,result:bound(report?.summary??terminal.result)}});
-      terminal=null;
-      stopInput();
+      reportTerminal(report?.status==="blocked"?"thread.execution.blocked":"thread.execution.failed",{reason:details,result:bound(report?.summary??terminal.result)});
       return;
     }
-    if (!executionStopped && messages.length){
-      terminal=null;interrupted=false;inFlight=false;signalInput();return;
+    if (running) {
+      if(!interrupted&&(terminal.is_error||report?.status==="blocked")){
+        reportTerminal(terminal.is_error?"thread.execution.failed":"thread.execution.blocked",{reason:bound(terminal.stop_reason??"Provider reported a blocker"),result:bound(report?.summary??terminal.result)});
+      }else if (!interrupted && report?.status==="completed" && report.retained_background && report.evidence && !failures.length) {
+        reportTerminal("thread.execution.completed",{result:bound(report.summary+"\nVerification: "+report.evidence)});
+      }
+      return;
     }
     if (!interrupted && !terminal.is_error && report?.status==="incomplete" && report.summary!==lastIncomplete) {
       lastIncomplete=report.summary;
@@ -181,7 +196,10 @@ if (mode === "probe") {
       finally{stopInput();q?.close();lines.close();}
     } else if(x.type==="answer"){
       const resolve=pending.get(x.id);if(resolve){pending.delete(x.id);resolve(x.answer);send("event",{kind:"thread.request_resolved",data:{question_id:x.id}});}
-    } else if(x.type==="steer"){if(!enqueue(x.prompt,true))send("event",{kind:"thread.control_failed",data:{reason:"Execution is no longer accepting input"}});}
+    } else if(x.type==="steer"){
+      if(!enqueue(x.prompt,true))send("event",{kind:"thread.control_failed",data:{reason:"Execution is no longer accepting input"}});
+      else maybeFinish();
+    }
     else if(x.type==="interrupt"){
       interrupted=true;
       if(x.scope==="execution"){

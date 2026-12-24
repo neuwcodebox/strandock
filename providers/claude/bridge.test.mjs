@@ -203,3 +203,94 @@ test("a retained service failure is reported after initial readiness", {timeout:
     assert.match(events.find(e=>e.kind==="thread.background_failed").data.reason,/service exited/);
   }finally{child.kill();}
 });
+
+test("queued steering runs before retained-service completion", {timeout:10000},async()=>{
+  const fixture=`
+    export function query({prompt}){
+      const run=(async function*(){
+        let turn=0;
+        yield {type:"system",subtype:"init",session_id:"native",model:"fixture"};
+        for await(const message of prompt){
+          turn++;
+          if(turn===1){
+            yield {type:"assistant",message:{content:[{type:"text",text:"ready for steering"}]}};
+            await new Promise(resolve=>setTimeout(resolve,100));
+            yield {type:"system",subtype:"task_started",task_id:"service"};
+            yield {type:"result",structured_output:{status:"completed",summary:"old readiness",evidence:"fixture",retained_background:true}};
+          }else{
+            if(message.message.content[0].text!=="verify updated service")throw Error("lost queued steering");
+            yield {type:"result",structured_output:{status:"completed",summary:"verified updated service",evidence:"fixture",retained_background:true}};
+            yield {type:"system",subtype:"task_notification",task_id:"service",status:"completed"};
+          }
+        }
+      })();
+      run.close=()=>{};
+      return run;
+    }
+  `;
+  const loader=`import {registerHooks} from "node:module";registerHooks({resolve(specifier,context,next){if(specifier==="@anthropic-ai/claude-agent-sdk")return {url:"data:text/javascript,"+encodeURIComponent(${JSON.stringify(fixture)}),shortCircuit:true};return next(specifier,context);}});`;
+  const bridge=fileURLToPath(new URL("./bridge.mjs",import.meta.url));
+  const child=spawn(process.execPath,["--import","data:text/javascript,"+encodeURIComponent(loader),bridge,"run"]);
+  let stdout="",stderr="",sent=false;
+  child.stdout.on("data",b=>{
+    stdout+=b;
+    if(!sent&&stdout.includes("ready for steering")){
+      sent=true;
+      child.stdin.write(JSON.stringify({type:"steer",prompt:"verify updated service"})+"\n");
+    }
+  });
+  child.stderr.on("data",b=>stderr+=b);
+  child.stdin.write(JSON.stringify({type:"start",cwd:process.cwd(),prompt:"fixture"})+"\n");
+  const timer=setTimeout(()=>child.kill(),5000);
+  try{
+    const [code]=await once(child,"close");
+    assert.equal(code,0,stderr+"\n"+stdout);
+    const events=stdout.trim().split("\n").map(JSON.parse);
+    const kinds=events.map(e=>e.kind);
+    assert.ok(sent&&kinds.indexOf("turn.started")>=0&&kinds.indexOf("thread.execution.completed")>kinds.indexOf("turn.started")&&kinds.indexOf("thread.background_finished")>kinds.indexOf("thread.execution.completed"),kinds.join(","));
+    const outcomes=events.filter(e=>e.kind==="thread.execution.completed");
+    assert.equal(outcomes.length,1);
+    assert.match(outcomes[0].data.result,/verified updated service/);
+  }finally{clearTimeout(timer);child.kill();}
+});
+
+test("background failure reconciliation does not wait for an intentional service to stop",{timeout:10000},async()=>{
+  const fixture=`
+    export function query({prompt}){
+      const run=(async function*(){
+        let turn=0;
+        yield {type:"system",subtype:"init",session_id:"native",model:"fixture"};
+        for await(const message of prompt){
+          if(++turn===1){
+            yield {type:"system",subtype:"task_started",task_id:"service"};
+            yield {type:"system",subtype:"task_started",task_id:"build"};
+            yield {type:"system",subtype:"task_notification",task_id:"build",status:"failed",summary:"build failed"};
+            yield {type:"result",structured_output:{status:"completed",summary:"unverified readiness",evidence:"fixture",retained_background:true}};
+          }else{
+            if(!message.message.content[0].text.includes("build failed"))throw Error("missing failure context");
+            yield {type:"result",structured_output:{status:"completed",summary:"reconciled readiness",evidence:"fixture",retained_background:true}};
+            yield {type:"system",subtype:"task_notification",task_id:"service",status:"completed"};
+          }
+        }
+      })();
+      run.close=()=>{};
+      return run;
+    }
+  `;
+  const loader=`import {registerHooks} from "node:module";registerHooks({resolve(specifier,context,next){if(specifier==="@anthropic-ai/claude-agent-sdk")return {url:"data:text/javascript,"+encodeURIComponent(${JSON.stringify(fixture)}),shortCircuit:true};return next(specifier,context);}});`;
+  const bridge=fileURLToPath(new URL("./bridge.mjs",import.meta.url));
+  const child=spawn(process.execPath,["--import","data:text/javascript,"+encodeURIComponent(loader),bridge,"run"]);
+  let stdout="",stderr="";
+  child.stdout.on("data",b=>stdout+=b);
+  child.stderr.on("data",b=>stderr+=b);
+  child.stdin.write(JSON.stringify({type:"start",cwd:process.cwd(),prompt:"fixture"})+"\n");
+  const timer=setTimeout(()=>child.kill(),5000);
+  try{
+    const [code]=await once(child,"close");
+    assert.equal(code,0,stderr+"\n"+stdout);
+    const events=stdout.trim().split("\n").map(JSON.parse);
+    const outcomes=events.filter(e=>e.kind==="thread.execution.completed");
+    assert.equal(outcomes.length,1);
+    assert.match(outcomes[0].data.result,/reconciled readiness/);
+  }finally{clearTimeout(timer);child.kill();}
+});
