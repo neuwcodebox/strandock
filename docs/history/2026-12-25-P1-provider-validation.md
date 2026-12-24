@@ -14,8 +14,8 @@
 - `TestAppServerQuestionAndLateBackgroundCompletion`: 표준 JSON-RPC subprocess 질문 응답, Turn 완료 뒤 발생하는 터미널 종료까지 기다린 결과 완료. 첫 상태 조회 및 재조회 실패 시에도 감독을 유지한다.
 - `TestInterruptAfterTurnCompletion`: Turn 종료 후 남은 작업 중단이 이전 성공 결과 또는 후속 실행으로 바뀌지 않는지 검증.
 - `TestOfflineExpiryAndNotification`: 연결하지 않는 Worker의 만료·중복 만료 방지·Webhook outbox 상태.
-- `TestAttachmentBoundary`, `TestWorkspaceRootCannotBeReplacedBySymlink`, `TestSignedRelease`: 상대 경로/워크스페이스 경계/크기/서명/무결성 검증.
-- `TestDraftQuotasAndExpiry`, `TestWorkerEventRateOwnershipAndIndependentQuotas`, `TestProgressQuotaPreservesTerminalOutcome`: 만료, 권한·저장용량·요청률 제한, 필수 결과 보존 검증.
+- `TestAttachmentBoundary`, `TestWorkspaceRootCannotBeReplacedBySymlink`, `TestQueuedWorkspaceWorkSurvivesCleanup`, `TestSignedRelease`: 상대 경로/워크스페이스 경계/크기/서명/무결성 및 슬롯 대기 중인 재개·파일 조회가 있을 때 보존 기간/용량 정리로부터 폴더 보호.
+- `TestQueueQuotaDefersUnacceptedCommandsAndReservesControls`: Worker의 내구 대기열 개수·바이트 한도, 재시작 지속 및 중단 제어 분리, 초과 명령의 ACK 유예와 재수용.\n- `TestDraftQuotasAndExpiry`, `TestWorkerEventRateOwnershipAndIndependentQuotas`, `TestProgressQuotaPreservesTerminalOutcome`: 만료, 권한·저장용량·요청률 제한, 필수 결과 보존 검증.
 - `TestArtifactResponseMustMatchIssuedCommand`, `TestOversizedControlCannotBlockOtherCommands`: 다른 Worker의 파일 응답 위조 방지, 과대 명령 차단 및 뒤따르는 명령의 정상 전달.
 - `TestEventQuotaBackpressureDoesNotPreventInterrupt`, `TestEmergencyInterruptQueueIsBoundedAndCoalesces`, `TestFollowupTurnRestoresRunningState`: 이벤트 적체 중에도 실행 중단 제어 전달 및 오프라인 중복 중단 병합·한도, 후속 Turn의 running 상태·추가 지시 검증.
 - `TestArtifactQuotaOfflineAndReclamation`, `TestCommandAcknowledgementsReclaimRecords`: 오프라인 파일 요청 거부, 보존량·속도·만료 및 명령 ACK 이후 회수/중복 ACK.

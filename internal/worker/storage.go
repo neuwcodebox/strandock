@@ -60,34 +60,18 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 		return e
 	}
 	var ts []localThread
-	var unsent []protocol.Event
 	if e = w.db.Update(ctx, func(t *store.Tx) error {
 		var e error
 		ts, e = store.List[localThread](t, "local_threads")
-		if e != nil {
-			return e
-		}
-		unsent, e = t.Events("", 0, 500)
 		return e
 	}); e != nil {
 		return e
-	}
-	// If more events may exist, defer cleanup instead of assuming a result was delivered.
-	if len(unsent) == 500 {
-		if size >= w.cfg.CapacityBytes {
-			return errors.New("workspace capacity exceeded; unsent events need synchronization")
-		}
-		return nil
-	}
-	pending := map[string]bool{}
-	for _, ev := range unsent {
-		pending[ev.ThreadID] = true
 	}
 	sort.Slice(ts, func(i, j int) bool { return ts[i].Thread.UpdatedAt.Before(ts[j].Thread.UpdatedAt) })
 	cutoff := time.Now().Add(-time.Duration(w.cfg.RetentionDays) * 24 * time.Hour)
 	for _, loc := range ts {
 		id := loc.Thread.ID
-		if id == needed || loc.Pinned || protocol.Active(loc.Thread.State) || loc.Thread.Background || pending[id] || !loc.Thread.FilesAvailable {
+		if id == needed || loc.Pinned || protocol.Active(loc.Thread.State) || loc.Thread.Background || !loc.Thread.FilesAvailable {
 			continue
 		}
 		if size < w.cfg.CapacityBytes && loc.Thread.UpdatedAt.After(cutoff) {
@@ -96,6 +80,25 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 		w.mu.Lock()
 		_, busy := w.live[id]
 		if busy || w.controls[id] {
+			w.mu.Unlock()
+			continue
+		}
+		// Check the latest persisted state under the same lock used by
+		// acceptance and claim, not the retention scan's earlier snapshot.
+		var protected bool
+		if e := w.db.Update(ctx, func(t *store.Tx) error {
+			if e := t.Get("local_threads", id, &loc); e != nil {
+				return e
+			}
+			var err error
+			protected, err = t.WorkspaceWorkPending(id)
+			return err
+		}); e != nil {
+			w.mu.Unlock()
+			return e
+		}
+		if protected || loc.Pinned || protocol.Active(loc.Thread.State) || loc.Thread.Background || !loc.Thread.FilesAvailable ||
+			size < w.cfg.CapacityBytes && loc.Thread.UpdatedAt.After(cutoff) {
 			w.mu.Unlock()
 			continue
 		}
@@ -125,7 +128,7 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 		}
 		if e = anchor.RemoveAll(id); e == nil {
 			loc.Thread.FilesAvailable = false
-			_ = w.db.Update(ctx, func(t *store.Tx) error {
+			e = w.db.Update(ctx, func(t *store.Tx) error {
 				if e := t.Put("local_threads", id, loc); e != nil {
 					return e
 				}
@@ -133,6 +136,10 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error
 				return e
 			})
 			size -= n
+			if e != nil {
+				w.mu.Unlock()
+				return e
+			}
 		}
 		w.mu.Unlock()
 	}

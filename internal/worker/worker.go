@@ -62,11 +62,13 @@ type Worker struct {
 	providers          []protocol.Provider
 	storageBytes       int64
 	storageReason      string
+	queueReason        string
+	queueLimits        map[string]queueBudget
 	storageMu          sync.Mutex
 }
 
 func New(cfg config.Worker, db *store.DB, engines map[string]provider.Engine, version string, l *slog.Logger) *Worker {
-	return &Worker{cfg: cfg, db: db, engines: engines, version: version, log: l, live: map[string]*running{}, controls: map[string]bool{}, updateFailed: map[string]time.Time{}}
+	return &Worker{cfg: cfg, db: db, engines: engines, version: version, log: l, live: map[string]*running{}, controls: map[string]bool{}, updateFailed: map[string]time.Time{}, queueLimits: defaultQueueBudgets()}
 }
 func (w *Worker) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -159,6 +161,9 @@ func (w *Worker) reconcile(ctx context.Context) error {
 						return e
 					}
 				}
+			}
+			if r.State == "done" {
+				r.compact()
 			}
 			if e = t.Put("commands", r.Command.ID, r); e != nil {
 				return e
@@ -256,7 +261,7 @@ func (w *Worker) poll(ctx context.Context) (protocol.Poll, error) {
 	info := protocol.Worker{ID: w.cfg.ID, Name: w.cfg.Name, Description: w.cfg.Description, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: w.version, Slots: w.cfg.Slots, Running: len(w.live), Providers: append([]protocol.Provider{}, w.providers...)}
 	info.Draining = w.update != nil
 	info.StorageBytes = w.storageBytes
-	info.Reason = w.storageReason
+	info.Reason = strings.Trim(strings.Join([]string{w.storageReason, w.queueReason}, "; "), "; ")
 	w.mu.Unlock()
 	p := protocol.Poll{Protocol: protocol.Version, Worker: info}
 	err := w.db.Update(ctx, func(t *store.Tx) error {
@@ -293,10 +298,12 @@ func (w *Worker) poll(ctx context.Context) (protocol.Poll, error) {
 	return p, err
 }
 func (w *Worker) accept(ctx context.Context, r protocol.Reply) error {
+	// Serialize durable acceptance with workspace cleanup and scheduling.
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.serverBackpressure = r.EventStorageBlocked
-	w.mu.Unlock()
-	return w.db.Update(ctx, func(t *store.Tx) error {
+	limited := false
+	err := w.db.Update(ctx, func(t *store.Tx) error {
 		if e := t.AckEvents(r.EventAcks); e != nil {
 			return e
 		}
@@ -309,6 +316,10 @@ func (w *Worker) accept(ctx context.Context, r protocol.Reply) error {
 			if e := t.Put("commands", id, rec); e != nil {
 				return e
 			}
+		}
+		usage, err := queueUsage(t)
+		if err != nil {
+			return err
 		}
 		for _, cmd := range r.Commands {
 			if cmd.Thread.WorkerID != w.cfg.ID || cmd.ID == "" || cmd.Thread.ID == "" {
@@ -329,12 +340,30 @@ func (w *Worker) accept(ctx context.Context, r protocol.Reply) error {
 			if (cmd.Kind == "start" || cmd.Kind == "resume") && t.Get("cancelled", cmd.ExecutionID, &cancelled) == nil && cancelled {
 				state = "done"
 			}
-			if e := t.Put("commands", cmd.ID, record{Command: cmd, State: state, NeedsAck: true}); e != nil {
+			next := record{Command: cmd, State: state, NeedsAck: true}
+			if state == "done" {
+				next.compact()
+			} else {
+				if !reserveQueue(w.queueLimits, usage, next) {
+					// No durable acceptance, no acknowledgement: the central
+					// queue retains this command until space is available.
+					limited = true
+					continue
+				}
+			}
+			if e := t.Put("commands", cmd.ID, next); e != nil {
 				return e
 			}
 		}
 		return nil
 	})
+	if err == nil {
+		w.queueReason = ""
+		if limited {
+			w.queueReason = "worker queue capacity reached; additional commands remain on server"
+		}
+	}
+	return err
 }
 func (w *Worker) scheduleLoop(ctx context.Context) {
 	tick := time.NewTicker(200 * time.Millisecond)
@@ -438,10 +467,7 @@ func (w *Worker) done(ctx context.Context, id string) {
 		if e := t.Get("commands", id, &r); e != nil {
 			return e
 		}
-		r.State = "done"
-		r.Command.Prompt = ""
-		r.Command.Files = nil
-		r.Command.Control = protocol.Control{}
+		r.compact()
 		return t.Put("commands", id, r)
 	})
 }
@@ -710,7 +736,7 @@ func (w *Worker) handleControl(ctx context.Context, cmd protocol.Command) {
 			}
 			for _, r := range rs {
 				if r.Command.ExecutionID == cmd.ExecutionID && r.State == "pending" && (r.Command.Kind == "start" || r.Command.Kind == "resume") {
-					r.State = "done"
+					r.compact()
 					if e = t.Put("commands", r.Command.ID, r); e != nil {
 						return e
 					}

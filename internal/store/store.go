@@ -36,6 +36,8 @@ func Open(path string) (*DB, error) {
  CREATE INDEX IF NOT EXISTS materialized_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.worker_id'));
  CREATE INDEX IF NOT EXISTS delivery_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.event.worker_id'));
  CREATE INDEX IF NOT EXISTS owned_object ON objects(kind,json_extract(CAST(data AS TEXT),'$.WorkerID'),json_extract(CAST(data AS TEXT),'$.Kind'));
+ CREATE INDEX IF NOT EXISTS local_command_thread ON objects(kind,json_extract(CAST(data AS TEXT),'$.Command.thread.id'),json_extract(CAST(data AS TEXT),'$.State'));
+ CREATE INDEX IF NOT EXISTS local_command_state ON objects(kind,json_extract(CAST(data AS TEXT),'$.State'));
  CREATE INDEX IF NOT EXISTS event_thread_cursor ON events(thread_id,cursor);
  CREATE INDEX IF NOT EXISTS event_worker_kind ON events(json_extract(CAST(data AS TEXT),'$.worker_id'),json_extract(CAST(data AS TEXT),'$.type'),cursor);`); err != nil {
 		db.Close()
@@ -210,6 +212,43 @@ func (t *Tx) RetainedControlCount(worker string, interrupt bool) (int, error) {
 	var n int
 	err := t.tx.QueryRow("SELECT count(*) FROM objects WHERE kind='control_requests' AND json_extract(CAST(data AS TEXT),'$.WorkerID')=? AND (json_extract(CAST(data AS TEXT),'$.Kind')='interrupt')=?", worker, interrupt).Scan(&n)
 	return n, err
+}
+
+// LocalCommandUsage accounts for pending/running worker journal entries, not
+// already-completed tombstones. Separate control lanes preserve interruption.
+type LocalCommandUsage struct {
+	Kind  string
+	Count int
+	Bytes int64
+}
+
+func (t *Tx) LocalCommandUsage() ([]LocalCommandUsage, error) {
+	rows, err := t.tx.Query(`SELECT json_extract(CAST(data AS TEXT),'$.Command.kind'),count(*),coalesce(sum(length(data)),0)
+	 FROM objects WHERE kind='commands' AND json_extract(CAST(data AS TEXT),'$.State') IN ('pending','running') GROUP BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var usage []LocalCommandUsage
+	for rows.Next() {
+		var entry LocalCommandUsage
+		if err = rows.Scan(&entry.Kind, &entry.Count, &entry.Bytes); err != nil {
+			return nil, err
+		}
+		usage = append(usage, entry)
+	}
+	return usage, rows.Err()
+}
+
+// WorkspaceWorkPending checks accepted commands, even before slot acquisition.
+func (t *Tx) WorkspaceWorkPending(thread string) (bool, error) {
+	var protected bool
+	err := t.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM events WHERE thread_id=?)
+		OR EXISTS(SELECT 1 FROM objects WHERE kind='commands'
+		 AND json_extract(CAST(data AS TEXT),'$.Command.thread.id')=?
+		 AND json_extract(CAST(data AS TEXT),'$.State') IN ('pending','running')
+		 AND json_extract(CAST(data AS TEXT),'$.Command.kind') IN ('start','resume','artifact'))`, thread, thread).Scan(&protected)
+	return protected, err
 }
 
 func (t *Tx) OwnedObjectCount(kind, worker string) (int, error) {
