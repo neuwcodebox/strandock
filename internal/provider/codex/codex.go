@@ -499,9 +499,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					}
 				}
 			}
-			if !s.wasCancelled() && (goal == "usageLimited" || goal == "budgetLimited" || goal == "paused" || goal == "blocked") {
-				return emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": bounded(result)})
-			}
+			goalBlocked := !s.wasCancelled() && (goal == "usageLimited" || goal == "budgetLimited" || goal == "paused" || goal == "blocked")
 			for id := range children {
 				var state struct {
 					Thread struct {
@@ -543,6 +541,12 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 						}
 						backgroundReported = true
 					}
+					if goalBlocked && !finishedReported {
+						if err := emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": bounded(result)}); err != nil {
+							return err
+						}
+						finishedReported = true
+					}
 					continue
 				}
 			}
@@ -553,6 +557,14 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 						return err
 					}
 					backgroundReported = true
+				}
+				// A blocked goal is terminal for this execution, but not for its
+				// still-running descendants or terminals.
+				if goalBlocked && !finishedReported {
+					if err := emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": bounded(result)}); err != nil {
+						return err
+					}
+					finishedReported = true
 				}
 				// Intentionally retained services stay supervised, with a distinct execution result.
 				if !s.wasCancelled() && !finishedReported && structured && report.Status == "completed" && report.RetainedBackground && report.Evidence != "" && be == nil && len(bg.Data) > 0 && len(children) == 0 {
@@ -572,6 +584,9 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			}
 			if finishedReported {
 				return nil
+			}
+			if goalBlocked {
+				return emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": bounded(result)})
 			}
 			if terminal == "interrupted" || s.wasCancelled() {
 				return emit("thread.execution.interrupted", active, map[string]string{"result": bounded(result)})

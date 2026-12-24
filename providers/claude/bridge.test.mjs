@@ -51,3 +51,44 @@ test("finite background completion announces the next continuation turn", { time
     assert.ok(events[following].turn_id);
   } finally { child.kill(); }
 });
+
+test("execution interruption discards locally queued steering", { timeout: 10000 }, async () => {
+  const fixture = `
+    export function query({prompt}) {
+      let stop;
+      const run=(async function*(){
+        yield {type:"system",subtype:"init",session_id:"native",model:"fixture"};
+        let count=0;
+        for await(const message of prompt){
+          if(++count>1)throw Error("queued work executed after interrupt");
+          yield {type:"assistant",message:{content:[{type:"text",text:"ready"}]}};
+          await new Promise(resolve=>stop=resolve);
+          yield {type:"result",queued_turn_count:1,structured_output:{status:"incomplete",summary:"stopped",evidence:"fixture",retained_background:false}};
+        }
+      })();
+      run.interrupt=async()=>{stop?.();return {still_queued:[]};};
+      run.close=()=>{};
+      return run;
+    }
+  `;
+  const loader=`import {registerHooks} from "node:module";registerHooks({resolve(specifier,context,next){if(specifier==="@anthropic-ai/claude-agent-sdk")return {url:"data:text/javascript,"+encodeURIComponent(${JSON.stringify(fixture)}),shortCircuit:true};return next(specifier,context);}});`;
+  const bridge=fileURLToPath(new URL("./bridge.mjs",import.meta.url));
+  const child=spawn(process.execPath,["--import","data:text/javascript,"+encodeURIComponent(loader),bridge,"run"]);
+  let stdout="",stderr="",sent=false;
+  child.stdout.on("data",b=>{
+    stdout+=b;
+    if(!sent&&stdout.includes('"text":"ready"')){
+      sent=true;
+      child.stdin.write(JSON.stringify({type:"steer",prompt:"must not execute"})+"\n"+JSON.stringify({type:"interrupt",scope:"execution"})+"\n");
+    }
+  });
+  child.stderr.on("data",b=>stderr+=b);
+  child.stdin.write(JSON.stringify({type:"start",cwd:process.cwd(),prompt:"fixture"})+"\n");
+  try{
+    const [code]=await once(child,"close");
+    assert.equal(code,0,stderr);
+    const kinds=stdout.trim().split("\n").map(JSON.parse).map(e=>e.kind);
+    assert.ok(kinds.includes("thread.execution.interrupted"),kinds.join(","));
+    assert.ok(!kinds.includes("turn.started")&&!kinds.includes("thread.execution.blocked"),kinds.join(","));
+  }finally{child.kill();}
+});

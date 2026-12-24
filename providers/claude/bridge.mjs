@@ -26,21 +26,23 @@ if (mode === "probe") {
   } finally {session.close();}
 } else if (mode === "run") {
   const lines=createInterface({input:process.stdin, crlfDelay:Infinity});
-  let q, initial, terminal, interrupted=false, open=true, lastIncomplete="", resultReported=false;
+  let q, initial, terminal, interrupted=false, executionStopped=false, inFlight=false, open=true, lastIncomplete="", resultReported=false;
   const pending=new Map(), tasks=new Map(), messages=[];
   let wake;
   async function* input(){
-    while(open||messages.length){
-      if(!messages.length){await new Promise(resolve=>wake=resolve);continue;}
+    while(open&&!executionStopped){
+      if(inFlight||!messages.length){await new Promise(resolve=>wake=resolve);continue;}
       const {text,continuation}=messages.shift();
+      inFlight=true;
       if(continuation) send("event",{kind:"turn.started",turn_id:randomUUID(),data:{}});
-      yield {type:"user",message:{role:"user",content:[{type:"text",text}]},parent_tool_use_id:null,session_id:""};
+      yield {type:"user",uuid:randomUUID(),message:{role:"user",content:[{type:"text",text}]},parent_tool_use_id:null,session_id:""};
     }
   }
-  const enqueue=(text,continuation=false)=>{messages.push({text,continuation});wake?.();wake=null;};
-  const stopInput=()=>{open=false;wake?.();wake=null;};
+  const signalInput=()=>{wake?.();wake=null;};
+  const enqueue=(text,continuation=false)=>{if(!open||executionStopped)return false;messages.push({text,continuation});signalInput();return true;};
+  const stopInput=()=>{open=false;messages.length=0;signalInput();};
   const maybeFinish=()=>{
-    if(!terminal || pending.size || (terminal.queued_turn_count ?? 0) > 0) return;
+    if(!terminal || pending.size || (!executionStopped&&(terminal.queued_turn_count ?? 0)>0)) return;
     const report = terminal.structured_output;
     const running = [...tasks.values()].some(x=>x==="running");
     if (running) {
@@ -51,9 +53,13 @@ if (mode === "probe") {
       return;
     }
     if (resultReported) { stopInput(); terminal=null; return; }
+    if (!executionStopped && messages.length){
+      terminal=null;interrupted=false;inFlight=false;signalInput();return;
+    }
     if (!interrupted && !terminal.is_error && report?.status==="incomplete" && report.summary!==lastIncomplete) {
       lastIncomplete=report.summary;
       terminal=null;
+      inFlight=false;
       enqueue("Continue the original task using existing work. Avoid duplicate side effects. Finish and verify the result or report a real blocker.",true);
       return;
     }
@@ -72,6 +78,7 @@ if (mode === "probe") {
       enqueue(x.prompt+"\nComplete the requested task, resolve routine decisions within scope, verify and report the actual result as structured status, summary, evidence and retained_background.");
       const options={cwd:x.cwd,settingSources:["user","project","local"],permissionMode:"default",outputFormat:{type:"json_schema",schema:outcomeSchema},
         canUseTool:async(name,toolInput,context)=>{
+          if(executionStopped)return {behavior:"deny",message:"Execution interrupted"};
           const id=randomUUID(),kind="approval";
           send("event",{kind:"thread.approval_required",data:{question:{id,kind,method:name,params:toolInput}}});
           const a=await new Promise(resolve=>{
@@ -115,9 +122,14 @@ if (mode === "probe") {
       finally{stopInput();q?.close();lines.close();}
     } else if(x.type==="answer"){
       const resolve=pending.get(x.id);if(resolve){pending.delete(x.id);resolve(x.answer);send("event",{kind:"thread.request_resolved",data:{question_id:x.id}});}
-    } else if(x.type==="steer"){enqueue(x.prompt);}
+    } else if(x.type==="steer"){if(!enqueue(x.prompt,true))send("event",{kind:"thread.control_failed",data:{reason:"Execution is no longer accepting input"}});}
     else if(x.type==="interrupt"){
       interrupted=true;
+      if(x.scope==="execution"){
+        executionStopped=true;
+        stopInput();
+        for(const [id,resolve] of pending){pending.delete(id);resolve(null);send("event",{kind:"thread.request_resolved",data:{question_id:id}});}
+      }
       try{
         await q?.interrupt();
         if(x.scope==="execution")for(const id of tasks.keys())await q?.stopTask(id);

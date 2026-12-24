@@ -29,6 +29,7 @@ func init() {
 	recovering := os.Getenv("STRANDOCK_FAKE_RECOVERY") == "1"
 	interruptError := os.Getenv("STRANDOCK_FAKE_INTERRUPT_ERROR")
 	followup := os.Getenv("STRANDOCK_FAKE_FOLLOWUP") == "1"
+	blockedGoal := os.Getenv("STRANDOCK_FAKE_GOAL_BLOCKED") == "1"
 	turnNo := 0
 	var cwd string
 	reply := func(id json.RawMessage, v any) { _ = enc.Encode(map[string]any{"id": id, "result": v}) }
@@ -103,7 +104,11 @@ func init() {
 				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": "turn-1", "status": "completed"}})
 			}
 		case "thread/goal/get":
-			reply(m.ID, map[string]any{"goal": nil})
+			if blockedGoal {
+				reply(m.ID, map[string]any{"goal": map[string]string{"status": "blocked"}})
+			} else {
+				reply(m.ID, map[string]any{"goal": nil})
+			}
 		case "turn/interrupt":
 			if interruptError != "" {
 				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32000, "message": "interrupt refused"}})
@@ -120,6 +125,12 @@ func init() {
 			bg++
 			if interruptError != "" {
 				reply(m.ID, map[string]any{"data": []any{}})
+			} else if blockedGoal {
+				if bg == 1 {
+					reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "background", "processId": "p"}}})
+				} else {
+					reply(m.ID, map[string]any{"data": []any{}})
+				}
 			} else if followup {
 				if bg == 1 {
 					reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "background", "processId": "p"}}})
@@ -396,5 +407,76 @@ func TestInterruptFailureRequiresTerminalConfirmation(t *testing.T) {
 				t.Fatalf("interrupt error=%v wantErr=%v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestBlockedGoalKeepsBackgroundSupervised(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_GOAL_BLOCKED", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	events := make(chan string, 100)
+	done := make(chan error, 1)
+	dir := t.TempDir()
+	go func() {
+		done <- s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "fixture", Dir: dir}, func(k, _ string, v any) error {
+			if k == "thread.approval_required" {
+				q := v.(map[string]any)["question"].(protocol.Question)
+				events <- "question:" + q.ID
+			} else {
+				events <- k
+			}
+			return nil
+		})
+	}()
+	var active, blocked, finished bool
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			for len(events) > 0 {
+				if <-events == "thread.background_finished" {
+					finished = true
+				}
+			}
+			if !active || !blocked || !finished {
+				t.Fatalf("supervision state active=%v blocked=%v finished=%v", active, blocked, finished)
+			}
+			return
+		case k := <-events:
+			if strings.HasPrefix(k, "question:") {
+				if err = s.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{QuestionID: strings.TrimPrefix(k, "question:"), Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if k == "thread.background_active" {
+				active = true
+			}
+			if k == "thread.execution.blocked" {
+				if !active {
+					t.Fatal("blocked result before background state")
+				}
+				blocked = true
+			}
+			if k == "thread.background_finished" {
+				finished = true
+			}
+			if k == "thread.execution.completed" {
+				t.Fatal("blocked goal completed")
+			}
+		}
 	}
 }
