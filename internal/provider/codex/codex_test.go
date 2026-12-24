@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +24,8 @@ func init() {
 	enc := json.NewEncoder(os.Stdout)
 	scan := bufio.NewScanner(os.Stdin)
 	bg := 0
+	terminated := false
+	cancelling := os.Getenv("STRANDOCK_FAKE_CANCEL") == "1"
 	var cwd string
 	reply := func(id json.RawMessage, v any) { _ = enc.Encode(map[string]any{"id": id, "result": v}) }
 	event := func(k string, v any) { _ = enc.Encode(map[string]any{"method": k, "params": v}) }
@@ -62,16 +65,32 @@ func init() {
 			if string(m.ID) == "77" && len(m.Result) > 0 {
 				event("serverRequest/resolved", map[string]any{"threadId": "native", "requestId": 77})
 				event("item/completed", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"result","evidence":"fixture check","retained_background":false}`}})
+				if !cancelling {
+					event("item/completed", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]string{"id": "background", "type": "commandExecution", "status": "completed"}})
+				}
 				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": "turn-1", "status": "completed"}})
 			}
 		case "thread/goal/get":
 			reply(m.ID, map[string]any{"goal": nil})
+		case "turn/interrupt", "thread/goal/clear":
+			reply(m.ID, map[string]any{})
+		case "thread/backgroundTerminals/terminate":
+			terminated = true
+			event("item/completed", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]string{"id": "background", "type": "commandExecution", "status": "completed"}})
+			reply(m.ID, map[string]bool{"terminated": true})
 		case "thread/backgroundTerminals/list":
 			bg++
-			if bg == 1 {
-				reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "background", "processId": "p"}}})
+			if cancelling {
+				if terminated {
+					reply(m.ID, map[string]any{"data": []any{}})
+				} else {
+					reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "background", "processId": "p"}}})
+				}
+			} else if bg == 1 {
+				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32000, "message": "temporary initial status failure"}})
 			} else if bg == 2 {
-				// Native item completes, but a failed status call cannot prove the background ended.
+				reply(m.ID, map[string]any{"data": []map[string]string{{"itemId": "background", "processId": "p"}}})
+			} else if bg == 3 {
 				event("item/completed", map[string]any{"threadId": "native", "turnId": "turn-1", "item": map[string]string{"id": "background", "type": "commandExecution", "status": "completed"}})
 				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32000, "message": "temporary status failure"}})
 			} else {
@@ -148,6 +167,69 @@ func TestAppServerQuestionAndLateBackgroundCompletion(t *testing.T) {
 				}
 			default:
 				fmt.Fprintln(os.Stderr, "fixture event", kind)
+			}
+		}
+	}
+}
+
+func TestInterruptAfterTurnCompletion(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_CANCEL", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	eng := Engine{Binary: exe, Model: "example", Effort: "medium"}
+	s, err := eng.Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	events := make(chan string, 100)
+	done := make(chan error, 1)
+	dir := t.TempDir()
+	go func() {
+		done <- s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "test", Dir: dir}, func(kind, turn string, data any) error {
+			if kind == "thread.input_required" {
+				q := data.(map[string]any)["question"].(protocol.Question)
+				events <- "question:" + q.ID
+			} else {
+				events <- kind
+			}
+			return nil
+		})
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case kind := <-events:
+				if kind == "thread.execution.interrupted" {
+					return
+				}
+			default:
+			}
+			t.Fatal("execution ended without interruption event")
+		case kind := <-events:
+			switch {
+			case strings.HasPrefix(kind, "question:"):
+				err = s.Control(ctx, protocol.Command{Kind: "answer", Control: protocol.Control{QuestionID: strings.TrimPrefix(kind, "question:"), Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}})
+			case kind == "thread.background_active":
+				err = s.Control(ctx, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution"}})
+			case kind == "thread.execution.completed":
+				t.Fatal("interrupted execution reported completed")
+			case kind == "thread.execution.interrupted":
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 		}
 	}

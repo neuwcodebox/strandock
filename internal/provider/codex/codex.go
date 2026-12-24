@@ -111,9 +111,11 @@ type session struct {
 	rpc              *rpc
 	engine           Engine
 	mu               sync.Mutex
+	launchMu         sync.Mutex
 	nativeID, turnID string
 	requests         map[string]provider.NativeRequest
 	ownedItems       map[string]bool
+	cancelled        bool
 }
 
 func (s *session) Close() error { return s.rpc.close() }
@@ -122,7 +124,9 @@ func (s *session) native() (string, string) {
 	defer s.mu.Unlock()
 	return s.nativeID, s.turnID
 }
-func (s *session) setTurn(id string) { s.mu.Lock(); s.turnID = id; s.mu.Unlock() }
+func (s *session) setTurn(id string)  { s.mu.Lock(); s.turnID = id; s.mu.Unlock() }
+func (s *session) wasCancelled() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.cancelled }
+func (s *session) cancelExecution()   { s.mu.Lock(); s.cancelled = true; s.mu.Unlock() }
 
 type rawThread struct {
 	Thread struct {
@@ -214,24 +218,34 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
+	s.launchMu.Lock()
+	if s.wasCancelled() {
+		s.launchMu.Unlock()
+		return emit("thread.execution.interrupted", "", map[string]string{"reason": "execution interrupted before turn start"})
+	}
 	call, cancel := context.WithTimeout(ctx, 60*time.Second)
 	err = s.rpc.call(call, "turn/start", turnParams, &tr)
 	cancel()
+	if err == nil && tr.Turn.ID != "" {
+		s.setTurn(tr.Turn.ID)
+	}
+	s.launchMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("start turn (execution may be uncertain): %w", err)
 	}
 	if tr.Turn.ID == "" {
 		return errors.New("missing turn ID")
 	}
-	s.setTurn(tr.Turn.ID)
 	if err = emit("turn.started", tr.Turn.ID, map[string]string{"native_id": th.Thread.ID}); err != nil {
 		return err
 	}
-	if r.Thread.Persistent && len([]rune(r.Prompt)) <= 4000 {
+	s.launchMu.Lock()
+	if !s.wasCancelled() && r.Thread.Persistent && len([]rune(r.Prompt)) <= 4000 {
 		gctx, gcancel := context.WithTimeout(ctx, 10*time.Second)
 		_ = s.rpc.call(gctx, "thread/goal/set", map[string]any{"threadId": th.Thread.ID, "objective": r.Prompt, "status": "active", "origin": "automatic"}, nil)
 		gcancel()
 	}
+	s.launchMu.Unlock()
 	return s.observe(ctx, th.Thread.ID, emit)
 }
 
@@ -279,6 +293,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 	outstanding := map[string]bool{}
 	children := map[string]bool{}
 	backgroundReported, finishedReported := false, false
+	nativeBackgroundObserved := false
 	var retryAt time.Time
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
@@ -397,10 +412,10 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				}
 			}
 			cancel()
-			if terminal != "interrupted" && goal == "active" {
+			if !s.wasCancelled() && terminal != "interrupted" && goal == "active" {
 				continue
 			}
-			if goal == "usageLimited" {
+			if !s.wasCancelled() && goal == "usageLimited" {
 				if retryAt.IsZero() {
 					var limits struct {
 						RateLimits struct {
@@ -433,7 +448,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					}
 				}
 			}
-			if goal == "usageLimited" || goal == "budgetLimited" || goal == "paused" || goal == "blocked" {
+			if !s.wasCancelled() && (goal == "usageLimited" || goal == "budgetLimited" || goal == "paused" || goal == "blocked") {
 				return emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": bounded(result)})
 			}
 			for id := range children {
@@ -462,9 +477,23 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			cancel()
 			var report completionReport
 			structured := json.Unmarshal([]byte(result), &report) == nil && report.Status != ""
-			if backgroundReported && be != nil {
-				// A previously observed background job cannot be declared stopped merely because polling failed.
-				continue
+			if be == nil && len(bg.Data) > 0 {
+				nativeBackgroundObserved = true
+			}
+			if be != nil {
+				var rpcErr *rpcError
+				unsupported := errors.As(be, &rpcErr) && rpcErr.Code == -32601
+				// A transient failure, even the first, is not evidence that nothing is running.
+				// Older providers lacking this method can use item/child lifecycle only for non-retained work.
+				if !unsupported || nativeBackgroundObserved || report.RetainedBackground {
+					if !backgroundReported {
+						if err := emit("thread.background_active", active, map[string]any{"background_active": true, "reason": "background status temporarily unknown"}); err != nil {
+							return err
+						}
+						backgroundReported = true
+					}
+					continue
+				}
 			}
 			running := len(outstanding) > 0 || len(children) > 0 || be == nil && len(bg.Data) > 0
 			if running {
@@ -475,7 +504,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					backgroundReported = true
 				}
 				// Intentionally retained services stay supervised, with a distinct execution result.
-				if !finishedReported && structured && report.Status == "completed" && report.RetainedBackground && report.Evidence != "" && be == nil && len(bg.Data) > 0 && len(children) == 0 {
+				if !s.wasCancelled() && !finishedReported && structured && report.Status == "completed" && report.RetainedBackground && report.Evidence != "" && be == nil && len(bg.Data) > 0 && len(children) == 0 {
 					if err := emit("thread.execution.completed", active, map[string]string{"result": bounded(report.Summary + "\nVerification: " + report.Evidence)}); err != nil {
 						return err
 					}
@@ -491,7 +520,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			if finishedReported {
 				return nil
 			}
-			if terminal == "interrupted" {
+			if terminal == "interrupted" || s.wasCancelled() {
 				return emit("thread.execution.interrupted", active, map[string]string{"result": bounded(result)})
 			}
 			if terminal != "completed" {
@@ -511,13 +540,24 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 					} `json:"turn"`
 				}
 				msg := "Continue the original request, using existing work and avoiding duplicate side effects. Finish remaining work or report a real blocker. Return the same result schema."
+				s.launchMu.Lock()
+				if s.wasCancelled() {
+					s.launchMu.Unlock()
+					return emit("thread.execution.interrupted", active, map[string]string{"reason": "execution interrupted before continuation"})
+				}
 				qctx, cancel = context.WithTimeout(ctx, 60*time.Second)
 				err := s.rpc.call(qctx, "turn/start", map[string]any{"threadId": thread, "input": []map[string]string{{"type": "text", "text": msg}}, "outputSchema": completionSchema()}, &next)
 				cancel()
+				if err == nil && next.Turn.ID != "" {
+					s.setTurn(next.Turn.ID)
+				}
+				s.launchMu.Unlock()
 				if err != nil {
 					return fmt.Errorf("continuation failed: %w", err)
 				}
-				s.setTurn(next.Turn.ID)
+				if next.Turn.ID == "" {
+					return errors.New("provider omitted continuation turn ID")
+				}
 				terminal = ""
 				result = ""
 				continue
@@ -584,11 +624,19 @@ func (s *session) handleNativeRequest(m message, n notice, emit provider.Emit) e
 	return emit(event, active, map[string]any{"question": protocol.Question{ID: id, TurnID: active, Kind: kind, Method: m.Method, Params: m.Params}})
 }
 func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
+	x := cmd.Control
+	if cmd.Kind == "interrupt" && x.Scope == "execution" {
+		s.launchMu.Lock()
+		s.cancelExecution()
+		s.launchMu.Unlock()
+	}
 	native, turn := s.native()
 	if native == "" {
+		if cmd.Kind == "interrupt" && x.Scope == "execution" {
+			return nil
+		}
 		return errors.New("native thread is not ready")
 	}
-	x := cmd.Control
 	switch cmd.Kind {
 	case "steer":
 		if turn == "" || x.TurnID != turn {
@@ -599,6 +647,7 @@ func (s *session) Control(ctx context.Context, cmd protocol.Command) error {
 		if x.TurnID != "" && x.TurnID != turn {
 			return errors.New("turn changed")
 		}
+
 		if turn != "" {
 			if e := s.rpc.call(ctx, "turn/interrupt", map[string]string{"threadId": native, "turnId": turn}, nil); e != nil && x.Scope != "execution" {
 				return e
