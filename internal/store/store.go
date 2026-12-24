@@ -4,23 +4,37 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/neuwcodebox/strandock/internal/protocol"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 var ErrNotFound = errors.New("not found")
+
+// SQLite's built-in lower() folds ASCII only. Keep the existing Unicode
+// case-insensitive search behavior without decoding every Thread in Go.
+var searchFunctionErr = sqlite.RegisterDeterministicScalarFunction("strandock_lower", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+	if s, ok := args[0].(string); ok {
+		return strings.ToLower(s), nil
+	}
+	return nil, nil
+})
 
 type DB struct{ db *sql.DB }
 type Tx struct{ tx *sql.Tx }
 
 func Open(path string) (*DB, error) {
+	if searchFunctionErr != nil {
+		return nil, searchFunctionErr
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
@@ -35,6 +49,8 @@ func Open(path string) (*DB, error) {
  CREATE INDEX IF NOT EXISTS command_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.thread.worker_id'));
  CREATE INDEX IF NOT EXISTS materialized_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.worker_id'));
  CREATE INDEX IF NOT EXISTS delivery_worker ON objects(kind,json_extract(CAST(data AS TEXT),'$.event.worker_id'));
+ CREATE INDEX IF NOT EXISTS delivery_execution ON objects(kind,json_extract(CAST(data AS TEXT),'$.event.execution_id'),id);
+ CREATE INDEX IF NOT EXISTS delivery_due ON objects(kind,json_extract(CAST(data AS TEXT),'$.delivered'),julianday(json_extract(CAST(data AS TEXT),'$.next')));
  CREATE INDEX IF NOT EXISTS owned_object ON objects(kind,json_extract(CAST(data AS TEXT),'$.WorkerID'),json_extract(CAST(data AS TEXT),'$.Kind'));
  CREATE INDEX IF NOT EXISTS local_command_thread ON objects(kind,json_extract(CAST(data AS TEXT),'$.Command.thread.id'),json_extract(CAST(data AS TEXT),'$.State'));
  CREATE INDEX IF NOT EXISTS local_command_state ON objects(kind,json_extract(CAST(data AS TEXT),'$.State'));
@@ -89,6 +105,56 @@ func List[T any](t *Tx, kind string) ([]T, error) {
 	defer rows.Close()
 	return collect[T](rows)
 }
+
+// ThreadPage filters and limits results before materializing JSON payloads.
+func (t *Tx) ThreadPage(worker, status, query, after string, limit int) ([]protocol.Thread, error) {
+	where := "SELECT data FROM objects WHERE kind='threads' AND id>?"
+	args := []any{after}
+	if worker != "" {
+		where += " AND json_extract(CAST(data AS TEXT),'$.worker_id')=?"
+		args = append(args, worker)
+	}
+	if status != "" {
+		where += " AND json_extract(CAST(data AS TEXT),'$.state')=?"
+		args = append(args, status)
+	}
+	if query != "" {
+		where += " AND instr(strandock_lower(json_extract(CAST(data AS TEXT),'$.title')),?)>0"
+		args = append(args, query)
+	}
+	args = append(args, limit)
+	rows, err := t.tx.Query(where+" ORDER BY id LIMIT ?", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collect[protocol.Thread](rows)
+}
+
+// DeliverySummaries projects out the potentially large webhook event payload.
+func DeliverySummaries[T any](t *Tx, execution, after string, limit int) ([]T, error) {
+	rows, err := t.tx.Query(`SELECT json_remove(CAST(data AS TEXT),'$.event') FROM objects
+	 WHERE kind='outbox' AND json_extract(CAST(data AS TEXT),'$.event.execution_id')=? AND id>? ORDER BY id LIMIT ?`, execution, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collect[T](rows)
+}
+
+// DueDeliveries reads only the next bounded notification batch.
+func DueDeliveries[T any](t *Tx, now time.Time, limit int) ([]T, error) {
+	rows, err := t.tx.Query(`SELECT data FROM objects
+	 WHERE kind='outbox' AND json_extract(CAST(data AS TEXT),'$.delivered')=0
+	 AND julianday(json_extract(CAST(data AS TEXT),'$.next'))<=julianday(?)
+	 ORDER BY julianday(json_extract(CAST(data AS TEXT),'$.next')),id LIMIT ?`, now.UTC().Format(time.RFC3339Nano), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collect[T](rows)
+}
+
 func collect[T any](rows *sql.Rows) ([]T, error) {
 	out := make([]T, 0)
 	for rows.Next() {

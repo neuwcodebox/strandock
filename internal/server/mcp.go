@@ -13,10 +13,11 @@ import (
 
 type empty struct{}
 type readArgs struct {
-	ThreadID    string `json:"thread_id"`
-	ExecutionID string `json:"execution_id,omitempty"`
-	After       int64  `json:"after,omitempty"`
-	Limit       int    `json:"limit,omitempty"`
+	ThreadID      string `json:"thread_id"`
+	ExecutionID   string `json:"execution_id,omitempty"`
+	After         int64  `json:"after,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+	DeliveryAfter string `json:"delivery_after,omitempty"`
 }
 type draftArgs struct {
 	Start  *protocol.Start   `json:"start,omitempty"`
@@ -51,7 +52,7 @@ func (h *HTTP) mcp(draftOnly bool) http.Handler {
 	tool(s, "list_workers", "List registered workers and available providers, models and effort", func(ctx context.Context, _ empty) ([]protocol.Worker, error) { return h.core.workers(ctx) })
 	tool(s, "list_threads", "List threads and execution status", h.core.threads)
 	tool(s, "read_thread", "Get thread, execution outcome, pending requests and paginated events", func(ctx context.Context, in readArgs) (ThreadView, error) {
-		v, e := h.core.read(ctx, in.ThreadID, in.ExecutionID, in.After, in.Limit)
+		v, e := h.core.readWithDeliveries(ctx, in.ThreadID, in.ExecutionID, in.After, in.Limit, in.DeliveryAfter)
 		h.prepareThreadView(&v, draftOnly)
 		return v, e
 	})

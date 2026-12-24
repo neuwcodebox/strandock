@@ -112,18 +112,14 @@ func (c *Core) Deliver(ctx context.Context) {
 }
 func (c *Core) deliverBatch(ctx context.Context, client *http.Client) {
 	var items []Delivery
-	if c.db.Update(ctx, func(t *store.Tx) error { var e error; items, e = store.List[Delivery](t, "outbox"); return e }) != nil {
+	if c.db.Update(ctx, func(t *store.Tx) error {
+		var e error
+		items, e = store.DueDeliveries[Delivery](t, c.now(), 10)
+		return e
+	}) != nil {
 		return
 	}
-	count := 0
 	for _, item := range items {
-		if item.Delivered || c.now().Before(item.Next) {
-			continue
-		}
-		if count >= 10 {
-			return
-		}
-		count++
 		var hook Hook
 		err := c.db.Update(ctx, func(t *store.Tx) error { return t.Get("hooks", item.HookID, &hook) })
 		if err == nil {

@@ -64,6 +64,7 @@ type ThreadView struct {
 	Events                   []protocol.Event    `json:"events"`
 	NextCursor               int64               `json:"next_cursor"`
 	Deliveries               []DeliveryStatus    `json:"notification_deliveries,omitempty"`
+	DeliveryNextCursor       string              `json:"notification_next_cursor,omitempty"`
 	ProgressHistoryTruncated bool                `json:"progress_history_truncated,omitempty"`
 }
 type StartResult struct {
@@ -546,7 +547,13 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 	})
 }
 func (c *Core) read(ctx context.Context, id, execution string, after int64, limit int) (ThreadView, error) {
+	return c.readWithDeliveries(ctx, id, execution, after, limit, "")
+}
+func (c *Core) readWithDeliveries(ctx context.Context, id, execution string, after int64, limit int, deliveryAfter string) (ThreadView, error) {
 	var view ThreadView
+	if len(deliveryAfter) > 128 || len(id) > 128 || len(execution) > 128 {
+		return view, problem("invalid", "thread read filter exceeds size limit")
+	}
 	err := c.db.Update(ctx, func(t *store.Tx) error {
 		if e := t.Get("threads", id, &view.Thread); e != nil {
 			return problem("not_found", "thread not found")
@@ -564,15 +571,16 @@ func (c *Core) read(ctx context.Context, id, execution string, after int64, limi
 		if t.Get("workers", view.Thread.WorkerID, &w) == nil {
 			view.ProgressHistoryTruncated = w.Info.ProgressHistoryTruncated
 		}
-		deliveries, e := store.List[Delivery](t, "outbox")
+		const deliveryLimit = 200
+		deliveries, e := store.DeliverySummaries[DeliveryStatus](t, exID, deliveryAfter, deliveryLimit+1)
 		if e != nil {
 			return e
 		}
-		for _, delivery := range deliveries {
-			if delivery.Event.ExecutionID == exID {
-				view.Deliveries = append(view.Deliveries, DeliveryStatus{ID: delivery.ID, HookID: delivery.HookID, Attempts: delivery.Attempts, Next: delivery.Next, Delivered: delivery.Delivered, Error: delivery.Error})
-			}
+		if len(deliveries) > deliveryLimit {
+			view.DeliveryNextCursor = deliveries[deliveryLimit-1].ID
+			deliveries = deliveries[:deliveryLimit]
 		}
+		view.Deliveries = deliveries
 		events, e := t.ExecutionEvents(id, execution, after, limit)
 		if e != nil {
 			return e
@@ -588,25 +596,24 @@ func (c *Core) read(ctx context.Context, id, execution string, after int64, limi
 }
 func (c *Core) threads(ctx context.Context, x ListFilter) (ListResult, error) {
 	out := ListResult{Threads: []protocol.Thread{}}
+	// Shared validation covers both the HTTP and MCP entry points.
+	if len(x.WorkerID) > 128 || len(x.Status) > 32 || len(x.After) > 128 || len(x.Query) > 512 {
+		return out, problem("invalid", "thread filter exceeds size limit")
+	}
 	if x.Limit < 1 || x.Limit > 200 {
 		x.Limit = 50
 	}
+	query := strings.ToLower(x.Query)
 	err := c.db.Update(ctx, func(t *store.Tx) error {
-		ts, e := store.List[protocol.Thread](t, "threads")
-		if e != nil {
-			return e
+		threads, err := t.ThreadPage(x.WorkerID, x.Status, query, x.After, x.Limit+1)
+		if err != nil {
+			return err
 		}
-		sort.Slice(ts, func(i, j int) bool { return ts[i].ID < ts[j].ID })
-		for _, th := range ts {
-			if th.ID <= x.After || x.WorkerID != "" && x.WorkerID != th.WorkerID || x.Status != "" && x.Status != th.State || x.Query != "" && !strings.Contains(strings.ToLower(th.Title), strings.ToLower(x.Query)) {
-				continue
-			}
-			if len(out.Threads) == x.Limit {
-				out.NextCursor = out.Threads[len(out.Threads)-1].ID
-				break
-			}
-			out.Threads = append(out.Threads, th)
+		if len(threads) > x.Limit {
+			out.NextCursor = threads[x.Limit-1].ID
+			threads = threads[:x.Limit]
 		}
+		out.Threads = threads
 		return nil
 	})
 	return out, err

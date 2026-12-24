@@ -72,6 +72,13 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("GET /requests/{thread}/{question}", h.requestPage)
 	mux.HandleFunc("POST /requests/{thread}/{question}", h.requestSubmit)
 	mux.Handle("/mcp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			if r.ContentLength > protocol.MaxMessage {
+				jsonOut(w, http.StatusRequestEntityTooLarge, Problem{"invalid", "MCP request exceeds size limit"})
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, protocol.MaxMessage)
+		}
 		switch h.role(r) {
 		case "admin", "client":
 			direct.ServeHTTP(w, r)
@@ -216,6 +223,7 @@ func (h *HTTP) workers(w http.ResponseWriter, r *http.Request) {
 func (h *HTTP) threads(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	x := ListFilter{WorkerID: q.Get("worker_id"), Status: q.Get("status"), Query: q.Get("query"), After: q.Get("after")}
+	fmt.Sscan(q.Get("limit"), &x.Limit)
 	v, e := h.core.threads(r.Context(), x)
 	reply(w, v, e)
 }
@@ -233,7 +241,7 @@ func (h *HTTP) read(w http.ResponseWriter, r *http.Request) {
 	var limit int
 	fmt.Sscan(q.Get("after"), &after)
 	fmt.Sscan(q.Get("limit"), &limit)
-	v, e := h.core.read(r.Context(), r.PathValue("id"), q.Get("execution_id"), after, limit)
+	v, e := h.core.readWithDeliveries(r.Context(), r.PathValue("id"), q.Get("execution_id"), after, limit, q.Get("delivery_after"))
 	h.prepareThreadView(&v, h.role(r) == "draft")
 	reply(w, v, e)
 }

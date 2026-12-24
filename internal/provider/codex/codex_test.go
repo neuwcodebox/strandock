@@ -55,6 +55,7 @@ func init() {
 	childCancel := os.Getenv("STRANDOCK_FAKE_CHILD_CANCEL") == "1"
 	childTerminated := false
 	lateFailure := os.Getenv("STRANDOCK_FAKE_LATE_FAILURE") == "1"
+	childFailure := os.Getenv("STRANDOCK_FAKE_CHILD_FAILURE") == "1"
 	turnNo := 0
 	var cwd string
 	reply := func(id json.RawMessage, v any) { _ = enc.Encode(map[string]any{"id": id, "result": v}) }
@@ -90,7 +91,18 @@ func init() {
 			}
 			reply(m.ID, map[string]any{"thread": map[string]string{"id": "native"}, "model": "example", "reasoningEffort": "medium"})
 		case "thread/read":
-			if interruptError != "" {
+			if childFailure {
+				var params struct {
+					ThreadID     string `json:"threadId"`
+					IncludeTurns bool   `json:"includeTurns"`
+				}
+				_ = json.Unmarshal(m.Params, &params)
+				if strings.HasPrefix(params.ThreadID, "child-") && params.IncludeTurns {
+					reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "idle"}, "turns": []map[string]string{{"id": params.ThreadID + "-turn", "status": "failed"}}}})
+				} else {
+					reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "idle"}}})
+				}
+			} else if interruptError != "" {
 				status := "inProgress"
 				if interruptError == "completed" {
 					status = "completed"
@@ -104,6 +116,26 @@ func init() {
 			}
 		case "turn/start":
 			turnNo++
+			if childFailure {
+				id := fmt.Sprintf("turn-%d", turnNo)
+				child := fmt.Sprintf("child-%d", turnNo)
+				if turnNo > 1 && !strings.Contains(string(m.Params), "child-1") {
+					_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "missing child reconciliation context"}})
+					continue
+				}
+				reply(m.ID, map[string]any{"turn": map[string]string{"id": id, "status": "inProgress"}})
+				event("turn/started", map[string]any{"threadId": "native", "turn": map[string]string{"id": id}})
+				event("item/started", map[string]any{"threadId": "native", "turnId": id, "item": map[string]any{"id": "spawn-" + id, "type": "collabAgentToolCall", "agentsStates": map[string]any{child: map[string]string{"status": "running"}}}})
+				event("item/completed", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": "spawn-" + id, "type": "collabAgentToolCall", "status": "completed"}})
+				event("item/completed", map[string]any{"threadId": "native", "turnId": id, "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"premature parent success","evidence":"fixture","retained_background":false}`}})
+				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": id, "status": "completed"}})
+				// The first failure comes from the live notification. The
+				// second is recoverable only by querying the child transcript.
+				if turnNo == 1 {
+					event("turn/completed", map[string]any{"threadId": child, "turn": map[string]string{"id": child + "-turn", "status": "failed"}})
+				}
+				continue
+			}
 			if lateFailure {
 				bg = 0
 				id := fmt.Sprintf("turn-%d", turnNo)
@@ -200,7 +232,9 @@ func init() {
 			reply(m.ID, map[string]bool{"terminated": true})
 		case "thread/backgroundTerminals/list":
 			bg++
-			if lateFailure {
+			if childFailure {
+				reply(m.ID, map[string]any{"data": []any{}})
+			} else if lateFailure {
 				if bg == 1 {
 					event("item/completed", map[string]any{"threadId": "native", "turnId": fmt.Sprintf("turn-%d", turnNo), "item": map[string]any{"id": fmt.Sprintf("build-%d", turnNo), "type": "commandExecution", "status": "failed", "exitCode": 1}})
 				}
@@ -716,5 +750,44 @@ func TestLateCommandFailureRequiresReconciliation(t *testing.T) {
 	}
 	if !failed || turns != 2 {
 		t.Fatalf("reconciliation failed: turns=%d failed=%v", turns, failed)
+	}
+}
+
+func TestLateChildTurnFailuresRequireReconciliation(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_CHILD_FAILURE", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	turns := 0
+	failed := false
+	err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "fixture", Dir: t.TempDir()}, func(k, _ string, v any) error {
+		if k == "turn.started" {
+			turns++
+		}
+		if k == "thread.execution.completed" {
+			return fmt.Errorf("failed child reported as parent success")
+		}
+		if k == "thread.execution.failed" {
+			failed = true
+			if !strings.Contains(v.(map[string]string)["reason"], "child-2") {
+				return fmt.Errorf("missing child failure details: %v", v)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !failed || turns != 2 {
+		t.Fatalf("child reconciliation: turns=%d failed=%v", turns, failed)
 	}
 }

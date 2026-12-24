@@ -193,6 +193,14 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	if !found {
 		t.Fatal("missing start tool")
 	}
+	if status := call(t, ctx, srv.URL, draftToken, "GET", "/v1/threads?query="+strings.Repeat("x", 513), nil, nil); status != 400 {
+		t.Fatalf("oversized HTTP thread search accepted: %d", status)
+	}
+	largeSearch, e := sess.CallTool(ctx, &mcp.CallToolParams{Name: "list_threads", Arguments: map[string]any{"query": strings.Repeat("x", 513)}})
+	if e == nil && !largeSearch.IsError {
+		t.Fatal("oversized MCP thread search accepted")
+	}
+
 	arg := map[string]any{"worker_id": cfg.ID, "provider": "codex", "prompt": "question please", "request_id": "first", "files": []protocol.FileInput{{Path: "input.txt", Data: []byte("fixture input")}}}
 	result, e := sess.CallTool(ctx, &mcp.CallToolParams{Name: "start_thread", Arguments: arg})
 	if e != nil || result.IsError {

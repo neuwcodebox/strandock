@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -314,6 +315,84 @@ func TestWorkerStatusLimitsProtectPriorHeartbeatAndOtherWorkers(t *testing.T) {
 	}
 	// Rejected invalid reports must not update the previous worker's rate window.
 	if err := poll(first, valid); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestThreadSearchFiltersAndPagesBeforeMaterializing(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	threads := []protocol.Thread{
+		{ID: "1", WorkerID: "worker", State: "completed", Title: "ÉTÉ 한국 1"},
+		{ID: "2", WorkerID: "other", State: "completed", Title: "ÉTÉ 한국 2"},
+		{ID: "3", WorkerID: "worker", State: "running", Title: "ÉTÉ 한국 3"},
+		{ID: "4", WorkerID: "worker", State: "completed", Title: "ÉTÉ 한국 4"},
+		{ID: "5", WorkerID: "worker", State: "completed", Title: "unrelated"},
+	}
+	if err := c.db.Update(ctx, func(tx *store.Tx) error {
+		for _, th := range threads {
+			if err := tx.Put("threads", th.ID, th); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	filter := ListFilter{WorkerID: "worker", Status: "completed", Query: "été 한국", Limit: 1}
+	first, err := c.threads(ctx, filter)
+	if err != nil || len(first.Threads) != 1 || first.Threads[0].ID != "1" || first.NextCursor != "1" {
+		t.Fatalf("first page: %+v %v", first, err)
+	}
+	filter.After = first.NextCursor
+	last, err := c.threads(ctx, filter)
+	if err != nil || len(last.Threads) != 1 || last.Threads[0].ID != "4" || last.NextCursor != "" {
+		t.Fatalf("last page: %+v %v", last, err)
+	}
+	for _, filter := range []ListFilter{{Query: strings.Repeat("x", 513)}, {WorkerID: strings.Repeat("x", 129)}, {Status: strings.Repeat("x", 33)}, {After: strings.Repeat("x", 129)}} {
+		_, err := c.threads(ctx, filter)
+		errorCode(t, err, "invalid")
+	}
+}
+
+func TestThreadDeliverySummariesUseBoundedPages(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	if err := c.db.Update(ctx, func(tx *store.Tx) error {
+		if err := tx.Put("threads", "thread", protocol.Thread{ID: "thread", ExecutionID: "exec", State: "completed"}); err != nil {
+			return err
+		}
+		if err := tx.Put("executions", "exec", protocol.Execution{ID: "exec", ThreadID: "thread", State: "completed"}); err != nil {
+			return err
+		}
+		for i := 0; i < 202; i++ {
+			id := fmt.Sprintf("delivery-%03d", i)
+			ev := protocol.NewEvent("worker", "thread", "exec", "turn", "thread.execution.completed", map[string]string{"result": strings.Repeat("x", 1024)})
+			if err := tx.Put("outbox", id, Delivery{ID: id, HookID: "default", Event: ev, Next: now, Delivered: i < 201}); err != nil {
+				return err
+			}
+		}
+		return tx.Put("outbox", "unrelated", Delivery{ID: "unrelated", Event: protocol.NewEvent("worker", "other", "other", "turn", "thread.execution.completed", nil), Next: now.Add(time.Hour)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := c.read(ctx, "thread", "exec", 0, 1)
+	if err != nil || len(view.Deliveries) != 200 || view.DeliveryNextCursor != "delivery-199" {
+		t.Fatalf("first delivery page: %d %q %v", len(view.Deliveries), view.DeliveryNextCursor, err)
+	}
+	last, err := c.readWithDeliveries(ctx, "thread", "exec", 0, 1, view.DeliveryNextCursor)
+	if err != nil || len(last.Deliveries) != 2 || last.DeliveryNextCursor != "" || last.Deliveries[1].ID != "delivery-201" {
+		t.Fatalf("last delivery page: %+v %v", last.Deliveries, err)
+	}
+	if err := c.db.Update(ctx, func(tx *store.Tx) error {
+		due, err := store.DueDeliveries[Delivery](tx, now, 10)
+		if err != nil {
+			return err
+		}
+		if len(due) != 1 || due[0].ID != "delivery-201" {
+			t.Fatalf("unexpected due batch: %+v", due)
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 }

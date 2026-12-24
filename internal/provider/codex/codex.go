@@ -439,6 +439,34 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 		}
 	}
 	backgroundReported, finishedReported := false, false
+	seenChildTurns := map[string]bool{}
+	recordLateFailure := func(reason string) error {
+		if reason == "" || (result == "" && terminal == "") || s.wasCancelled() {
+			return nil
+		}
+		if finishedReported {
+			_, active := s.native()
+			return emit("thread.background_failed", active, map[string]string{"reason": reason})
+		}
+		if len(failures) < 16 {
+			failures = append(failures, reason)
+		}
+		return nil
+	}
+	recordChildTurn := func(child, turn, status string) error {
+		if turn == "" || status != "completed" && status != "failed" && status != "interrupted" {
+			return nil
+		}
+		key := child + "\x00" + turn
+		if seenChildTurns[key] {
+			return nil
+		}
+		seenChildTurns[key] = true
+		if status == "failed" || status == "interrupted" {
+			return recordLateFailure(bounded(fmt.Sprintf("background child %s turn %s ended with status %s", child, turn, status)))
+		}
+		return nil
+	}
 	nativeBackgroundObserved := false
 	var retryAt time.Time
 	tick := time.NewTicker(2 * time.Second)
@@ -462,19 +490,17 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			if n.ThreadID != "" && n.ThreadID != thread && !s.knownChild(n.ThreadID) {
 				continue
 			}
-			if m.Method == "item/completed" && (result != "" || terminal != "") && !s.wasCancelled() {
-				if reason := lateCommandFailure(n.Item.ID, n.Item.Type, n.Item.Status, n.Item.ExitCode); reason != "" {
-					_, active := s.native()
-					if finishedReported {
-						if err := emit("thread.background_failed", active, map[string]string{"reason": reason}); err != nil {
-							return err
-						}
-					} else if len(failures) < 16 {
-						failures = append(failures, reason)
-					}
+			if m.Method == "item/completed" {
+				if err := recordLateFailure(lateCommandFailure(n.Item.ID, n.Item.Type, n.Item.Status, n.Item.ExitCode)); err != nil {
+					return err
 				}
 			}
 			if n.ThreadID != "" && n.ThreadID != thread {
+				if m.Method == "turn/completed" {
+					if err := recordChildTurn(n.ThreadID, n.Turn.ID, n.Turn.Status); err != nil {
+						return err
+					}
+				}
 				if m.Method == "turn/started" || m.Method == "item/started" {
 					s.trackChild(n.ThreadID)
 				}
@@ -619,13 +645,22 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 						Status struct {
 							Type string `json:"type"`
 						} `json:"status"`
+						Turns []recoveredTurn `json:"turns"`
 					} `json:"thread"`
 				}
 				qctx, cancel = context.WithTimeout(ctx, 5*time.Second)
-				err := s.rpc.call(qctx, "thread/read", map[string]any{"threadId": id, "includeTurns": false}, &state)
+				err := s.rpc.call(qctx, "thread/read", map[string]any{"threadId": id, "includeTurns": true}, &state)
 				cancel()
 				if err != nil || state.Thread.Status.Type != "idle" && state.Thread.Status.Type != "notLoaded" {
 					continue
+				}
+				// Terminal notifications can be lost during reconnect; reconcile
+				// the last native child turn before releasing supervision.
+				if turns := state.Thread.Turns; len(turns) > 0 {
+					last := turns[len(turns)-1]
+					if err := recordChildTurn(id, last.ID, last.Status); err != nil {
+						return err
+					}
 				}
 				qctx, cancel = context.WithTimeout(ctx, 5*time.Second)
 				var terminals struct {
@@ -742,7 +777,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				}
 				msg := "Continue the original request, using existing work and avoiding duplicate side effects. Finish remaining work or report a real blocker. Return the same result schema."
 				if len(failures) > 0 {
-					msg += " A background command failed after the earlier report. Inspect its outcome and reconcile the actual result before claiming success:\n" + bounded(strings.Join(failures, "\n"))
+					msg += " A background command failed or a child turn did not complete after the earlier report. Inspect its outcome and reconcile the actual result before claiming success:\n" + bounded(strings.Join(failures, "\n"))
 					failures = nil
 					reconciledFailure = true
 				}
