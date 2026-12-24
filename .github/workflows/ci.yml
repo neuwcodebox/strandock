@@ -51,3 +51,23 @@ jobs:
         working-directory: providers/claude
       - run: node --check bridge.mjs
         working-directory: providers/claude
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t strandock:ci .
+      - name: Verify container readiness
+        shell: bash
+        run: |
+          docker run -d --name strandock-ci -p 127.0.0.1:18080:8080 \
+            -e STRANDOCK_PUBLIC_URL=http://127.0.0.1:18080 \
+            -e STRANDOCK_ADMIN_TOKEN=ci-admin-0000000000000000000000000000 \
+            -e STRANDOCK_CLIENT_TOKEN=ci-client-00000000000000000000000000 \
+            -e STRANDOCK_DRAFT_TOKEN=ci-draft-000000000000000000000000000 \
+            strandock:ci
+          trap 'docker logs strandock-ci; docker rm -f strandock-ci' EXIT
+          for i in {1..20}; do
+            if curl --fail --silent http://127.0.0.1:18080/readyz; then exit 0; fi
+            sleep 1
+          done
+          exit 1

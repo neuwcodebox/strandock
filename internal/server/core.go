@@ -62,6 +62,7 @@ type ThreadView struct {
 	Execution  *protocol.Execution `json:"execution,omitempty"`
 	Events     []protocol.Event    `json:"events"`
 	NextCursor int64               `json:"next_cursor"`
+	Deliveries []DeliveryStatus    `json:"notification_deliveries,omitempty"`
 }
 type StartResult struct {
 	ThreadID    string `json:"thread_id"`
@@ -307,6 +308,9 @@ func (c *Core) resumeTx(t *store.Tx, x protocol.Control) (StartResult, error) {
 	if protocol.Active(th.State) {
 		return StartResult{}, problem("conflict", "thread has active execution")
 	}
+	if th.Background {
+		return StartResult{}, problem("conflict", "thread retains background work; interrupt the retained execution before resuming")
+	}
 	if !th.FilesAvailable && th.NativeID != "" && !x.AllowMissingFiles {
 		return StartResult{}, problem("files_missing", "thread files unavailable; acknowledge loss to resume")
 	}
@@ -379,6 +383,15 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 				return problem("conflict", "active turn and prompt required")
 			}
 		case "interrupt":
+			if x.Scope != "" && x.Scope != "execution" && x.Scope != "turn" {
+				return problem("invalid", "scope must be execution or turn")
+			}
+			if x.Scope == "turn" && x.TurnID == "" {
+				return problem("invalid", "turn_id required")
+			}
+			if x.Scope == "" {
+				x.Scope = "execution"
+			}
 			if x.ExecutionID == "" && x.TurnID == "" {
 				return problem("invalid", "execution_id or turn_id required")
 			}
@@ -435,7 +448,16 @@ func (c *Core) read(ctx context.Context, id, execution string, after int64, limi
 			return problem("not_found", "execution not found")
 		}
 		view.Execution = &ex
-		events, e := t.Events(id, after, limit)
+		deliveries, e := store.List[Delivery](t, "outbox")
+		if e != nil {
+			return e
+		}
+		for _, delivery := range deliveries {
+			if delivery.Event.ExecutionID == exID {
+				view.Deliveries = append(view.Deliveries, DeliveryStatus{ID: delivery.ID, HookID: delivery.HookID, Attempts: delivery.Attempts, Next: delivery.Next, Delivered: delivery.Delivered, Error: delivery.Error})
+			}
+		}
+		events, e := t.ExecutionEvents(id, execution, after, limit)
 		if e != nil {
 			return e
 		}
@@ -542,16 +564,8 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 			if cmd.Delivered || cmd.Thread.WorkerID != id {
 				continue
 			}
-			if cmd.ExpiresAt != nil && !c.now().Before(*cmd.ExpiresAt) {
-				cmd.Delivered = true
-				if e = t.Put("commands", cmd.ID, cmd); e != nil {
-					return e
-				}
-				ev := protocol.NewEvent(id, cmd.Thread.ID, cmd.ExecutionID, "", "thread.execution.failed", map[string]string{"reason": "offline queue expired"})
-				if _, e = t.Append(ev); e != nil {
-					return e
-				}
-				if e = c.applyEvent(t, ev); e != nil {
+			if !cmd.Dispatched && cmd.ExpiresAt != nil && !c.now().Before(*cmd.ExpiresAt) {
+				if e = c.expireCommand(t, cmd); e != nil {
 					return e
 				}
 				continue
@@ -564,6 +578,13 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 				break
 			}
 			commandBytes += len(b)
+			// Persist dispatch before sending. A lost reply may still be executed by the Worker.
+			if !cmd.Dispatched {
+				cmd.Dispatched = true
+				if e = t.Put("commands", cmd.ID, cmd); e != nil {
+					return e
+				}
+			}
 			rep.Commands = append(rep.Commands, cmd)
 			if len(rep.Commands) >= 20 {
 				break
@@ -573,6 +594,36 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 	})
 	return rep, err
 }
+func (c *Core) expireCommand(t *store.Tx, cmd protocol.Command) error {
+	cmd.Delivered = true
+	if err := t.Put("commands", cmd.ID, cmd); err != nil {
+		return err
+	}
+	ev := protocol.NewEvent(cmd.Thread.WorkerID, cmd.Thread.ID, cmd.ExecutionID, "", "thread.execution.failed", map[string]string{"reason": "offline queue expired"})
+	if _, err := t.Append(ev); err != nil {
+		return err
+	}
+	return c.applyEvent(t, ev)
+}
+
+// Sweep expires work that has never left the server, even when a worker never connects.
+func (c *Core) Sweep(ctx context.Context) error {
+	return c.db.Update(ctx, func(t *store.Tx) error {
+		cs, err := store.List[protocol.Command](t, "commands")
+		if err != nil {
+			return err
+		}
+		for _, cmd := range cs {
+			if !cmd.Delivered && !cmd.Dispatched && cmd.ExpiresAt != nil && !c.now().Before(*cmd.ExpiresAt) {
+				if err := c.expireCommand(t, cmd); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
 func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 	if e.ThreadID == "" {
 		var hook Hook
@@ -693,6 +744,11 @@ func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
 			th.Questions = qs
 			if len(qs) == 0 && (th.State == "waiting_input" || th.State == "waiting_approval") {
 				th.State = "running"
+				ex.State = "running"
+				ex.UpdatedAt = c.now()
+				if err := t.Put("executions", ex.ID, ex); err != nil {
+					return err
+				}
 			}
 		}
 		if e.Type == "thread.workspace_cleaned" {

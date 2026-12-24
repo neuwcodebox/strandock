@@ -20,9 +20,10 @@ import (
 )
 
 type installed struct {
-	Path     string           `json:"path"`
-	Release  protocol.Release `json:"release"`
-	Previous string           `json:"previous,omitempty"`
+	Path            string            `json:"path"`
+	Release         protocol.Release  `json:"release"`
+	Previous        string            `json:"previous,omitempty"`
+	PreviousRelease *protocol.Release `json:"previous_release,omitempty"`
 }
 
 func readInstall(path string) (installed, error) {
@@ -138,6 +139,10 @@ func supervise(ctx context.Context, home string) error {
 			}
 			if err == nil {
 				x.Previous = current
+				if installedVersion.Path == current {
+					previous := installedVersion.Release
+					x.PreviousRelease = &previous
+				}
 				if err = writeInstall(activeFile, x); err == nil {
 					installedVersion = x
 					current = x.Path
@@ -152,9 +157,25 @@ func supervise(ctx context.Context, home string) error {
 			ready, _ := os.ReadFile(readyFile)
 			if strings.TrimSpace(string(ready)) != installedVersion.Release.Version {
 				fmt.Fprintln(os.Stderr, "worker update did not pass readiness; reverting to previous executable")
-				current = installedVersion.Previous
-				installedVersion = installed{}
-				_ = os.Remove(activeFile)
+				previous := installed{Path: installedVersion.Previous}
+				if installedVersion.PreviousRelease != nil {
+					previous.Release = *installedVersion.PreviousRelease
+				}
+				fallback, fallbackErr := os.Executable()
+				if fallbackErr != nil {
+					return fallbackErr
+				}
+				if previous.Path != fallback && validateInstalled(home, previous, configWorker.ReleasePublicKey) == nil {
+					if e := writeInstall(activeFile, previous); e != nil {
+						return e
+					}
+					installedVersion = previous
+					current = previous.Path
+				} else {
+					current = fallback
+					installedVersion = installed{}
+					_ = os.Remove(activeFile)
+				}
 				// Avoid accepting this same failed release immediately on each restart.
 				_ = os.WriteFile(filepath.Join(home, "update-retry-after"), []byte(time.Now().Add(10*time.Minute).Format(time.RFC3339)), 0600)
 			}

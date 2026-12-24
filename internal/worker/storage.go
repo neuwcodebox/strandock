@@ -32,12 +32,25 @@ func dirSize(root string) (int64, error) {
 }
 
 // cleanInactive only considers directories linked to a known terminal, acknowledged local thread.
-func (w *Worker) cleanInactive(ctx context.Context, needed string) error {
+func (w *Worker) cleanInactive(ctx context.Context, needed string) (retErr error) {
+	w.storageMu.Lock()
+	defer w.storageMu.Unlock()
+	var size int64
+	defer func() {
+		w.mu.Lock()
+		w.storageBytes = size
+		w.storageReason = ""
+		if retErr != nil {
+			w.storageReason = retErr.Error()
+		}
+		w.mu.Unlock()
+	}()
+
 	root, e := filepath.EvalSymlinks(w.cfg.WorkspaceRoot)
 	if e != nil {
 		return e
 	}
-	size, e := dirSize(root)
+	size, e = dirSize(root)
 	if e != nil {
 		return e
 	}
@@ -124,6 +137,9 @@ func (w *Worker) cleanInactive(ctx context.Context, needed string) error {
 	return nil
 }
 func (w *Worker) Pin(ctx context.Context, thread string, pin bool) error {
+	w.storageMu.Lock()
+	defer w.storageMu.Unlock()
+
 	return w.db.Update(ctx, func(t *store.Tx) error {
 		var loc localThread
 		if e := t.Get("local_threads", thread, &loc); e != nil {

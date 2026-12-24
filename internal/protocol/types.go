@@ -133,6 +133,7 @@ type Command struct {
 	ExpiresAt   *time.Time  `json:"expires_at,omitempty"`
 	CreatedAt   time.Time   `json:"created_at"`
 	Delivered   bool        `json:"delivered"`
+	Dispatched  bool        `json:"dispatched,omitempty"`
 }
 type Event struct {
 	ID          string          `json:"id"`

@@ -45,22 +45,26 @@ type running struct {
 var ErrUpdateReady = errors.New("verified worker update ready")
 
 type Worker struct {
-	wg           sync.WaitGroup
-	update       *protocol.Release
-	updatePath   string
-	updateFailed map[string]time.Time
-	cfg          config.Worker
-	db           *store.DB
-	engines      map[string]provider.Engine
-	log          *slog.Logger
-	version      string
-	mu           sync.Mutex
-	live         map[string]*running
-	providers    []protocol.Provider
+	controls      map[string]bool
+	wg            sync.WaitGroup
+	update        *protocol.Release
+	updatePath    string
+	updateFailed  map[string]time.Time
+	cfg           config.Worker
+	db            *store.DB
+	engines       map[string]provider.Engine
+	log           *slog.Logger
+	version       string
+	mu            sync.Mutex
+	live          map[string]*running
+	providers     []protocol.Provider
+	storageBytes  int64
+	storageReason string
+	storageMu     sync.Mutex
 }
 
 func New(cfg config.Worker, db *store.DB, engines map[string]provider.Engine, version string, l *slog.Logger) *Worker {
-	return &Worker{cfg: cfg, db: db, engines: engines, version: version, log: l, live: map[string]*running{}, updateFailed: map[string]time.Time{}}
+	return &Worker{cfg: cfg, db: db, engines: engines, version: version, log: l, live: map[string]*running{}, controls: map[string]bool{}, updateFailed: map[string]time.Time{}}
 }
 func (w *Worker) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -178,6 +182,9 @@ func (w *Worker) probeLoop(ctx context.Context) {
 		w.mu.Lock()
 		w.providers = ps
 		w.mu.Unlock()
+		if e := w.cleanInactive(ctx, ""); e != nil && ctx.Err() == nil {
+			w.log.Warn("workspace maintenance deferred", "error", e)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -245,6 +252,8 @@ func (w *Worker) poll(ctx context.Context) (protocol.Poll, error) {
 	w.mu.Lock()
 	info := protocol.Worker{ID: w.cfg.ID, Name: w.cfg.Name, Description: w.cfg.Description, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: w.version, Slots: w.cfg.Slots, Running: len(w.live), Providers: append([]protocol.Provider{}, w.providers...)}
 	info.Draining = w.update != nil
+	info.StorageBytes = w.storageBytes
+	info.Reason = w.storageReason
 	w.mu.Unlock()
 	p := protocol.Poll{Protocol: protocol.Version, Worker: info}
 	err := w.db.Update(ctx, func(t *store.Tx) error {
@@ -351,10 +360,20 @@ func (w *Worker) schedule(ctx context.Context) {
 		if r.State != "pending" || r.Command.Kind == "start" || r.Command.Kind == "resume" {
 			continue
 		}
-		if !w.claim(ctx, r.Command.ID) {
+		w.mu.Lock()
+		id := r.Command.Thread.ID
+		if w.controls[id] || !w.claim(ctx, r.Command.ID) {
+			w.mu.Unlock()
 			continue
 		}
-		w.handleControl(ctx, r.Command)
+		w.controls[id] = true
+		w.mu.Unlock()
+		w.wg.Add(1)
+		go func(cmd protocol.Command) {
+			defer w.wg.Done()
+			defer func() { w.mu.Lock(); delete(w.controls, cmd.Thread.ID); w.mu.Unlock() }()
+			w.handleControl(ctx, cmd)
+		}(r.Command)
 	}
 	for _, r := range rs {
 		if r.State != "pending" || (r.Command.Kind != "start" && r.Command.Kind != "resume") {
@@ -363,7 +382,7 @@ func (w *Worker) schedule(ctx context.Context) {
 		w.mu.Lock()
 		_, busy := w.live[r.Command.Thread.ID]
 		full := len(w.live) >= w.cfg.Slots || w.update != nil
-		if busy || full {
+		if busy || full || w.controls[r.Command.Thread.ID] {
 			w.mu.Unlock()
 			continue
 		}
@@ -410,9 +429,25 @@ func (w *Worker) done(ctx context.Context, id string) {
 }
 func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 	ev := protocol.NewEvent(w.cfg.ID, cmd.Thread.ID, cmd.ExecutionID, turn, kind, data)
+	if len(ev.Data) > 3<<20 {
+		return errors.New("provider event exceeds safe transport size")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return w.db.Update(ctx, func(t *store.Tx) error {
+		if kind == "message.delta" {
+			var count int
+			_ = t.Get("progress_counts", cmd.ExecutionID, &count)
+			if count > 2048 {
+				return nil
+			}
+			if count == 2048 {
+				ev = protocol.NewEvent(w.cfg.ID, cmd.Thread.ID, cmd.ExecutionID, turn, "message.progress_truncated", map[string]string{"reason": "progress cap reached; complete messages and result are retained"})
+			}
+			if e := t.Put("progress_counts", cmd.ExecutionID, count+1); e != nil {
+				return e
+			}
+		}
 		if _, e := t.Append(ev); e != nil {
 			return e
 		}
@@ -577,7 +612,7 @@ func (w *Worker) space(ctx context.Context, cmd protocol.Command) (localThread, 
 		return loc, errors.New("thread workspace unavailable")
 	}
 	relative, e := filepath.Rel(root, real)
-	if e != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+	if e != nil || relative != cmd.Thread.ID {
 		return loc, errors.New("workspace escaped configured root")
 	}
 	return loc, nil
@@ -693,9 +728,18 @@ func (w *Worker) checkUpdate(ctx context.Context, r *protocol.Release) error {
 		return nil
 	}
 	if w.update == nil {
+		if e := release.Verify(*r, w.cfg.ReleasePublicKey); e != nil {
+			w.updateFailed[r.Version] = time.Now().Add(10 * time.Minute)
+			w.mu.Unlock()
+			_ = w.db.Update(ctx, func(t *store.Tx) error {
+				_, err := t.Append(protocol.NewEvent(w.cfg.ID, "", "", "", "worker.update_failed", map[string]string{"reason": e.Error(), "version": r.Version}))
+				return err
+			})
+			return nil
+		}
 		w.update = r
 	}
-	active := len(w.live)
+	active := len(w.live) + len(w.controls)
 	candidate := w.update
 	w.mu.Unlock()
 	if active > 0 {

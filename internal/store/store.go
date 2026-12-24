@@ -109,10 +109,13 @@ func (t *Tx) Append(e protocol.Event) (bool, error) {
 	return n == 1, nil
 }
 func (t *Tx) Events(thread string, after int64, limit int) ([]protocol.Event, error) {
+	return t.ExecutionEvents(thread, "", after, limit)
+}
+func (t *Tx) ExecutionEvents(thread, execution string, after int64, limit int) ([]protocol.Event, error) {
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
-	rows, err := t.tx.Query("SELECT cursor,data FROM events WHERE cursor>? AND (?='' OR thread_id=?) ORDER BY cursor LIMIT ?", after, thread, thread, limit)
+	rows, err := t.tx.Query("SELECT cursor,data FROM events WHERE cursor>? AND (?='' OR thread_id=?) AND (?='' OR json_extract(CAST(data AS TEXT),'$.execution_id')=?) ORDER BY cursor LIMIT ?", after, thread, thread, execution, execution, limit)
 	if err != nil {
 		return nil, err
 	}

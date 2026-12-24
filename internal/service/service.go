@@ -52,8 +52,18 @@ func Install(ctx context.Context, exe, home string) error {
 		return run(ctx, "systemctl", "--user", "enable", "--now", Name+".service")
 	case "windows":
 		// Scheduled login task runs using the invoking user, retaining their provider login.
-		cmd := fmt.Sprintf("%q worker start --home %q", exe, home)
-		return run(ctx, "schtasks", "/Create", "/TN", Name, "/TR", cmd, "/SC", "ONLOGON", "/RL", "LIMITED", "/F")
+		if strings.ContainsAny(exe+home, "\"") {
+			return errors.New("invalid Windows service path")
+		}
+		cmd := "\"" + exe + "\" worker start --home \"" + home + "\""
+		if e := run(ctx, "schtasks", "/Create", "/TN", Name, "/TR", cmd, "/SC", "ONLOGON", "/RL", "LIMITED", "/F"); e != nil {
+			return e
+		}
+		// Disable the default task execution time limit and start it immediately.
+		if e := run(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Set-ScheduledTask -TaskName 'strandock-worker' -Settings $s | Out-Null"); e != nil {
+			return e
+		}
+		return run(ctx, "schtasks", "/Run", "/TN", Name)
 	default:
 		return errors.New("automatic service installation unsupported on this OS")
 	}

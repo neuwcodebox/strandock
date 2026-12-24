@@ -34,6 +34,15 @@ type Delivery struct {
 	Error     string         `json:"error,omitempty"`
 }
 
+type DeliveryStatus struct {
+	ID        string    `json:"id"`
+	HookID    string    `json:"hook_id"`
+	Attempts  int       `json:"attempts"`
+	Next      time.Time `json:"next"`
+	Delivered bool      `json:"delivered"`
+	Error     string    `json:"error,omitempty"`
+}
+
 func validHook(h Hook) bool {
 	u, e := url.Parse(h.URL)
 	return e == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == "" && len(h.Secret) >= 32 && h.ID != ""
@@ -96,6 +105,7 @@ func (c *Core) Deliver(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+			_ = c.Sweep(ctx)
 			c.deliverBatch(ctx, client)
 		}
 	}

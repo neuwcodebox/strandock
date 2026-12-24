@@ -150,6 +150,7 @@ func workerCmd(ctx context.Context, args []string) error {
 	description := f.String("description", "", "worker description")
 	slots := f.Int("slots", 0, "worker slots")
 	capacity := f.Int64("capacity-bytes", 0, "workspace capacity bytes")
+	workspaceRoot := f.String("workspace-root", "", "dedicated workspace root (initial registration only)")
 	retention := f.Int("retention-days", 0, "inactive thread retention")
 	threadID := f.String("thread-id", "", "thread ID")
 	pin := f.Bool("pin", true, "preserve thread files")
@@ -196,6 +197,12 @@ func workerCmd(ctx context.Context, args []string) error {
 			cfg.RetentionDays = *retention
 		}
 		cfg.ReleasePublicKey = *key
+		if *workspaceRoot != "" {
+			cfg.WorkspaceRoot, e = filepath.Abs(*workspaceRoot)
+			if e != nil {
+				return e
+			}
+		}
 		code := os.Getenv("STRANDOCK_REGISTRATION_CODE")
 		if code == "" {
 			code = prompt(r, "One-time registration code")
@@ -302,6 +309,19 @@ func workerCmd(ctx context.Context, args []string) error {
 			}
 		}
 		if op == "doctor" {
+			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			req, err := http.NewRequestWithContext(probeCtx, "GET", strings.TrimRight(cfg.Server, "/")+"/readyz", nil)
+			if err == nil {
+				cl := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+				resp, err := cl.Do(req)
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "Server unavailable:", err)
+				} else {
+					fmt.Fprintln(os.Stderr, "Server readiness:", resp.Status)
+					resp.Body.Close()
+				}
+			}
+			cancel()
 			for _, engine := range engines {
 				c, cancel := context.WithTimeout(ctx, 35*time.Second)
 				v := engine.Probe(c)
@@ -344,6 +364,10 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 	question := f.String("question", "", "pending request ID")
 	answerFile := f.String("answer-file", "", "JSON answer or decision file")
 	filePath := f.String("file", "", "thread relative artifact path")
+	requestID := f.String("request-id", "", "idempotency key for a retry")
+	offlineUntil := f.String("offline-until", "", "RFC3339 deadline for explicit offline queue")
+	allowMissing := f.Bool("allow-missing-files", false, "acknowledge files were cleaned before resume")
+	scope := f.String("scope", "execution", "interrupt scope: execution or turn")
 	if e := f.Parse(args[1:]); e != nil {
 		return e
 	}
@@ -356,6 +380,17 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 	}
 	if token == "" {
 		return errors.New("STRANDOCK_TOKEN or STRANDOCK_ADMIN_TOKEN required")
+	}
+	if *requestID == "" {
+		*requestID = protocol.ID()
+	}
+	var deadline *time.Time
+	if *offlineUntil != "" {
+		parsed, err := time.Parse(time.RFC3339, *offlineUntil)
+		if err != nil {
+			return err
+		}
+		deadline = &parsed
 	}
 	method, path := "POST", ""
 	var data any = struct{}{}
@@ -382,10 +417,10 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 		path = "/v1/threads/" + *id
 	case "thread/start":
 		path = "/v1/threads"
-		data = protocol.Start{WorkerID: *workerID, Provider: *prov, Prompt: *promptText, Model: *model, Effort: *effort, RequestID: protocol.ID(), Notify: *notify, Persistent: *persistent}
+		data = protocol.Start{WorkerID: *workerID, Provider: *prov, Prompt: *promptText, Model: *model, Effort: *effort, RequestID: *requestID, Notify: *notify, Persistent: *persistent, OfflineUntil: deadline}
 	case "thread/resume":
 		path = "/v1/threads/" + *id + "/resume"
-		data = protocol.Control{Prompt: *promptText, Model: *model, Effort: *effort, RequestID: protocol.ID(), Notify: *notify}
+		data = protocol.Control{Prompt: *promptText, Model: *model, Effort: *effort, RequestID: *requestID, Notify: *notify, AllowMissingFiles: *allowMissing}
 	case "thread/answer", "admin/approve":
 		b, e := os.ReadFile(*answerFile)
 		if e != nil {
@@ -399,19 +434,19 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 			verb = "approve"
 		}
 		path = "/v1/threads/" + *id + "/" + verb
-		data = protocol.Control{ExecutionID: *execution, TurnID: *turn, QuestionID: *question, RequestID: protocol.ID(), Answer: b}
+		data = protocol.Control{ExecutionID: *execution, TurnID: *turn, QuestionID: *question, RequestID: *requestID, Answer: b}
 	case "thread/request-file":
 		path = "/v1/threads/" + *id + "/artifact"
-		data = protocol.Control{FilePath: *filePath, RequestID: protocol.ID()}
+		data = protocol.Control{FilePath: *filePath, RequestID: *requestID}
 	case "thread/read-file":
 		method = "GET"
 		path = "/v1/artifacts/" + *id
 	case "thread/steer":
 		path = "/v1/threads/" + *id + "/steer"
-		data = protocol.Control{ExecutionID: *execution, TurnID: *turn, RequestID: protocol.ID(), Prompt: *promptText}
+		data = protocol.Control{ExecutionID: *execution, TurnID: *turn, RequestID: *requestID, Prompt: *promptText}
 	case "thread/interrupt":
 		path = "/v1/threads/" + *id + "/interrupt"
-		data = protocol.Control{ExecutionID: *execution, TurnID: *turn, Scope: "execution", RequestID: protocol.ID()}
+		data = protocol.Control{ExecutionID: *execution, TurnID: *turn, Scope: *scope, RequestID: *requestID}
 	default:
 		return usage()
 	}
