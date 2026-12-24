@@ -78,10 +78,19 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 			}
 		}
 		if event.Type == "thread.artifact_ready" || event.Type == "thread.artifact_failed" {
-			if _, _, err := artifactEventContext(t, event); errors.Is(err, store.ErrNotFound) {
+			_, response, err := artifactEventContext(t, event)
+			if errors.Is(err, store.ErrNotFound) {
 				reply.EventAcks = append(reply.EventAcks, event.ID)
 				continue
 			} else if err != nil {
+				return false, err
+			}
+			var prior protocol.Event
+			if err := t.Get("artifacts", response.ID, &prior); err == nil {
+				// A replay with a new event ID cannot spend the reservation again.
+				reply.EventAcks = append(reply.EventAcks, event.ID)
+				continue
+			} else if !errors.Is(err, store.ErrNotFound) {
 				return false, err
 			}
 		}

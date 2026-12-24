@@ -140,6 +140,29 @@ type artifactResponse struct {
 
 const requestRetention = 30 * 24 * time.Hour
 
+// A maximum-size 1 MiB artifact is base64-encoded and may appear in
+// both the event journal and materialized result. Reserve the conservative
+// ingestion charge plus bounded encoded path/metadata before dispatch.
+const artifactResponseReserve = 6 << 20
+
+func (c *Core) checkArtifactCapacity(t *store.Tx, worker string, additional int) error {
+	pending, used, err := t.ArtifactStorageUsage(worker)
+	if err != nil {
+		return err
+	}
+	n, bytes, err := workerEventUsage(t, worker)
+	if err != nil {
+		return err
+	}
+	reserved := int64(pending+additional) * artifactResponseReserve
+	// File reads must not consume the storage reserved for other Threads'
+	// lifecycle events and control outcomes.
+	if reserved > c.limits.eventBytes/4-used || reserved > c.limits.eventBytes-c.limits.eventBytes/8-bytes || n+pending+additional >= c.limits.eventCount {
+		return problem("capacity", "worker artifact response storage capacity exhausted")
+	}
+	return nil
+}
+
 func (c *Core) createArtifactRequest(t *store.Tx, cmd protocol.Command) error {
 	if e := c.checkRate(t, "artifact:"+cmd.Thread.WorkerID, c.limits.artifactRate); e != nil {
 		return e
@@ -150,6 +173,9 @@ func (c *Core) createArtifactRequest(t *store.Tx, cmd protocol.Command) error {
 	}
 	if count >= c.limits.artifactCount {
 		return problem("capacity", "worker artifact-request retention limit reached")
+	}
+	if err := c.checkArtifactCapacity(t, cmd.Thread.WorkerID, 1); err != nil {
+		return err
 	}
 	req := artifactRequest{ID: cmd.Control.RequestID, CommandID: cmd.ID, WorkerID: cmd.Thread.WorkerID, ThreadID: cmd.Thread.ID, ExecutionID: cmd.ExecutionID, Path: cmd.Control.FilePath, CreatedAt: c.now()}
 	return t.Put("artifact_requests", req.ID, req)
@@ -164,6 +190,9 @@ func (c *Core) reclaimRequests(t *store.Tx) error {
 	for _, r := range reqs {
 		if r.CreatedAt.After(cutoff) {
 			continue
+		}
+		if err := t.DeleteArtifactEvents(r.WorkerID, r.ID); err != nil {
+			return err
 		}
 		for _, x := range []struct{ kind, id string }{{"commands", r.CommandID}, {"artifacts", r.ID}, {"artifact_requests", r.ID}, {"control_requests", r.ID}} {
 			if err = t.Delete(x.kind, x.id); err != nil {

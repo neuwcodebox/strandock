@@ -163,7 +163,22 @@ func (w *Worker) artifact(ctx context.Context, c protocol.Command) {
 	defer w.storageMu.Unlock()
 
 	fail := func(e error) {
+		if ctx.Err() != nil {
+			return
+		}
 		_ = w.emit(c, "thread.artifact_failed", "", map[string]string{"id": c.Control.RequestID, "command_id": c.ID, "reason": e.Error()})
+	}
+	var alreadyRecorded bool
+	if err := w.db.Update(ctx, func(t *store.Tx) error {
+		var err error
+		alreadyRecorded, err = t.HasArtifactResponse(c.Thread.ID, c.ID)
+		return err
+	}); err != nil {
+		fail(err)
+		return
+	}
+	if alreadyRecorded {
+		return
 	}
 	if !safeName(c.Control.FilePath) {
 		fail(errors.New("unsafe relative path"))

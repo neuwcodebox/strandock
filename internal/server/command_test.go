@@ -363,3 +363,99 @@ func TestCentralCommandByteQuotasReserveEmergencyCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestArtifactResponseCapacityIsReservedUntilDurableAndBackpressureStopsDispatch(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	cred := registeredWorker(t, c, ctx, "worker")
+	r := readyAndComplete(t, c, ctx, cred, &now, "task")
+	c.limits.eventBytes = 8 * artifactResponseReserve // room for two worst-case artifact responses
+	poll := func(acks []string, events ...protocol.Event) protocol.Reply {
+		t.Helper()
+		now = now.Add(time.Second)
+		rep, err := c.Poll(ctx, cred.ID, cred.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: cred.ID, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}, CommandAcks: acks, Events: events})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	request := func(id string) error {
+		return c.Control(ctx, "artifact", protocol.Control{ThreadID: r.ThreadID, RequestID: id, FilePath: "report.txt"}, false)
+	}
+	if err := request("one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := request("two"); err != nil {
+		t.Fatal(err)
+	}
+	errorCode(t, request("three"), "capacity")
+	rep := poll(nil)
+	commands := map[string]string{}
+	var acks []string
+	for _, cmd := range rep.Commands {
+		if cmd.Kind == "artifact" {
+			commands[cmd.Control.RequestID] = cmd.ID
+			acks = append(acks, cmd.ID)
+		}
+	}
+	if len(commands) != 2 {
+		t.Fatalf("wanted two reserved requests: %+v", rep.Commands)
+	}
+	poll(acks)
+	errorCode(t, request("three"), "capacity") // ACK does not release the reservation.
+	ev := func(id string) protocol.Event {
+		return protocol.NewEvent(cred.ID, r.ThreadID, r.ExecutionID, "", "thread.artifact_ready", map[string]any{"id": id, "command_id": commands[id], "name": "report.txt", "data": make([]byte, 1<<20)})
+	}
+	first := ev("one")
+	if rep := poll(nil, first); len(rep.EventAcks) != 1 || rep.EventStorageBlocked {
+		t.Fatalf("reserved response blocked: %+v", rep)
+	}
+	// A repeated response under a different event ID cannot add a second
+	// journal copy; the original result stays available.
+	dup := first
+	dup.ID = protocol.ID()
+	if rep := poll(nil, dup); len(rep.EventAcks) != 1 {
+		t.Fatal("duplicate not acknowledged")
+	}
+	errorCode(t, request("three"), "capacity")
+	if rep := poll(nil, ev("two")); len(rep.EventAcks) != 1 || rep.EventStorageBlocked {
+		t.Fatalf("second reserved response blocked: %+v", rep)
+	}
+	if err := request("three"); err != nil {
+		t.Fatal(err)
+	}
+	limit := c.limits.eventCount
+	c.limits.eventCount = 1
+	rep = poll(nil, protocol.NewEvent(cred.ID, "", "", "", "worker.update_failed", nil))
+	if !rep.EventStorageBlocked {
+		t.Fatal("fixture did not induce backpressure")
+	}
+	for _, cmd := range rep.Commands {
+		if cmd.Kind == "artifact" {
+			t.Fatal("artifact dispatched during event backpressure")
+		}
+	}
+	errorCode(t, request("four"), "capacity")
+	c.limits.eventCount = limit
+	now = now.Add(requestRetention + time.Minute)
+	if err := c.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	poll(nil, protocol.NewEvent(cred.ID, "", "", "", "worker.update_failed", nil))
+	if err := request("four"); err != nil {
+		t.Fatalf("expired responses did not release capacity: %v", err)
+	}
+	var pending int
+	var used int64
+	if err := c.db.Update(ctx, func(tx *store.Tx) error {
+		var err error
+		pending, used, err = tx.ArtifactStorageUsage(cred.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 || used != 0 {
+		t.Fatalf("expired artifact contents retained: pending=%d used=%d", pending, used)
+	}
+}

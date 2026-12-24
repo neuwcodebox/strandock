@@ -249,3 +249,169 @@ func TestQueuedAttachmentStageResumesAfterCrash(t *testing.T) {
 		t.Fatalf("staged restart did not complete: %+v attempts=%d", loc.Thread, engine.attempts)
 	}
 }
+
+type shutdownEngine struct {
+	started chan struct{}
+}
+
+func (e shutdownEngine) Probe(context.Context) protocol.Provider {
+	return protocol.Provider{Name: "codex", Ready: true}
+}
+func (e shutdownEngine) Open(context.Context) (provider.Session, error) {
+	return shutdownSession{e.started}, nil
+}
+
+type shutdownSession struct{ started chan struct{} }
+
+func (shutdownSession) Close() error                                    { return nil }
+func (shutdownSession) Control(context.Context, protocol.Command) error { return nil }
+func (s shutdownSession) Run(ctx context.Context, r provider.Run, emit provider.Emit) error {
+	p := filepath.Join(r.Dir, "input.txt")
+	if r.Recovery {
+		content, err := os.ReadFile(p)
+		if err != nil || string(content) != "modified before shutdown" || r.Thread.NativeID != "native" || r.Thread.TurnID != "turn-1" {
+			return fmt.Errorf("recovery did not preserve session and workspace: %q, %v", content, err)
+		}
+		return emit("thread.execution.completed", "turn-1", map[string]string{"result": "verified after restart"})
+	}
+	if err := emit("thread.execution.started", "", map[string]string{"native_id": "native"}); err != nil {
+		return err
+	}
+	if err := emit("turn.started", "turn-1", nil); err != nil {
+		return err
+	}
+	if err := os.WriteFile(p, []byte("modified before shutdown"), 0600); err != nil {
+		return err
+	}
+	close(s.started)
+	<-ctx.Done()
+	// Some native adapters emit an interruption as they unwind. The
+	// Worker lifetime cancellation is not a user request to stop.
+	return emit("thread.execution.interrupted", "turn-1", map[string]string{"reason": "context cancelled"})
+}
+
+func TestGracefulWorkerShutdownRecoversNativeExecution(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Defaults(root)
+	cfg.ID = "worker"
+	if err := os.MkdirAll(cfg.WorkspaceRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(root, "worker.sqlite")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	workerCtx, shutdown := context.WithCancel(ctx)
+	defer shutdown()
+	started := make(chan struct{})
+	engines := map[string]provider.Engine{"codex": shutdownEngine{started}}
+	w := New(cfg, db, engines, "test", slog.Default())
+	th := protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID, ExecutionID: "exec", Provider: "codex", State: "queued"}
+	cmd := protocol.Command{ID: "command", Kind: "start", Thread: th, ExecutionID: th.ExecutionID, Prompt: "fixture", Files: []protocol.FileInput{{Path: "input.txt", Data: []byte("original")}}}
+	if err := w.accept(ctx, protocol.Reply{Commands: []protocol.Command{cmd}}); err != nil {
+		t.Fatal(err)
+	}
+	w.schedule(workerCtx)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("execution did not start")
+	}
+	shutdown()
+	w.wg.Wait()
+	var rec record
+	if err := db.Update(ctx, func(tx *store.Tx) error { return tx.Get("commands", cmd.ID, &rec) }); err != nil {
+		t.Fatal(err)
+	}
+	if rec.State != "running" {
+		t.Fatalf("shutdown compacted recoverable journal: %+v", rec)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = New(cfg, db, engines, "test", slog.Default())
+	if err := w.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.schedule(ctx)
+	w.wg.Wait()
+	var evs []protocol.Event
+	if err := db.Update(ctx, func(tx *store.Tx) error {
+		var err error
+		evs, err = tx.Events(th.ID, 0, 100)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recovering, completed := false, false
+	for _, ev := range evs {
+		switch ev.Type {
+		case "thread.execution.recovering":
+			recovering = true
+		case "thread.execution.completed":
+			completed = true
+		case "thread.execution.interrupted", "thread.execution.blocked", "thread.execution.failed":
+			t.Fatalf("shutdown lost execution: %s %s", ev.Type, ev.Data)
+		}
+	}
+	if !recovering || !completed {
+		t.Fatalf("missing recovery lifecycle: %+v", evs)
+	}
+}
+
+func TestUserExecutionCancellationDoesNotBecomeRestartRecovery(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Defaults(root)
+	cfg.ID = "worker"
+	if err := os.MkdirAll(cfg.WorkspaceRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(root, "worker.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	w := New(cfg, db, map[string]provider.Engine{"codex": shutdownEngine{started}}, "test", slog.Default())
+	th := protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID, ExecutionID: "exec", Provider: "codex", State: "queued"}
+	cmd := protocol.Command{ID: "command", Kind: "start", Thread: th, ExecutionID: th.ExecutionID, Prompt: "fixture"}
+	if err := w.accept(ctx, protocol.Reply{Commands: []protocol.Command{cmd}}); err != nil {
+		t.Fatal(err)
+	}
+	w.schedule(ctx)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("execution did not start")
+	}
+	w.mu.Lock()
+	w.live[th.ID].cancel()
+	w.mu.Unlock()
+	w.wg.Wait()
+	if err := w.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var rec record
+	var loc localThread
+	if err := db.Update(ctx, func(tx *store.Tx) error {
+		if err := tx.Get("commands", cmd.ID, &rec); err != nil {
+			return err
+		}
+		return tx.Get("local_threads", th.ID, &loc)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec.State != "done" || loc.Thread.State != "interrupted" {
+		t.Fatalf("explicit execution cancellation lost: %s %s", rec.State, loc.Thread.State)
+	}
+}

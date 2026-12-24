@@ -455,6 +455,9 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 			if err := t.Get("workers", th.WorkerID, &w); err != nil || w.Revoked || w.Info.SeenAt.IsZero() || c.now().Sub(w.Info.SeenAt) >= 45*time.Second {
 				return problem("offline", "artifact worker is offline")
 			}
+			if w.Info.EventStorageBlocked {
+				return problem("capacity", "worker retained-event storage quota exceeded")
+			}
 			if !safeRelative(x.FilePath) || protocol.Active(th.State) || th.Background || !th.FilesAvailable {
 				return problem("invalid", "artifact requires an existing inactive thread and safe relative file path")
 			}
@@ -717,6 +720,7 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 			return cs[i].CreatedAt.Before(cs[j].CreatedAt)
 		})
 		commandBytes := 0
+		artifactCapacityChecked, artifactCapacity := false, false
 		for _, cmd := range cs {
 			if cmd.Delivered || cmd.Thread.WorkerID != id {
 				continue
@@ -727,8 +731,23 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 				}
 				continue
 			}
-			if (p.Worker.Draining || w.Info.EventStorageBlocked) && (cmd.Kind == "start" || cmd.Kind == "resume") {
+			if (p.Worker.Draining || w.Info.EventStorageBlocked) && (cmd.Kind == "start" || cmd.Kind == "resume" || cmd.Kind == "artifact") {
 				continue
+			}
+			if cmd.Kind == "artifact" && !cmd.Dispatched {
+				if !artifactCapacityChecked {
+					err := c.checkArtifactCapacity(t, id, 0)
+					if err != nil {
+						var p *Problem
+						if !errors.As(err, &p) || p.Code != "capacity" {
+							return err
+						}
+					}
+					artifactCapacityChecked, artifactCapacity = true, err == nil
+				}
+				if !artifactCapacity {
+					continue
+				}
 			}
 			b, _ := json.Marshal(cmd)
 			if len(b) > protocol.MaxCommandBytes {

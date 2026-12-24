@@ -228,6 +228,39 @@ func (t *Tx) EventUsage(worker string) (count int, bytes int64, err error) {
 	err = t.tx.QueryRow("SELECT count(*),coalesce(sum(length(data)),0) FROM events WHERE json_extract(CAST(data AS TEXT),'$.worker_id')=?", worker).Scan(&count, &bytes)
 	return
 }
+
+// Artifact reservations survive command acknowledgement: only a durable
+// response or request expiry releases the reserved capacity.
+func (t *Tx) ArtifactStorageUsage(worker string) (pending int, used int64, err error) {
+	err = t.tx.QueryRow(`SELECT count(*) FROM objects r
+		WHERE r.kind='artifact_requests' AND json_extract(CAST(r.data AS TEXT),'$.WorkerID')=?
+		AND NOT EXISTS (SELECT 1 FROM objects a WHERE a.kind='artifacts' AND a.id=r.id)`, worker).Scan(&pending)
+	if err != nil {
+		return
+	}
+	err = t.tx.QueryRow(`SELECT coalesce(sum(bytes),0) FROM (
+		SELECT length(data) AS bytes FROM events WHERE json_extract(CAST(data AS TEXT),'$.worker_id')=?
+		AND json_extract(CAST(data AS TEXT),'$.type') IN ('thread.artifact_ready','thread.artifact_failed')
+		UNION ALL SELECT length(data) FROM objects WHERE kind='artifacts'
+		AND json_extract(CAST(data AS TEXT),'$.worker_id')=?)`, worker, worker).Scan(&used)
+	return
+}
+
+func (t *Tx) HasArtifactResponse(thread, command string) (bool, error) {
+	var exists bool
+	err := t.tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM events WHERE thread_id=?
+		AND json_extract(CAST(data AS TEXT),'$.type') IN ('thread.artifact_ready','thread.artifact_failed')
+		AND json_extract(CAST(data AS TEXT),'$.data.command_id')=?)`, thread, command).Scan(&exists)
+	return exists, err
+}
+
+func (t *Tx) DeleteArtifactEvents(worker, request string) error {
+	_, err := t.tx.Exec(`DELETE FROM events WHERE json_extract(CAST(data AS TEXT),'$.worker_id')=?
+		AND json_extract(CAST(data AS TEXT),'$.type') IN ('thread.artifact_ready','thread.artifact_failed')
+		AND json_extract(CAST(data AS TEXT),'$.data.id')=?`, worker, request)
+	return err
+}
+
 func (t *Tx) EventExists(id string) (bool, error) {
 	var one int
 	err := t.tx.QueryRow("SELECT 1 FROM events WHERE id=?", id).Scan(&one)

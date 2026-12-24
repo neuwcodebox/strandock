@@ -75,3 +75,129 @@ func TestQueueQuotaDefersUnacceptedCommandsAndReservesControls(t *testing.T) {
 	}
 	checkACK(w, []string{"second", "third"}, []string{"fourth"})
 }
+
+func TestArtifactWaitsDuringBackpressureButInterruptStillRuns(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults(t.TempDir())
+	cfg.ID = "worker"
+	db, err := store.Open(filepath.Join(cfg.WorkspaceRoot, "..", "worker.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := New(cfg, db, nil, "test", slog.Default())
+	artifact := protocol.Command{ID: "artifact", Kind: "artifact", ExecutionID: "a", Thread: protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID}}
+	stop := protocol.Command{ID: "stop", Kind: "interrupt", ExecutionID: "b", Thread: protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID}, Control: protocol.Control{Scope: "execution"}}
+	if err := w.accept(ctx, protocol.Reply{EventStorageBlocked: true, Commands: []protocol.Command{artifact, stop}}); err != nil {
+		t.Fatal(err)
+	}
+	w.schedule(ctx)
+	w.wg.Wait()
+	state := func(id string) string {
+		t.Helper()
+		var r record
+		if err := db.Update(ctx, func(tx *store.Tx) error { return tx.Get("commands", id, &r) }); err != nil {
+			t.Fatal(err)
+		}
+		return r.State
+	}
+	if state(artifact.ID) != "pending" || state(stop.ID) != "done" {
+		t.Fatal("artifact not deferred or interrupt starved")
+	}
+	if err := w.accept(ctx, protocol.Reply{EventStorageBlocked: false}); err != nil {
+		t.Fatal(err)
+	}
+	w.schedule(ctx)
+	w.wg.Wait()
+	if state(artifact.ID) != "done" {
+		t.Fatal("artifact did not resume after backpressure cleared")
+	}
+}
+
+func TestRestartOnlyReplaysSafeControls(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults(t.TempDir())
+	cfg.ID = "worker"
+	db, err := store.Open(filepath.Join(cfg.WorkspaceRoot, "..", "worker.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := New(cfg, db, nil, "test", slog.Default())
+	th := protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID, ExecutionID: "exec"}
+	commands := []protocol.Command{
+		{ID: "artifact", Kind: "artifact", Thread: th, ExecutionID: th.ExecutionID},
+		{ID: "stop", Kind: "interrupt", Thread: th, ExecutionID: th.ExecutionID, Control: protocol.Control{Scope: "execution"}},
+		{ID: "answer", Kind: "answer", Thread: th, ExecutionID: th.ExecutionID, Control: protocol.Control{QuestionID: "old"}},
+	}
+	if err := w.accept(ctx, protocol.Reply{Commands: commands}); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range commands {
+		if !w.claim(ctx, cmd.ID) {
+			t.Fatal("claim failed")
+		}
+	}
+	if err := w.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(ctx, func(tx *store.Tx) error {
+		for _, cmd := range commands {
+			var r record
+			if err := tx.Get("commands", cmd.ID, &r); err != nil {
+				return err
+			}
+			want := "pending"
+			if cmd.Kind == "answer" {
+				want = "done"
+			}
+			if r.State != want {
+				t.Errorf("%s: got %s want %s", cmd.Kind, r.State, want)
+			}
+		}
+		evs, err := tx.Events(th.ID, 0, 100)
+		if err != nil {
+			return err
+		}
+		if len(evs) != 1 || evs[0].Type != "thread.control_failed" {
+			t.Errorf("uncertain control silently forgotten: %+v", evs)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestartDoesNotReadArtifactAgainWhenResponseIsDurable(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Defaults(t.TempDir())
+	cfg.ID = "worker"
+	db, err := store.Open(filepath.Join(cfg.WorkspaceRoot, "..", "worker.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := New(cfg, db, nil, "test", slog.Default())
+	cmd := protocol.Command{ID: "artifact", Kind: "artifact", ExecutionID: "exec", Thread: protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID}, Control: protocol.Control{RequestID: "request", FilePath: "result.txt"}}
+	if err := w.accept(ctx, protocol.Reply{Commands: []protocol.Command{cmd}}); err != nil {
+		t.Fatal(err)
+	}
+	if !w.claim(ctx, cmd.ID) {
+		t.Fatal("claim failed")
+	}
+	if err := w.emit(cmd, "thread.artifact_ready", "", map[string]any{"id": "request", "command_id": cmd.ID, "name": "result.txt", "data": []byte("result")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.schedule(ctx)
+	w.wg.Wait()
+	p, err := w.poll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Events) != 1 || p.Events[0].Type != "thread.artifact_ready" {
+		t.Fatalf("artifact response replayed: %+v", p.Events)
+	}
+}
