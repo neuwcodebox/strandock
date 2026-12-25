@@ -50,12 +50,12 @@ curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/download/str
 
 | 환경 변수 | 용도 |
 | --- | --- |
-| `STRANDOCK_PUBLIC_URL` | 워커, 클라이언트, 운영자 패스키가 사용하는 외부 HTTPS 주소 |
-| `STRANDOCK_ADMIN_TOKEN` | 워커 등록, CLI 관리, 운영자 패스키 등록 및 복구 |
+| `STRANDOCK_PUBLIC_URL` | 서버의 외부 HTTPS 주소 |
+| `STRANDOCK_ADMIN_TOKEN` | 워커 등록 및 운영자 인증 |
 | `STRANDOCK_CLIENT_TOKEN` | 스레드 직접 실행 및 조회 |
 | `STRANDOCK_DRAFT_TOKEN` | 실행 권한 없이 초안 작성 및 조회 |
 
-각 토큰은 `openssl rand -hex 32` 등의 방법으로 서로 다른 안전한 임의 값을 생성합니다. Compose 파일은 서버를 localhost에 바인딩하므로 외부 접속을 위해 HTTPS 역방향 프록시를 설정합니다. 서버 데이터는 Docker 볼륨에 보존됩니다.
+각 토큰은 `openssl rand -hex 32` 등의 방법으로 서로 다른 안전한 임의 값을 생성합니다. Compose 파일은 서버를 localhost에 바인딩하므로 `STRANDOCK_PUBLIC_URL`에 맞춰 HTTPS 역방향 프록시를 설정합니다. 경로 접두사를 사용하는 경우 요청 전달 시 제거합니다. 서버 데이터는 Docker 볼륨에 보존됩니다.
 
 ```sh
 docker compose up -d
@@ -142,15 +142,11 @@ strandock thread resume --id THREAD_ID --prompt "발견한 문제들의 원인�
 
 스레드 생성 시 스레드 ID와 실행 ID를 반환합니다. 재개할 때는 생성 당시의 워커와 에이전트를 그대로 사용합니다. 명령별 옵션은 `--help`, 자동화용 응답은 `--json`, 요청한 산출물 다운로드는 `strandock thread read-file --id ARTIFACT_ID --output result.txt`를 사용합니다. HTTP API는 [기술 설계](docs/TECH.md)를 참고하세요.
 
-### 초안 및 에이전트 요청 검토
+### 4. 요청 검토 (필요한 경우)
 
-1. 검토 링크에서 **Manage operator access**를 선택하거나 설정한 공개 URL의 `/operator`를 엽니다. 관리자 토큰과 기기 이름을 입력하고 **Register passkey**를 선택합니다. Windows Hello 또는 휴대전화의 지문, 얼굴 인식, PIN 안내를 따릅니다.
-2. 원래 검토 링크를 엽니다. 로그인된 브라우저에서는 초안이나 에이전트 요청이 바로 표시됩니다. 세션이 없으면 **Sign in with a passkey**로 로그인한 뒤 같은 검토 화면으로 돌아갑니다. 링크는 검토할 대상을 식별하는 데만 사용됩니다.
-3. 초안 내용, 리비전, 만료 시각을 확인한 뒤 **Approve and execute**를 누릅니다. 에이전트의 질문이나 권한 요청에는 각각 답변 또는 결정을 제출합니다. 브라우저 세션은 30분간 사용하지 않거나 로그인 후 12시간이 지나면 만료됩니다. 이미 제출한 작업은 계속됩니다.
+초안과 에이전트 승인 요청에는 검토 링크가 제공됩니다. `/operator`에서 관리자 토큰으로 기기 이름을 지정해 패스키를 등록한 뒤, 검토 링크를 열고 필요하면 로그인합니다. 요청 내용을 확인하여 승인하거나 에이전트의 질문에 답변할 수 있습니다.
 
-다른 기기를 추가할 때는 해당 기기에서 같은 운영자 페이지를 열고 관리자 토큰으로 이름이 붙은 패스키를 등록합니다. 기기의 자격 증명 관리자가 동기화한 패스키도 사용할 수 있습니다. **Sign out**을 누르면 현재 브라우저에서 로그아웃합니다. 기기를 잃어버렸다면 다른 기기로 로그인한 뒤 토큰으로 분실한 패스키를 삭제합니다. 다른 패스키가 없으면 토큰으로 패스키를 모두 삭제하고 다시 등록할 수 있습니다. 복구 동작은 모든 브라우저 세션을 종료합니다. 각 검토 페이지의 토큰 인증과 CLI의 관리자 토큰 인증도 사용할 수 있습니다.
-
-브라우저에서는 `STRANDOCK_PUBLIC_URL`에 지정한 HTTPS 도메인, 포트, 경로 접두사를 그대로 사용하세요. 역방향 프록시에서 TLS를 종료하고, 설정한 경로 접두사를 제거한 뒤 Strandock으로 전달합니다. 공개 오리진이 바뀌면 새 주소에서 패스키를 다시 등록해야 합니다.
+같은 운영자 페이지에서 추가 기기의 패스키를 등록하거나 기존 패스키를 폐기할 수 있습니다. 개별 요청 검토와 인증 복구에는 관리자 토큰도 사용할 수 있습니다. 링크를 여는 것만으로는 작업이 실행되지 않습니다.
 
 ## 운영
 
@@ -177,7 +173,5 @@ go build -o strandock ./cmd/strandock
 go test ./...
 docker compose -f compose.yaml -f compose.dev.yaml up -d --build
 ```
-
-운영자 브라우저 테스트는 격리된 HTTPS 역방향 프록시와 Chromium 가상 인증기를 사용합니다. `python -m pip install playwright==1.66.1` 및 `python -m playwright install chromium`으로 준비한 뒤 `STRANDOCK_TEST_CHROMIUM=1 go test ./internal/server -run TestOperatorPasskeyChromium -count=1`을 실행합니다. PowerShell에서는 Go 명령 전에 `$env:STRANDOCK_TEST_CHROMIUM = '1'`을 설정합니다.
 
 [릴리스 워크플로](.github/workflows/release.yml)는 멀티 아키텍처 서버 이미지, 서명된 워커, 설치 스크립트와 Compose 예제를 게시합니다. 유지보수자는 게시 전에 `STRANDOCK_SIGNING_KEY`를 설정하고 [GHCR 패키지의 공개 다운로드](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)를 활성화합니다.

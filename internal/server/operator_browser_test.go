@@ -143,25 +143,48 @@ func TestOperatorPasskeyChromium(t *testing.T) {
 		d, err := c.draft(r.Context(), r.PathValue("id"), false)
 		reply(w, map[string]string{"execution": d.ExecutionID, "thread": d.ThreadID}, err)
 	})
-	control.HandleFunc("POST /provider", func(w http.ResponseWriter, r *http.Request) {
+	control.HandleFunc("POST /provider/{stage}", func(w http.ResponseWriter, r *http.Request) {
 		d, err := c.draft(r.Context(), first.ID, false)
 		if err != nil {
 			reply(w, nil, err)
 			return
+		}
+		execution, turn := d.ExecutionID, "turn"
+		if r.PathValue("stage") == "resumed" {
+			if _, err := poll(protocol.NewEvent(worker.ID, d.ThreadID, execution, turn, "thread.execution.completed", nil)); err != nil {
+				reply(w, nil, err)
+				return
+			}
+			resumed, err := c.Resume(r.Context(), protocol.Control{ThreadID: d.ThreadID, RequestID: "resume-review", Prompt: "Ask again"})
+			if err != nil {
+				reply(w, nil, err)
+				return
+			}
+			execution, turn = resumed.ExecutionID, "resumed-turn"
 		}
 		question := protocol.Question{ID: "provider-input", Kind: "input", Method: "item/tool/requestUserInput",
 			Params: json.RawMessage(`{"questions":[{"id":"question","question":"Which environment?"}]}`)}
 		approval := protocol.Question{ID: "provider-approval", Kind: "approval", Method: "item/commandExecution/requestApproval",
 			Params: json.RawMessage(`{"command":"echo safe","availableDecisions":["accept","decline"]}`)}
 		if _, err := poll(
-			protocol.NewEvent(worker.ID, d.ThreadID, d.ExecutionID, "turn", "turn.started", nil),
-			protocol.NewEvent(worker.ID, d.ThreadID, d.ExecutionID, "turn", "thread.input_required", map[string]any{"question": question}),
-			protocol.NewEvent(worker.ID, d.ThreadID, d.ExecutionID, "turn", "thread.approval_required", map[string]any{"question": approval})); err != nil {
+			protocol.NewEvent(worker.ID, d.ThreadID, execution, turn, "turn.started", nil),
+			protocol.NewEvent(worker.ID, d.ThreadID, execution, turn, "thread.input_required", map[string]any{"question": question}),
+			protocol.NewEvent(worker.ID, d.ThreadID, execution, turn, "thread.approval_required", map[string]any{"question": approval})); err != nil {
 			reply(w, nil, err)
 			return
 		}
 		reply(w, map[string]string{"input": "/requests/" + d.ThreadID + "/" + question.ID,
 			"approval": "/requests/" + d.ThreadID + "/" + approval.ID}, nil)
+	})
+	control.HandleFunc("GET /dispatch/{execution}", func(w http.ResponseWriter, r *http.Request) {
+		rep, err := poll()
+		count := map[string]int{}
+		for _, cmd := range rep.Commands {
+			if cmd.ExecutionID == r.PathValue("execution") {
+				count[cmd.Kind]++
+			}
+		}
+		reply(w, count, err)
 	})
 	fixture := httptest.NewServer(control)
 	defer fixture.Close()
@@ -171,16 +194,5 @@ func TestOperatorPasskeyChromium(t *testing.T) {
 		t.Fatalf("Chromium journey: %v\n%s", err, output)
 	} else {
 		t.Logf("%s", output)
-	}
-	rep, err := poll()
-	if err != nil {
-		t.Fatal(err)
-	}
-	count := map[string]int{}
-	for _, cmd := range rep.Commands {
-		count[cmd.Kind]++
-	}
-	if count["start"] != 1 || count["answer"] != 1 || count["approve"] != 1 {
-		t.Fatalf("worker dispatch counts: %v", count)
 	}
 }

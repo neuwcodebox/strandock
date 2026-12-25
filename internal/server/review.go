@@ -395,6 +395,11 @@ func (h *HTTP) decideRequest(w http.ResponseWriter, r *http.Request) {
 		h.reviewError(w, r, err)
 		return
 	}
+	// Check the rendered identity before Control can match an earlier retry.
+	if r.PostForm.Get("execution") != q.ExecutionID || r.PostForm.Get("turn") != q.TurnID {
+		h.reviewError(w, r, problem("conflict", "provider execution or turn changed; reopen the review"))
+		return
+	}
 	form := providerReview(th.Provider, q)
 	answer, err := form.response(r.PostForm, q)
 	if err != nil {
@@ -402,8 +407,9 @@ func (h *HTTP) decideRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x := protocol.Control{
-		ThreadID: th.ID, QuestionID: q.ID, ExecutionID: r.PostForm.Get("execution"),
-		TurnID: r.PostForm.Get("turn"), RequestID: fingerprint([]string{"provider-review", r.PostForm.Get("csrf")}), Answer: answer,
+		ThreadID: th.ID, QuestionID: q.ID, ExecutionID: q.ExecutionID, TurnID: q.TurnID,
+		RequestID: fingerprint([]string{"provider-review", r.PostForm.Get("csrf"), th.ID, q.ExecutionID, q.TurnID, q.ID}),
+		Answer:    answer,
 	}
 	kind := "answer"
 	if q.Kind == "approval" {

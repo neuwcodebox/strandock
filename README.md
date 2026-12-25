@@ -50,12 +50,12 @@ Edit `.env` before starting:
 
 | Variable | Purpose |
 | --- | --- |
-| `STRANDOCK_PUBLIC_URL` | Canonical external HTTPS URL used by workers, clients, and operator passkeys |
-| `STRANDOCK_ADMIN_TOKEN` | Worker enrollment, CLI administration, and operator passkey setup and recovery |
+| `STRANDOCK_PUBLIC_URL` | External HTTPS URL of the server |
+| `STRANDOCK_ADMIN_TOKEN` | Worker enrollment and operator access |
 | `STRANDOCK_CLIENT_TOKEN` | Direct thread execution and inspection |
 | `STRANDOCK_DRAFT_TOKEN` | Draft creation and inspection without execution |
 
-Generate a different strong random value for each token (for example, with `openssl rand -hex 32`). The Compose file binds the server to localhost; configure an HTTPS reverse proxy for external access. Server state is persisted in a Docker volume.
+Generate a different strong random value for each token (for example, with `openssl rand -hex 32`). The Compose file binds the server to localhost; configure an HTTPS reverse proxy matching `STRANDOCK_PUBLIC_URL`. If using a path prefix, strip it when forwarding requests. Server state is persisted in a Docker volume.
 
 ```sh
 docker compose up -d
@@ -142,15 +142,11 @@ strandock thread resume --id THREAD_ID --prompt "Investigate any problems you fo
 
 Thread creation returns a thread ID and an execution ID. A resumed thread uses its original worker and provider. Use `--help` for options, `--json` for automation, and `strandock thread read-file --id ARTIFACT_ID --output result.txt` to download a requested artifact. The [technical design](docs/TECH.md) describes the HTTP API.
 
-### Review drafts and provider requests
+### 4. Review requests (when needed)
 
-1. Open **Manage operator access** from a review link, or visit `/operator` under your configured public URL. Enter the administrator token and a device name, then select **Register passkey**. Follow the Windows Hello or phone fingerprint, face recognition, or PIN prompt.
-2. Open the original review link. A signed-in browser shows the draft or provider request immediately. Otherwise, select **Sign in with a passkey** to return to that review. The link identifies the request without authenticating anyone or starting an execution.
-3. Check the draft content, revision, and expiration, then select **Approve and execute**. For a provider question or permission request, submit the specific answer or decision. Sessions expire after 30 minutes of inactivity or 12 hours total. Work that has already been submitted continues.
+Drafts and provider approval requests include a review link. Set up operator access at `/operator` by registering a named passkey with the administrator token. Open the review link, sign in if needed, and approve the displayed request or answer the agent's question.
 
-To add a device, open the same operator page on that device and register another named passkey using the administrator token. You can also use a passkey already synced by your device's credential manager. Select **Sign out** on the operator page to end the current session. If a device is lost, sign in on another device and remove the lost passkey using the token. Without another passkey, use the token to remove all passkeys and register again. Recovery actions also sign out all browsers. Each review still offers token-based access for that request, and the administrator token works for the CLI.
-
-Use the exact HTTPS domain, port, and path prefix from `STRANDOCK_PUBLIC_URL` in your browser. The reverse proxy should terminate TLS and strip the configured path prefix before forwarding to Strandock. Changing the public origin requires enrolling passkeys at the new address.
+You can use the same operator page to register additional passkeys or revoke existing ones. The administrator token also works for individual reviews and recovery. Opening a review link alone never executes work.
 
 ## Operating Strandock
 
@@ -179,7 +175,5 @@ go build -o strandock ./cmd/strandock
 go test ./...
 docker compose -f compose.yaml -f compose.dev.yaml up -d --build
 ```
-
-The operator browser test runs an isolated HTTPS reverse proxy and a Chromium virtual authenticator. Install it with `python -m pip install playwright==1.66.1` and `python -m playwright install chromium`, then run `STRANDOCK_TEST_CHROMIUM=1 go test ./internal/server -run TestOperatorPasskeyChromium -count=1`. In PowerShell, set `$env:STRANDOCK_TEST_CHROMIUM = '1'` before the Go command.
 
 The [release workflow](.github/workflows/release.yml) publishes multi-architecture server images, signed workers, installers, and Compose examples. Maintainers configure `STRANDOCK_SIGNING_KEY` before publishing and enable [public GHCR package downloads](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).

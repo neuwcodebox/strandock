@@ -65,6 +65,11 @@ def form(page):
     }
 
 
+def provider_form(page, **fields):
+    return {name: page.locator(f'input[name="{name}"]').input_value()
+            for name in ("csrf", "execution", "turn")} | fields
+
+
 def api(context, method, url, *, headers=None, **options):
     # Playwright's API client uses OS DNS, unlike the isolated Chromium.
     # Connect to the same TLS proxy and send the browser's origin and cookies.
@@ -181,7 +186,7 @@ with sync_playwright() as playwright:
     expect(page.get_by_role("heading", name="Execution already submitted")).to_be_visible()
     expect(page.get_by_role("button", name="Approve and execute")).to_have_count(0)
 
-    provider = control("/provider")
+    provider = control("/provider/initial")
     # Expiry ends only browser authorization. The provider question and approval
     # still wait for an operator, and both share the fresh browser session.
     control("/advance/1801")
@@ -189,11 +194,33 @@ with sync_playwright() as playwright:
     expect(page.get_by_label("Answer", exact=True)).to_have_count(0)
     page.get_by_role("button", name="Sign in with a passkey").click()
     page.get_by_label("Answer", exact=True).fill("isolated test")
+    provider_session = session(context)["value"]
+    old_input = provider_form(page, action="questions", text_0="isolated test")
     page.get_by_role("button", name="Submit answers").click()
     expect(page.get_by_role("heading", name="Response submitted")).to_be_visible()
     page.goto(public + provider["approval"])
+    old_approval = provider_form(page, action="accept")
     page.get_by_role("button", name="Approve once").click()
     expect(page.get_by_role("heading", name="Response submitted")).to_be_visible()
+    assert control(f"/dispatch/{execution_id}", "GET") == {"start": 1, "answer": 1, "approve": 1}
+
+    assert control("/provider/resumed") == provider
+    for route, old_form in (("input", old_input), ("approval", old_approval)):
+        url = public + provider[route]
+        page.goto(url)
+        fresh = provider_form(page, **{key: value for key, value in old_form.items()
+                                      if key not in ("csrf", "execution", "turn")})
+        assert old_form["csrf"] == fresh["csrf"]
+        assert old_form["execution"] != fresh["execution"] and old_form["turn"] != fresh["turn"]
+        assert session(context)["value"] == provider_session
+        stale = submit(context, url, old_form)
+        assert stale.status == 409 and "execution or turn changed" in stale.text(), stale.text()
+        for _ in range(2):
+            response = submit(context, url, fresh)
+            assert response.ok, response.text()
+    assert control(f"/dispatch/{fresh['execution']}", "GET") == {"resume": 1, "answer": 1, "approve": 1}
+    # Refresh activity after the fixture's verification poll advances the clock.
+    assert page.goto(draft).ok
     for _ in range(24):
         control("/advance/1798")
         assert page.goto(draft).ok
