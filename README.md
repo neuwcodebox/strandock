@@ -2,7 +2,7 @@
 
 [English](README.md) · [한국어](README.ko.md) · [Releases](https://github.com/neuwcodebox/strandock/releases)
 
-![One AI client connects to Strandock and delegates work to a Windows workstation, a build runner, or a Linux server.](docs/assets/strandock-overview.svg)
+![Strandock connects an AI client to multiple Windows and Linux workers; choose an agent, model and effort, then execute and resume a thread, retrieve results, and manage worker updates.](docs/assets/strandock-overview.svg)
 
 **Give your AI access to the machines you already own.**
 

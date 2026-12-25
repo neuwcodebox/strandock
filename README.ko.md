@@ -2,7 +2,7 @@
 
 [English](README.md) · [한국어](README.ko.md) · [릴리스](https://github.com/neuwcodebox/strandock/releases)
 
-![하나의 AI 클라이언트가 Strandock을 통해 Windows PC, 빌드 워커, Linux 서버의 에이전트에 작업을 위임하는 모습.](docs/assets/strandock-overview.svg)
+![Strandock으로 AI 클라이언트와 여러 Windows·Linux 워커를 연결하고 에이전트·모델·추론 레벨을 선택해 스레드를 실행·재개하고 결과와 이벤트를 확인하는 흐름.](docs/assets/strandock-overview.svg)
 
 **내 AI가 내가 가진 컴퓨터에서 직접 일하게 하세요.**
 
