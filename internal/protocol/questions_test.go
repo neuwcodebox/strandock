@@ -7,12 +7,15 @@ import (
 	"testing"
 )
 
-func TestNativeInputDefaultsToOwnerAndBindsExactAnswers(t *testing.T) {
+func TestNativeInputBindsExactAnswers(t *testing.T) {
 	method := "item/tool/requestUserInput"
-	if !NativeApprovalMethod(method) {
-		t.Fatal("generic consent-capable input was not operator-only")
-	}
 	params := json.RawMessage(`{"questions":[{"id":"consent","question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	if !NativeRequestMethod(method) || OperatorQuestionMethod(method, params) || OperatorQuestionMethod("AskUserQuestion", params) {
+		t.Fatal("ordinary provider question was classified as operator-only")
+	}
+	if !OperatorQuestionMethod(method, json.RawMessage(`{"questions":[{"id":"secret","isSecret":true}]}`)) || !OperatorQuestionMethod("item/commandExecution/requestApproval", nil) {
+		t.Fatal("secret or permission request was not operator-only")
+	}
 	if err := ValidateQuestionResponse(method, params, json.RawMessage(`{"answers":{"consent":{"answers":["Yes"]}}}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -28,11 +31,11 @@ func TestNativeInputDefaultsToOwnerAndBindsExactAnswers(t *testing.T) {
 	}
 }
 
-func TestOfficialApprovalSchemasRestrictOneTimeGrants(t *testing.T) {
+func TestOfficialApprovalSchemasSupportSessionGrants(t *testing.T) {
 	for _, tc := range []struct{ method, valid, invalid string }{
-		{"item/commandExecution/requestApproval", `{"decision":"accept"}`, `{"decision":"acceptForSession"}`},
+		{"item/commandExecution/requestApproval", `{"decision":"acceptForSession"}`, `{"decision":"invalid"}`},
 		{"item/fileChange/requestApproval", `{"decision":"decline"}`, `{"decision":true}`},
-		{"item/permissions/requestApproval", `{"permissions":{},"scope":"turn"}`, `{"permissions":{},"scope":"session"}`},
+		{"item/permissions/requestApproval", `{"permissions":{},"scope":"session"}`, `{"permissions":{},"scope":"invalid"}`},
 		{"mcpServer/elicitation/request", `{"action":"decline"}`, `{"action":"execute"}`},
 	} {
 		t.Run(tc.method, func(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 
 	"fmt"
+	"github.com/neuwcodebox/strandock/internal/process"
 	"github.com/neuwcodebox/strandock/internal/provider"
 	"io"
 	"os/exec"
@@ -41,7 +42,7 @@ type rpc struct {
 }
 
 func openRPC(ctx context.Context, binary string) (*rpc, error) {
-	cmd := exec.CommandContext(ctx, binary, "app-server", "--listen", "stdio://")
+	cmd := process.CommandContext(ctx, binary, "app-server", "--listen", "stdio://")
 	in, e := cmd.StdinPipe()
 	if e != nil {
 		return nil, e

@@ -180,6 +180,9 @@ func workerCmd(ctx context.Context, args []string) error {
 			cfg.RetentionDays = o.retention
 		}
 		cfg.ReleasePublicKey = o.key
+		if !changed["workspace-root"] && os.Getenv("STRANDOCK_REGISTRATION_CODE") == "" {
+			o.workspaceRoot = prompt(r, fmt.Sprintf("Workspace root (Enter for %s)", cfg.WorkspaceRoot))
+		}
 		if o.workspaceRoot != "" {
 			cfg.WorkspaceRoot, e = filepath.Abs(o.workspaceRoot)
 			if e != nil {
@@ -198,6 +201,7 @@ func workerCmd(ctx context.Context, args []string) error {
 			return e
 		}
 		fmt.Println("Registered", cfg.ID)
+		fmt.Println("Workspace root:", cfg.WorkspaceRoot)
 		if o.installService {
 			exe, e := os.Executable()
 			if e != nil {

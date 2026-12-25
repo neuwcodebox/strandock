@@ -271,14 +271,14 @@ func TestInputControlSurvivesFullExecutionQueue(t *testing.T) {
 	if len(rep.Commands) != 1 {
 		t.Fatal(rep.Commands)
 	}
-	q := protocol.Question{ID: "q", Kind: "question", Method: "test", Params: json.RawMessage(`{"question":"Continue?"}`)}
+	q := protocol.Question{ID: "q", Kind: "question", Method: "item/tool/requestUserInput", Params: json.RawMessage(`{"questions":[{"id":"q","question":"Continue?"}]}`)}
 	poll([]string{rep.Commands[0].ID}, protocol.NewEvent(cred.ID, first.ThreadID, first.ExecutionID, "turn", "turn.started", nil),
 		protocol.NewEvent(cred.ID, first.ThreadID, first.ExecutionID, "turn", "thread.input_required", map[string]any{"question": q}))
 	_, err = c.Start(ctx, protocol.Start{WorkerID: cred.ID, Provider: "codex", Prompt: "queued", RequestID: "queued-task"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	answer := protocol.Control{ThreadID: first.ThreadID, ExecutionID: first.ExecutionID, TurnID: "turn", QuestionID: "q", RequestID: "answer", Answer: json.RawMessage(`{"answer":"yes"}`)}
+	answer := protocol.Control{ThreadID: first.ThreadID, ExecutionID: first.ExecutionID, TurnID: "turn", QuestionID: "q", RequestID: "answer", Answer: json.RawMessage(`{"answers":{"q":{"answers":["yes"]}}}`)}
 	if err = c.Control(ctx, "answer", answer, false); err != nil {
 		t.Fatal(err)
 	}

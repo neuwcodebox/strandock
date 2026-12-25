@@ -1,6 +1,6 @@
 // Native response constraints follow the official Codex app-server generated
-// JSON schemas (the schemas directory). Additional rules keep permission grants
-// one-time and bind input answers to the exact pending question identifiers.
+// JSON schemas (the schemas directory). Additional rules bind input answers and
+// provider-offered approval decisions to the exact pending request.
 package protocol
 
 import (
@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -26,15 +27,60 @@ var responseFiles = map[string]string{
 }
 var compiledSchemas sync.Map
 
-// NativeApprovalMethod deliberately defaults to operator review for model-authored
-// generic input. The provider schema has no trusted consent/authority discriminator.
-func NativeApprovalMethod(method string) bool {
+// NativeRequestMethod recognizes the supported Codex request contracts.
+func NativeRequestMethod(method string) bool {
 	_, ok := responseFiles[method]
 	return ok
 }
 
-func OperatorQuestionMethod(method string) bool {
-	return NativeApprovalMethod(method) || method == "AskUserQuestion"
+// OperatorQuestionMethod keeps actual permission grants, external elicitation
+// and secret inputs operator-only. Ordinary provider questions can be answered
+// by the authorized requesting client.
+func OperatorQuestionMethod(method string, params json.RawMessage) bool {
+	switch method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "mcpServer/elicitation/request":
+		return true
+	case "item/tool/requestUserInput", "tool/requestUserInput":
+		var request struct {
+			Questions []struct {
+				IsSecret bool `json:"isSecret"`
+			} `json:"questions"`
+		}
+		if json.Unmarshal(params, &request) != nil {
+			return true
+		}
+		for _, question := range request.Questions {
+			if question.IsSecret {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// An offered native approval decision can be relayed exactly, including a
+// session-scoped grant or a provider-proposed policy amendment.
+func validateApprovalDecision(params, decision json.RawMessage) error {
+	var request struct {
+		AvailableDecisions *[]json.RawMessage `json:"availableDecisions"`
+	}
+	var selected any
+	if json.Unmarshal(decision, &selected) != nil {
+		return errors.New("invalid approval decision")
+	}
+	if json.Unmarshal(params, &request) == nil && request.AvailableDecisions != nil {
+		for _, item := range *request.AvailableDecisions {
+			var offered any
+			if json.Unmarshal(item, &offered) == nil && reflect.DeepEqual(offered, selected) {
+				return nil
+			}
+		}
+		return errors.New("approval decision was not offered by the provider")
+	}
+	if _, ok := selected.(string); !ok {
+		return errors.New("policy amendment must be offered by the provider")
+	}
+	return nil
 }
 
 func ValidateQuestionResponse(method string, params, answer json.RawMessage) error {
@@ -94,20 +140,14 @@ func ValidateQuestionResponse(method string, params, answer json.RawMessage) err
 			}
 		}
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-		var decision string
-		if len(obj) != 1 || json.Unmarshal(obj["decision"], &decision) != nil || (decision != "accept" && decision != "decline" && decision != "cancel") {
-			return errors.New("explicit one-time approval decision required")
+		if len(obj) != 1 {
+			return errors.New("unexpected approval response fields")
 		}
+		return validateApprovalDecision(params, obj["decision"])
 	case "item/permissions/requestApproval":
 		for key := range obj {
 			if key != "permissions" && key != "scope" && key != "strictAutoReview" {
 				return errors.New("unexpected permission response field")
-			}
-		}
-		if v, ok := obj["scope"]; ok {
-			var scope string
-			if json.Unmarshal(v, &scope) != nil || scope != "turn" {
-				return errors.New("permission grants must be limited to the current turn")
 			}
 		}
 	case "mcpServer/elicitation/request":
@@ -144,7 +184,7 @@ func NormalizeQuestionEvent(event *Event) (Question, error) {
 	q.TurnID = event.TurnID
 	q.ReviewURL = ""
 	q.Kind = "question"
-	if event.Type == "thread.approval_required" || OperatorQuestionMethod(q.Method) {
+	if event.Type == "thread.approval_required" || OperatorQuestionMethod(q.Method, q.Params) {
 		q.Kind = "approval"
 		event.Type = "thread.approval_required"
 	}

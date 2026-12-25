@@ -445,7 +445,7 @@ func TestQuestionNormalizationMatchesMaterializedLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	turn := protocol.ID()
-	q := protocol.Question{ID: "q", Kind: "approval", Method: "AskUserQuestion", ExecutionID: r.ExecutionID, TurnID: turn, Params: json.RawMessage(`""`)}
+	q := protocol.Question{ID: "q", Kind: "approval", Method: "item/commandExecution/requestApproval", ExecutionID: r.ExecutionID, TurnID: turn, Params: json.RawMessage(`""`)}
 	raw, err := json.Marshal(q)
 	if err != nil {
 		t.Fatal(err)

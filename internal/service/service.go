@@ -5,8 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/neuwcodebox/strandock/internal/process"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,7 +22,7 @@ func unitPath() (string, error) {
 	return filepath.Join(dir, "systemd", "user", Name+".service"), nil
 }
 func run(ctx context.Context, cmd string, args ...string) error {
-	c := exec.CommandContext(ctx, cmd, args...)
+	c := process.CommandContext(ctx, cmd, args...)
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 	return c.Run()
@@ -66,15 +66,28 @@ func registerWindowsTask(ctx context.Context, name, exe, home string) error {
 	if strings.ContainsAny(exe+home, "\"") {
 		return errors.New("invalid Windows service path")
 	}
+	launcher := filepath.Join(home, "worker-launch.js")
+	if err := os.MkdirAll(home, 0700); err != nil {
+		return err
+	}
+	// Windows Script Host is a GUI executable; it starts the supervisor without
+	// allocating a console and propagates the exit status to Task Scheduler.
+	const launcherSource = `var args = WScript.Arguments;
+var shell = new ActiveXObject("WScript.Shell");
+WScript.Quit(shell.Run('"' + args(0) + '" worker start --home "' + args(1) + '"', 0, true));
+`
+	if err := os.WriteFile(launcher, []byte(launcherSource), 0600); err != nil {
+		return err
+	}
 	const script = `$ErrorActionPreference = 'Stop'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$action = New-ScheduledTaskAction -Execute $env:STRANDOCK_SERVICE_EXE -Argument ('worker start --home "' + $env:STRANDOCK_SERVICE_HOME + '"')
+$action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\wscript.exe') -Argument ('//B //Nologo //E:JScript "' + $env:STRANDOCK_SERVICE_LAUNCHER + '" "' + $env:STRANDOCK_SERVICE_EXE + '" "' + $env:STRANDOCK_SERVICE_HOME + '"')
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $env:STRANDOCK_SERVICE_NAME -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Strandock Worker' -Force | Out-Null`
-	c := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
-	c.Env = append(os.Environ(), "STRANDOCK_SERVICE_NAME="+name, "STRANDOCK_SERVICE_EXE="+exe, "STRANDOCK_SERVICE_HOME="+home)
+	c := process.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	c.Env = append(os.Environ(), "STRANDOCK_SERVICE_NAME="+name, "STRANDOCK_SERVICE_EXE="+exe, "STRANDOCK_SERVICE_HOME="+home, "STRANDOCK_SERVICE_LAUNCHER="+launcher)
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 	return c.Run()
