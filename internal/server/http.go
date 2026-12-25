@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"io"
 	"log/slog"
 	"net/http"
@@ -253,6 +252,11 @@ func reply(w http.ResponseWriter, v any, e error) {
 		jsonOut(w, 200, v)
 		return
 	}
+	status, detail := httpProblem(e)
+	jsonOut(w, status, detail)
+}
+
+func httpProblem(e error) (int, Problem) {
 	var p *Problem
 	if errors.As(e, &p) {
 		status := 400
@@ -270,15 +274,14 @@ func reply(w http.ResponseWriter, v any, e error) {
 		case "conflict", "offline", "unavailable", "expired", "files_missing":
 			status = 409
 		}
-		jsonOut(w, status, p)
-		return
+		return status, *p
 	}
 	if errors.Is(e, store.ErrNotFound) {
-		jsonOut(w, 404, Problem{"not_found", "not found"})
-		return
+		return 404, Problem{"not_found", "not found"}
 	}
-	jsonOut(w, 500, Problem{"internal", "internal service error"})
+	return 500, Problem{"internal", "internal service error"}
 }
+
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, protocol.MaxMessage)
 	dec := json.NewDecoder(r.Body)
@@ -398,46 +401,6 @@ func (h *HTTP) executeDraft(w http.ResponseWriter, r *http.Request) {
 	reply(w, v, e)
 }
 
-var approvalTemplate = template.Must(template.New("draft").Parse(`<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Strandock approval</title><body><h1>Review execution</h1><p>{{.ID}}</p><pre style="white-space:pre-wrap">{{.Details}}</pre><form method="post"><label>Operator access token <input name="token" type="password" required autocomplete="off"></label><button type="submit">Approve and execute</button></form></body></html>`))
-
-func (h *HTTP) approvalPage(w http.ResponseWriter, r *http.Request) {
-	// Token is never put into a URL or cookie. The initial page deliberately exposes no draft content.
-	// An operator authenticates using a Bearer header (CLI) or POST to review before any execution.
-	if h.role(r) != "admin" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
-		_ = template.Must(template.New("login").Parse(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Strandock</h1><form method="post"><input type="password" name="token" placeholder="Operator access token" required><button name="action" value="review">Review draft</button></form>`)).Execute(w, nil)
-		return
-	}
-	h.renderReview(w, r)
-}
-func (h *HTTP) renderReview(w http.ResponseWriter, r *http.Request) {
-	d, e := h.core.draft(r.Context(), r.PathValue("id"), false)
-	if e != nil {
-		reply(w, nil, e)
-		return
-	}
-	b, _ := json.MarshalIndent(d, "", "  ")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'")
-	_ = approvalTemplate.Execute(w, map[string]string{"ID": d.ID, "Details": string(b)})
-}
-func (h *HTTP) approvalSubmit(w http.ResponseWriter, r *http.Request) {
-	if origin := r.Header.Get("Origin"); origin != "" && strings.TrimSuffix(origin, "/") != strings.TrimSuffix(h.cfg.PublicURL, "/") {
-		reply(w, nil, problem("forbidden", "origin mismatch"))
-		return
-	}
-	if e := r.ParseForm(); e != nil || !same(r.PostForm.Get("token"), h.cfg.AdminToken) {
-		reply(w, nil, problem("unauthorized", "operator token required"))
-		return
-	}
-	if r.PostForm.Get("action") == "review" {
-		h.renderReview(w, r)
-		return
-	}
-	v, e := h.core.draft(r.Context(), r.PathValue("id"), true)
-	reply(w, v, e)
-}
 func (h *HTTP) connect(w http.ResponseWriter, r *http.Request) {
 	id := r.Header.Get("X-Worker-ID")
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -545,69 +508,4 @@ func (h *HTTP) prepareThreadView(view *ThreadView, draftOnly bool) {
 		q := &view.Thread.Questions[i]
 		q.ReviewURL = h.cfg.PublicURL + "/requests/" + url.PathEscape(view.Thread.ID) + "/" + url.PathEscape(q.ID)
 	}
-}
-
-var requestReview = template.Must(template.New("request").Parse(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Review provider request</h1><pre style="white-space:pre-wrap">{{.Details}}</pre><form method="post"><input type="hidden" name="execution" value="{{.Execution}}"><input type="hidden" name="turn" value="{{.Turn}}"><input type="hidden" name="request" value="{{.Request}}"><label>Operator token <input name="token" type="password" required></label><br><label>Decision or provider response JSON <textarea name="answer" required placeholder="{{.AnswerHint}}">{{.DefaultAnswer}}</textarea></label><button name="action" value="approve">Submit decision</button></form>`))
-
-func (h *HTTP) requestPage(w http.ResponseWriter, r *http.Request) {
-	if h.role(r) == "admin" {
-		h.renderRequest(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
-	_ = template.Must(template.New("requestLogin").Parse(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h1>Strandock provider request</h1><form method="post"><input type="password" name="token" placeholder="Operator access token" required><button name="action" value="review">Review</button></form>`)).Execute(w, nil)
-}
-func (h *HTTP) renderRequest(w http.ResponseWriter, r *http.Request) {
-	v, e := h.core.read(r.Context(), r.PathValue("thread"), "", 0, 1)
-	if e != nil {
-		reply(w, nil, e)
-		return
-	}
-	for _, q := range v.Thread.Questions {
-		if q.ID == r.PathValue("question") {
-			details, _ := json.MarshalIndent(q, "", "  ")
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'")
-			defaultAnswer, hint := protocol.QuestionResponseTemplate(q.Method, q.Params)
-			_ = requestReview.Execute(w, map[string]string{"Details": string(details), "Execution": v.Thread.ExecutionID, "Turn": q.TurnID, "Request": protocol.ID(), "DefaultAnswer": defaultAnswer, "AnswerHint": hint})
-			return
-		}
-	}
-	reply(w, nil, problem("not_found", "approval request no longer pending"))
-}
-func (h *HTTP) requestSubmit(w http.ResponseWriter, r *http.Request) {
-	if origin := r.Header.Get("Origin"); origin != "" && strings.TrimSuffix(origin, "/") != strings.TrimSuffix(h.cfg.PublicURL, "/") {
-		reply(w, nil, problem("forbidden", "origin mismatch"))
-		return
-	}
-	if e := r.ParseForm(); e != nil || !same(r.PostForm.Get("token"), h.cfg.AdminToken) {
-		reply(w, nil, problem("unauthorized", "operator token required"))
-		return
-	}
-	if r.PostForm.Get("action") == "review" {
-		h.renderRequest(w, r)
-		return
-	}
-	if r.PostForm.Get("action") != "approve" {
-		reply(w, nil, problem("invalid", "decision required"))
-		return
-	}
-	x := protocol.Control{ThreadID: r.PathValue("thread"), QuestionID: r.PathValue("question"), ExecutionID: r.PostForm.Get("execution"), TurnID: r.PostForm.Get("turn"), RequestID: r.PostForm.Get("request"), Answer: json.RawMessage(r.PostForm.Get("answer"))}
-	v, err := h.core.read(r.Context(), x.ThreadID, "", 0, 1)
-	if err != nil {
-		reply(w, nil, err)
-		return
-	}
-	for _, q := range v.Thread.Questions {
-		if q.ID == x.QuestionID {
-			kind := "answer"
-			if q.Kind == "approval" {
-				kind = "approve"
-			}
-			reply(w, map[string]bool{"accepted": true}, h.core.Control(r.Context(), kind, x, true))
-			return
-		}
-	}
-	reply(w, nil, problem("not_found", "provider request no longer pending"))
 }
