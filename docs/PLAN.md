@@ -4,10 +4,10 @@
 
 <!-- 진행 단계, 목표 일정·가용 시간, 장애와 남은 확인 사항을 간결하게 유지한다. 구현 상태와 검증 범위를 구분해 어디까지 확인했는지 밝힌다. -->
 
-- **현재 단계:** v0.1.5 운영 배포 및 첫 실사용 성공(2026-12-25). P6의 기본 종단 간 흐름을 확인했으며, 운영 신뢰성 및 예외 흐름 검증을 이어간다.
-- **실환경 확인:** 운영 Server에 Windows amd64/Linux arm64 Worker가 등록·연결되어 있으며 v0.1.5 및 인증된 Codex CLI 0.180.0(안정 버전)에서 실제 작업이 완료됐다. ChatGPT의 OAuth MCP 연결을 통해 Worker 탐색, 작업 시작·결과 조회·재개, 작업 폴더의 파일 유지, Linux Kubernetes 서비스 현황 조사까지 확인했다. 추가 검증에서 양 플랫폼의 명시 첨부·산출물 회수(바이트 비교), 동시 실행, 동일 요청 ID 중복 실행 방지, 실행 중 steer/interrupt, 모델·effort 변경 후 재개, 짧은 persistent goal 및 유한 background 감독·중단을 확인했다.
-- **자동 검증:** [v0.1.5 CI](https://github.com/neuwcodebox/strandock/actions/runs/51722345450), [서명 릴리스](https://github.com/neuwcodebox/strandock/actions/runs/51722350320), [README 개편 후 main CI](https://github.com/neuwcodebox/strandock/actions/runs/51729239720) 성공. 두 CI의 7개 작업(Windows/Linux 테스트·설치 계약, 3개 대상 cross-build, Claude 브리지, Docker readiness)이 모두 통과했다. 운영자 검토 폼 수정 후 [PR CI](https://github.com/neuwcodebox/strandock/actions/runs/51775538563)도 7개 작업 모두 통과했다. 실제 장기 실행·장애 복구·OS 자동 시작 등을 대신하지 않는다.
-- **발견한 문제·잔여 검증:** v0.1.5의 운영자 검토 폼에서 `origin mismatch` 발생([#12](https://github.com/neuwcodebox/strandock/pull/12) 수정, 배포 후 재검증 필요). 실제 Codex 일반 질문 도구는 기본 세션에서 노출되지 않아 입력·Provider 승인 응답은 미검증이다. 실행 중 서버/Worker/Provider 재시작·한도 회복, Webhook, 장기·복합 background 및 운영 자동 갱신·백업 복원, OAuth 갱신/취소, Claude 실계정은 아래 우선순위에 따라 확인한다.
+- **현재 단계:** v0.1.5 첫 실사용 성공 및 v0.1.6 수정 릴리스 운영 반영(2026-12-25). P6의 기본 종단 간 흐름을 확인했으며, 운영 신뢰성 및 예외 흐름 검증을 이어간다.
+- **실환경 확인:** 운영 Server에 Windows amd64/Linux arm64 Worker가 등록·연결되어 있고 v0.1.5에서 v0.1.6으로 자동 갱신됐다. 인증된 Codex CLI 0.180.0(안정 버전)에서 실제 작업이 완료됐다. ChatGPT의 OAuth MCP 연결을 통해 Worker 탐색, 작업 시작·결과 조회·재개, 작업 폴더의 파일 유지, Linux Kubernetes 서비스 현황 조사까지 확인했다. 추가 검증에서 양 플랫폼의 명시 첨부·산출물 회수(바이트 비교), 동시 실행, 동일 요청 ID 중복 실행 방지, 실행 중 steer/interrupt, 모델·effort 변경 후 재개, 짧은 persistent goal 및 유한 background 감독·중단을 확인했다.
+- **자동 검증:** [v0.1.5 CI](https://github.com/neuwcodebox/strandock/actions/runs/51722345450), [서명 릴리스](https://github.com/neuwcodebox/strandock/actions/runs/51722350320), [README 개편 후 main CI](https://github.com/neuwcodebox/strandock/actions/runs/51729239720) 성공. 두 CI의 7개 작업(Windows/Linux 테스트·설치 계약, 3개 대상 cross-build, Claude 브리지, Docker readiness)이 모두 통과했다. 운영자 검토 폼 수정 후 [PR CI](https://github.com/neuwcodebox/strandock/actions/runs/51775538563)와 [main CI](https://github.com/neuwcodebox/strandock/actions/runs/51775861386)의 7개 작업 및 [v0.1.6 서명 릴리스](https://github.com/neuwcodebox/strandock/actions/runs/51776039044)도 모두 성공했다. 실제 장기 실행·장애 복구·OS 자동 시작 등을 대신하지 않는다.
+- **발견한 문제·잔여 검증:** v0.1.5의 운영자 검토 폼에서 `origin mismatch` 발생([#12](https://github.com/neuwcodebox/strandock/pull/12) 수정, v0.1.6 운영 갱신 후 승인 재검증 필요). 실제 Codex 일반 질문 도구는 기본 세션에서 노출되지 않아 입력·Provider 승인 응답은 미검증이다. 실행 중 서버/Worker/Provider 재시작·한도 회복, Webhook, 장기·복합 background 및 실행 중 갱신 drain·실패 롤백·백업 복원, OAuth 갱신/취소, Claude 실계정은 아래 우선순위에 따라 확인한다.
 
 ## 개발 단계
 
@@ -61,10 +61,10 @@
 - **목표:** 운영자가 서버 배포와 초기 Worker 등록만으로 반복 운영할 수 있다.
 - **관련 요구사항:** F1, F7, F8, N2~N6
 - **선행 조건:** P2, P3, P4
-- **상태:** v0.1.5 서명 릴리스·운영 배포 및 실제 Worker 연결 확인 / 운영 갱신·복구 검증 대기
+- **상태:** v0.1.5 및 v0.1.6 서명 릴리스·운영 반영, Windows amd64/Linux arm64 자동 갱신 확인 / 실행 중 drain·복구 검증 대기
 - **주요 작업:** 게시 이미지 기반 Docker/Compose와 일관된 백업/복구, 버전·체크섬·공개키를 고정한 Windows PowerShell/Linux 셸 간편 설치·초기 설정(등록 및 접속·Provider 준비 진단), Windows 로그인/부팅 및 Linux systemd 설치·상태·해제, cross-platform release와 서명, Worker 버전 협상·안전한 종료/drain·갱신·롤백·오프라인 복귀 시 갱신과 서명 신뢰 루트/마이그레이션 복구, 릴리스 자동화/문서.
 - **완료 기준:** 실제 Windows/Linux Worker 간편 설치·초기 설정·자동 시작·실행 준비 진단, 업데이트 drain 중 실행 및 접수 보호, 성공/실패 롤백, 안전한 데이터 보존, 서버만 갱신한 뒤 호환 Worker 자동 갱신이 관찰된다.
-- **검증·완료 근거:** Docker/Compose 및 빌드, CLI 등록·서비스, OS별 릴리스·서명·해시/버전 검증, drain·supervisor 롤백 경로를 구현. 서명 테스트와 CI, 실제 Linux CLI 서버 교체 및 서명 Worker 자동 갱신·실패 롤백을 검증했다. 릴리스 설치 파일 생성과 체크섬 불일치·기존 설치 보호·등록/진단 계약을 fixture로 검증한다. [v0.1.5](https://github.com/neuwcodebox/strandock/releases/tag/v0.1.5) 릴리스 발행, 운영 Server 배포, Windows amd64/Linux arm64 Worker의 v0.1.5 연결과 실제 실행을 확인했다. [#7](https://github.com/neuwcodebox/strandock/pull/7)의 설정 자동 반영·안전한 재시작 및 버전별 실행 파일 배치는 자동 테스트로 검증했다. 운영 OS의 실제 부팅/로그인 자동 시작과 자동 갱신·drain·실패 롤백은 별도로 확인한다(현재 버전 일치만으로 자동 갱신 성공을 판단하지 않는다).
+- **검증·완료 근거:** Docker/Compose 및 빌드, CLI 등록·서비스, OS별 릴리스·서명·해시/버전 검증, drain·supervisor 롤백 경로를 구현. 서명 테스트와 CI, 실제 Linux CLI 서버 교체 및 서명 Worker 자동 갱신·실패 롤백을 검증했다. 릴리스 설치 파일 생성과 체크섬 불일치·기존 설치 보호·등록/진단 계약을 fixture로 검증한다. [v0.1.5](https://github.com/neuwcodebox/strandock/releases/tag/v0.1.5) 릴리스 발행, 운영 Server 배포, Windows amd64/Linux arm64 Worker의 v0.1.5 연결과 실제 실행을 확인했다. [#7](https://github.com/neuwcodebox/strandock/pull/7)의 설정 자동 반영·안전한 재시작 및 버전별 실행 파일 배치는 자동 테스트로 검증했다. v0.1.6은 서명 릴리스 발행 후 운영 Server 이미지만 교체했고, 개별 Worker 수동 조작 없이 Windows amd64/Linux arm64의 버전이 v0.1.5에서 v0.1.6으로 변경되고 연결·Provider 준비가 복구됨을 MCP 조회로 관찰했다. 실제 부팅/로그인 자동 시작 및 갱신 중 실행 보호(drain)·실패 롤백은 별도 확인한다.
 
 ### P6. 첫 실사용 종단 간 검증·릴리스
 - **목표:** 플랫폼과 클라이언트가 달라도 사용자에게 작업 결과가 도착하는 형태로 첫 릴리스를 완성한다.
@@ -75,7 +75,7 @@
 - **완료 기준:** 실제 목표 머신에서 원격 작업 결과와 후속 스레드 맥락, 에러 발생 시 통지, 반복 터치 없는 자율 실행이 검증되고 핵심 F/N의 증거가 남는다. CI 성공만으로 완료하지 않는다.
 - **검증·완료 근거 (2026-12-25):**
   - **실환경:** v0.1.5 운영 배포, Windows amd64/Linux arm64 Worker 온라인 및 인증된 Codex 실행. 각 플랫폼의 전용 작업 공간에서 파일을 생성·검증하고 같은 Thread를 재개하여 파일이 유지됨을 확인했다. ChatGPT에서 OAuth 연결 후 작업 위임·조회·재개 및 Linux Kubernetes 서비스 현황 조사를 수행해 결과를 수신했다. 첨부 문서 검증 작업도 완료됐다. 운영 조회 및 완료된 실행 기록에 근거하며 개인 환경 식별 정보나 작업 원문은 공개하지 않는다. 모델의 결과 보고는 Server의 독립적인 사실 검증을 의미하지 않는다.
-  - **추가 실사용 테스트:** Windows amd64와 Linux arm64에 테스트 스레드 5개를 동시에 실행했다. 명시 첨부 입력의 바이트 검증, 양 플랫폼 산출물 요청 및 실제 payload 바이트 일치, 같은 요청 ID로 재요청 시 기존 실행 반환, 모델/effort 변경 후 동일 Thread 재개, 실행 중 steer 결과 반영 및 중단, 짧은 persistent 요청 완료, 유한 background 종료·후속 Turn·실제 파일 회수 및 별도 background 실행 중단 후 예정 파일 미생성을 확인했다. 일반 질문 테스트는 native `request_user_input` 도구 미노출을 보고하고 `blocked`로 종료되어 질문 답변은 검증하지 못했다(다른 작업은 완료). 초안 생성/조회 시 실행 ID가 없음을 확인했으나 실제 승인 폼은 `origin mismatch`로 차단되었다. [#12](https://github.com/neuwcodebox/strandock/pull/12)에서 정확한 Origin·CSRF 검증은 유지하고 Referrer-Policy를 수정했으며 운영 배포 후 재검증한다.
+  - **추가 실사용 테스트:** Windows amd64와 Linux arm64에 테스트 스레드 5개를 동시에 실행했다. 명시 첨부 입력의 바이트 검증, 양 플랫폼 산출물 요청 및 실제 payload 바이트 일치, 같은 요청 ID로 재요청 시 기존 실행 반환, 모델/effort 변경 후 동일 Thread 재개, 실행 중 steer 결과 반영 및 중단, 짧은 persistent 요청 완료, 유한 background 종료·후속 Turn·실제 파일 회수 및 별도 background 실행 중단 후 예정 파일 미생성을 확인했다. 일반 질문 테스트는 native `request_user_input` 도구 미노출을 보고하고 `blocked`로 종료되어 질문 답변은 검증하지 못했다(다른 작업은 완료). 초안 생성/조회 시 실행 ID가 없음을 확인했으나 실제 승인 폼은 `origin mismatch`로 차단되었다. [#12](https://github.com/neuwcodebox/strandock/pull/12)에서 정확한 Origin·CSRF 검증은 유지하고 Referrer-Policy를 수정하고 v0.1.6을 배포했다. Server 갱신과 Worker 자동 갱신 이후 이전의 실행 전 초안과 원래 요청 내용이 유지됨을 조회로 확인했다. 갱신 전 Windows Thread를 갱신 후 재개하여 원래 입력·산출물의 바이트 일치를 확인했다. 배포 전 시작한 120초 테스트는 정상 완료했으나 갱신 시작과의 중첩은 관찰하지 못했으므로 실행 중 drain·재연결 검증으로 간주하지 않는다. 승인 폼의 실제 실행과 중복 승인 방지는 운영자 재검증이 필요하다.
   - **자동 검증:** OAuth discovery/DCR·일회용 연결 코드·PKCE·토큰 갱신/취소·MCP 리소스 격리([#8](https://github.com/neuwcodebox/strandock/pull/8)), 브라우저 callback CSP 회귀 테스트([#9](https://github.com/neuwcodebox/strandock/pull/9)). P2~P5의 fixture와 CI, [최초 검증 기록](history/2026-12-25-P1-provider-validation.md)도 참고한다. [#10](https://github.com/neuwcodebox/strandock/pull/10)에서 한·영 README를 실제 설치·사용 흐름에 맞게 갱신했다.
   - **추가 확인:** 아래 우선순위별 실환경 검증 항목을 충족하기 전에는 P6 전체 완료로 간주하지 않는다.
 
@@ -108,7 +108,7 @@
   - [ ] 클라이언트 종료 후 Webhook 완료/실패/질문 알림 수신 및 수신기 장애 후 재전송, 후속 결과 조회를 확인한다. OAuth access token 만료 후 갱신 및 취소·재연결도 실클라이언트에서 확인한다.
 - **우선순위 중간 — 장시간 실행·운영 수명 주기:**
   - [ ] 장시간 persistent goal 후속 Turn·하위 에이전트·복합/상시 background 감독 및 장시간 병렬 작업을 검증한다.
-  - [ ] Windows 로그인·Linux 부팅 자동 시작, 설정 반영/서비스 재시작, 서명 Worker 자동 갱신(draining 중 작업 유지 포함)·실패 롤백, 서버/Worker 백업 복원을 통제된 환경에서 확인한다. Linux amd64 운영 검증도 대상 환경이 확보되면 진행한다.
+  - [ ] Windows 로그인·Linux 부팅 자동 시작, 설정 반영/서비스 재시작, 서명 Worker 갱신 중 작업 유지(drain)·실패 롤백, 서버/Worker 백업 복원을 통제된 환경에서 확인한다. Linux amd64 운영 검증도 대상 환경이 확보되면 진행한다.
   - [ ] 장기 저장 공간 사용·보존 만료와 활성·보호 작업 공간 보존을 확인한다(P8).
 - **후속 — 선택 기능:**
   - [ ] Claude 실계정이 제공되면 실행·재개·질문/권한·중단 및 background 상태를 확인하고 Codex와의 capability 차이를 기록한다(P7).
