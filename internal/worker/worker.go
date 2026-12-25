@@ -52,9 +52,12 @@ func (r *running) shuttingDown() bool {
 }
 
 var ErrUpdateReady = errors.New("verified worker update ready")
+var ErrRestartReady = errors.New("worker restart ready")
 
 type Worker struct {
 	serverBackpressure bool
+	restarting         bool
+	restartReady       bool
 	controls           map[string]bool
 	wg                 sync.WaitGroup
 	update             *protocol.Release
@@ -91,7 +94,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	w.wg.Add(2)
 	go func() { defer w.wg.Done(); w.probeLoop(ctx) }()
-	go func() { defer w.wg.Done(); w.scheduleLoop(ctx) }()
+	go func() { defer w.wg.Done(); w.scheduleLoop(ctx, cancel) }()
 	var delay = time.Second
 	for ctx.Err() == nil {
 		started := time.Now()
@@ -116,6 +119,10 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	// Worker shutdown releases local processes but leaves recoverable execution journals intact; disconnect never cancels them.
 	w.mu.Lock()
+	if w.restartReady {
+		w.mu.Unlock()
+		return ErrRestartReady
+	}
 	for _, r := range w.live {
 		r.cancel()
 	}
@@ -337,7 +344,7 @@ func (w *Worker) connect(ctx context.Context) error {
 func (w *Worker) poll(ctx context.Context) (protocol.Poll, error) {
 	w.mu.Lock()
 	info := protocol.Worker{ID: w.cfg.ID, Name: w.cfg.Name, Description: w.cfg.Description, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: w.version, Slots: w.cfg.Slots, Running: len(w.live), Providers: append([]protocol.Provider{}, w.providers...)}
-	info.Draining = w.update != nil
+	info.Draining = w.update != nil || w.restarting
 	info.StorageBytes = w.storageBytes
 	info.Reason = strings.Trim(strings.Join([]string{w.storageReason, w.queueReason}, "; "), "; ")
 	w.mu.Unlock()
@@ -449,13 +456,21 @@ func (w *Worker) accept(ctx context.Context, r protocol.Reply) error {
 	}
 	return err
 }
-func (w *Worker) scheduleLoop(ctx context.Context) {
+func (w *Worker) scheduleLoop(ctx context.Context, cancel context.CancelFunc) {
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
+	reload := time.NewTicker(time.Second)
+	defer reload.Stop()
+	home := os.Getenv("STRANDOCK_HOME")
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-reload.C:
+			if w.checkRestart(home) {
+				cancel()
+				return
+			}
 		case <-tick.C:
 			func() {
 				defer func() {
@@ -517,7 +532,7 @@ func (w *Worker) schedule(ctx context.Context) {
 		}
 		w.mu.Lock()
 		_, busy := w.live[r.Command.Thread.ID]
-		full := len(w.live) >= w.cfg.Slots || w.update != nil || w.serverBackpressure
+		full := len(w.live) >= w.cfg.Slots || w.update != nil || w.restarting || w.serverBackpressure
 		if r.CancelOnly {
 			// Native cleanup is an emergency control, not a new model job.
 			full = len(w.live) >= w.cfg.Slots+protocol.EmergencyCleanupSlots

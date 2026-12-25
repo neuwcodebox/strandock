@@ -12,6 +12,8 @@ import (
 	"github.com/neuwcodebox/strandock/internal/protocol"
 )
 
+const RestartRequest = "restart-request"
+
 type Provider struct {
 	Binary string `json:"binary"`
 	Model  string `json:"model,omitempty"`

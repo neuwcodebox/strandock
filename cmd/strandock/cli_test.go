@@ -17,6 +17,7 @@ import (
 
 	"github.com/neuwcodebox/strandock/internal/config"
 	"github.com/neuwcodebox/strandock/internal/protocol"
+	"github.com/neuwcodebox/strandock/internal/service"
 )
 
 func captureRun(t *testing.T, args ...string) (stdout, stderr string, err error) {
@@ -59,7 +60,7 @@ func TestCLIHelpIncludesCommandsAndExamples(t *testing.T) {
 		want []string
 	}{
 		{"", []string{"server", "worker", "admin", "thread", "release", "version"}},
-		{"worker", []string{"register", "doctor", "configure worker", "configure provider", "service install", "service status", "service uninstall", "pin", "start", "run"}},
+		{"worker", []string{"register", "doctor", "configure worker", "configure provider", "service install", "service restart", "service status", "service uninstall", "pin", "start", "run"}},
 		{"admin", []string{"code", "revoke", "hook", "deliveries", "approve"}},
 		{"thread", []string{"workers", "list", "start", "read", "resume", "steer", "interrupt", "answer", "request-file", "read-file"}},
 		{"release", []string{"keygen", "public-key", "manifest"}},
@@ -80,7 +81,7 @@ func TestCLIHelpIncludesCommandsAndExamples(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"server", "worker register", "worker doctor", "worker configure worker",
-		"worker configure provider", "worker service install", "worker service status",
+		"worker configure provider", "worker service install", "worker service restart", "worker service status",
 		"worker service uninstall", "worker pin", "worker start", "worker run",
 		"admin code", "admin revoke", "admin hook", "admin deliveries", "admin approve",
 		"thread workers", "thread list", "thread start", "thread read", "thread resume",
@@ -380,5 +381,26 @@ func TestCLIControlRequestsPreserveProviderBoundaries(t *testing.T) {
 		if err != nil || !strings.Contains(out, "Request accepted") {
 			t.Errorf("%s %s: %q, %v", c[0], c[1], out, err)
 		}
+	}
+}
+
+func TestWorkerServiceRestartRequestsGracefulRestart(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Defaults(home)
+	cfg.Server, cfg.ID, cfg.Token, cfg.Name, cfg.Description = "http://127.0.0.1:1", "worker", "test-token", "test", "test"
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := service.InstanceLock(filepath.Join(home, "supervisor.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	out, _, err := captureRun(t, "worker", "service", "restart", "--home", home)
+	if err != nil || !strings.Contains(out, "restart requested") {
+		t.Fatalf("restart command failed: %s %v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, config.RestartRequest)); err != nil {
+		t.Fatal(err)
 	}
 }

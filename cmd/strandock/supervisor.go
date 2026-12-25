@@ -7,15 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/neuwcodebox/strandock/internal/process"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/neuwcodebox/strandock/internal/config"
+	"github.com/neuwcodebox/strandock/internal/process"
 	"github.com/neuwcodebox/strandock/internal/protocol"
 	"github.com/neuwcodebox/strandock/internal/release"
 	"github.com/neuwcodebox/strandock/internal/service"
@@ -70,7 +72,14 @@ func validateInstalled(home string, x installed, key string) error {
 		return e
 	}
 	if filepath.Dir(p) != root {
-		return errors.New("update path escapes update directory")
+		expected, err := installedPath(home, x.Release.Version)
+		if err != nil || p != expected {
+			return errors.New("update path escapes update directory")
+		}
+		dir, err := os.Lstat(filepath.Dir(p))
+		if err != nil || !dir.IsDir() || dir.Mode()&os.ModeSymlink != 0 {
+			return errors.New("invalid version directory")
+		}
 	}
 	if e = release.Verify(x.Release, key); e != nil {
 		return e
@@ -93,6 +102,75 @@ func validateInstalled(home string, x installed, key string) error {
 	}
 	return nil
 }
+
+var releaseVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+
+func installedPath(home, version string) (string, error) {
+	if !releaseVersion.MatchString(version) {
+		return "", errors.New("invalid release version")
+	}
+	name := "strandock"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Abs(filepath.Join(home, "updates", version, name))
+}
+
+// Preserve the signed source until the runtime pointer has been committed.
+// The stable executable name is independent of its version directory.
+func promoteInstalled(home string, x installed, key string) (installed, error) {
+	if err := validateInstalled(home, x, key); err != nil {
+		return x, err
+	}
+	dest, err := installedPath(home, x.Release.Version)
+	if err != nil {
+		return x, err
+	}
+	if x.Path == dest {
+		return x, nil
+	}
+	if err = os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+		return x, err
+	}
+	dir, err := os.Lstat(filepath.Dir(dest))
+	if err != nil || !dir.IsDir() || dir.Mode()&os.ModeSymlink != 0 {
+		return x, errors.New("invalid version directory")
+	}
+	promoted := x
+	promoted.Path = dest
+	if _, err = os.Lstat(dest); err == nil {
+		return promoted, validateInstalled(home, promoted, key)
+	} else if !os.IsNotExist(err) {
+		return x, err
+	}
+	src, err := os.Open(x.Path)
+	if err != nil {
+		return x, err
+	}
+	defer src.Close()
+	f, err := os.CreateTemp(filepath.Dir(dest), "stage-")
+	if err != nil {
+		return x, err
+	}
+	defer os.Remove(f.Name())
+	if _, err = io.Copy(f, src); err == nil {
+		err = f.Chmod(0700)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return x, err
+	}
+	if err = os.Rename(f.Name(), dest); err != nil {
+		return x, err
+	}
+	if err = validateInstalled(home, promoted, key); err != nil {
+		return x, err
+	}
+	return promoted, nil
+}
+
 func supervise(ctx context.Context, home string) error {
 	configWorker, e := config.Load(home)
 	if e != nil {
@@ -114,6 +192,12 @@ func supervise(ctx context.Context, home string) error {
 	if x, e := readInstall(activeFile); e == nil && validateInstalled(home, x, configWorker.ReleasePublicKey) == nil {
 		installedVersion = x
 		current = x.Path
+		if promoted, err := promoteInstalled(home, x, configWorker.ReleasePublicKey); err == nil && promoted.Path != x.Path {
+			if err = writeInstall(activeFile, promoted); err == nil {
+				installedVersion, current = promoted, promoted.Path
+				_ = os.Remove(x.Path)
+			}
+		}
 	}
 	delay := time.Second
 	for ctx.Err() == nil {
@@ -129,20 +213,18 @@ func supervise(ctx context.Context, home string) error {
 			return ctx.Err()
 		}
 		var exit *exec.ExitError
+		if errors.As(e, &exit) && exit.ExitCode() == 76 {
+			delay = time.Second
+			continue
+		}
 		if errors.As(e, &exit) && exit.ExitCode() == 75 {
 			x, err := readInstall(candidateFile)
 			if err == nil {
 				err = validateInstalled(home, x, configWorker.ReleasePublicKey)
 			}
+			stagePath := x.Path
 			if err == nil {
-				// On Windows the running executable cannot be overwritten; keep versioned, verified files.
-				// On all platforms, atomic pointer switch leaves the previous binary unchanged.
-				if filepath.Ext(current) == ".exe" && filepath.Ext(x.Path) != ".exe" {
-					dest := x.Path + ".exe"
-					if err = os.Rename(x.Path, dest); err == nil {
-						x.Path = dest
-					}
-				}
+				x, err = promoteInstalled(home, x, configWorker.ReleasePublicKey)
 			}
 			if err == nil {
 				x.Previous = current
@@ -154,6 +236,9 @@ func supervise(ctx context.Context, home string) error {
 					installedVersion = x
 					current = x.Path
 					_ = os.Remove(candidateFile)
+					if stagePath != x.Path {
+						_ = os.Remove(stagePath)
+					}
 					delay = time.Second
 					continue
 				}
