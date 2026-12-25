@@ -93,6 +93,12 @@ func TestMCPAuthorizationCodeLifecycle(t *testing.T) {
 	verifier := strings.Repeat("x", 43)
 	sum := sha256.Sum256([]byte(verifier))
 	params := url.Values{"client_id": {registered.ID}, "redirect_uri": {mcpRedirect}, "resource": {issuer + "/mcp"}, "scope": {mcpScope}, "state": {"test-state"}, "response_type": {"code"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"}, "owner_code": {owner.Code}}
+	params.Del("owner_code")
+	res, _ = do("GET", "/oauth/authorize?"+params.Encode(), "", "", "")
+	params.Set("owner_code", owner.Code)
+	if res.StatusCode != 200 || !strings.Contains(res.Header.Get("Content-Security-Policy"), "form-action 'self' "+mcpRedirect+";") {
+		t.Fatalf("OAuth form must permit the exact registered callback: %s", res.Header.Get("Content-Security-Policy"))
+	}
 	params.Set("redirect_uri", "https://invalid.example/callback")
 	res, _ = postForm("/oauth/authorize", params)
 	if res.StatusCode != 400 {
