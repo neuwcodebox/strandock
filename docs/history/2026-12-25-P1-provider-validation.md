@@ -1,13 +1,17 @@
 # Provider 계약 및 최초 통합 검증
 
-## 실제 환경 확인
+이 문서는 P1 당시의 초기 검증 결과를 보존한다. 현재 검증 상태는 [PLAN의 P6](../PLAN.md#p6-첫-실사용-종단-간-검증릴리스)를 기준으로 한다.
+
+이후 [#5](https://github.com/neuwcodebox/strandock/pull/5)에서 `disableImplicitProjectTrust`의 실험 스키마 검사와 명시적 비신뢰 override를 제거하고 안정 App Server의 기본 프로젝트 신뢰·권한·샌드박스 설정을 따르도록 변경했다. [#6](https://github.com/neuwcodebox/strandock/pull/6)에서는 일반 질문을 의뢰 클라이언트가 답할 수 있게 하고 실권한 승인·비밀 입력·외부 MCP elicitation은 운영자 검토로 분리했으며 Provider가 제시한 승인 범위를 검증해 전달한다. 따라서 아래의 구버전 실행 차단, 신뢰 가드, 일반 입력의 기본 운영자 검토 및 일회성 승인만 허용한다는 테스트는 당시의 계약이며 현재 필수 조건이 아니다. 해당 변경 이후 안정 Codex의 실제 실행·재개 및 ChatGPT OAuth 연결은 P6에서 확인했다.
+
+## 실제 환경 확인 (P1 당시)
 
 - Go 1.27.5 Linux에서 `go test ./...`, `go vet ./...`, `gofmt` 확인. 공식 MCP Go SDK의 클라이언트→HTTP 서버→WebSocket Worker 통합 테스트, 별도 subprocess를 구동하는 App Server JSON-RPC fixture를 사용했다.
-- Codex CLI 0.172.0-alpha.2의 App Server 공식 JSON schema를 생성하고 시작/재개/중단/goal/질문 및 experimental background terminal 메서드를 대조했다. 별도 테스트 홈으로 실제 initialize, model/list(11개 모델), account/read가 응답했다. 인증이 없는 별도 테스트 홈은 작업 수행이 불가능했고 실제 thread/start는 실행 환경의 sandbox helper socket 제약으로 실패했다. 사용자의 기존 세션/인증 저장소는 변경하지 않았다. 이후 별도 설치한 Codex CLI 0.181.0-alpha.18의 공식 실험 스키마에서 프로젝트 신뢰 방지 필드를 확인하고, 인증 없는 테스트 홈에서 실제 `thread/start`를 실행해 첨부된 `.codex/config.toml`의 모델 override가 무시되는 것을 검증했다. 모델 Turn은 보내지 않았으며 저장된 rollout이 없는 세션의 실제 재개는 거부됐다. 구버전 0.172.0-alpha.2에는 해당 필드가 없으므로 실행을 차단한다.
+- Codex CLI 0.172.0-alpha.2의 App Server 공식 JSON schema를 생성하고 시작/재개/중단/goal/질문 및 experimental background terminal 메서드를 대조했다. 별도 테스트 홈으로 실제 initialize, model/list(11개 모델), account/read가 응답했다. 인증이 없는 별도 테스트 홈은 작업 수행이 불가능했고 실제 thread/start는 실행 환경의 sandbox helper socket 제약으로 실패했다. 사용자의 기존 세션/인증 저장소는 변경하지 않았다. 이후 별도 설치한 Codex CLI 0.181.0-alpha.18의 공식 실험 스키마에서 프로젝트 신뢰 방지 필드를 확인하고, 인증 없는 테스트 홈에서 실제 `thread/start`를 실행해 첨부된 `.codex/config.toml`의 모델 override가 무시되는 것을 검증했다. 모델 Turn은 보내지 않았으며 저장된 rollout이 없는 세션의 실제 재개는 거부됐다. 당시에는 구버전 0.172.0-alpha.2에 해당 필드가 없어 실행을 차단했다(이 조건은 이후 #5에서 제거).
 - Linux의 실제 빌드된 CLI와 별도 Server/Worker 프로세스를 구동해 일회용 등록, supervisor, 32 슬롯, Provider 목록 조회를 확인했다(Codex 11개 모델·로그인 필요, Claude 5개 모델·준비 상태). 실제 사용자 권한으로 모델을 호출한 결과는 없다. Windows/ARM64 실제 Worker 서비스 및 Claude 구독/인증 환경은 이 검증 시 연결되어 있지 않았다.
 - Claude 공식 SDK를 실제 설치하고 의존성·브리지 문법·초기화 및 5개 모델의 목록/계정 준비 조회를 확인했다. 작업 폴더 설정을 비활성화하고 strict MCP를 적용한 상태에서도 실제 probe 조회가 성공했다. 실제 모델 호출은 하지 않았다. 실행 권한이 있는 환경에서 실제 question/permission, resume, background 상태를 검증해야 한다.
 
-## 자동 검증 범위
+## 초기 자동 검증 범위
 
 - `TestRemoteThreadLifecycle`: 공식 MCP 클라이언트, Worker 일회용 등록과 인증, 시작/조회/재개 및 파일 유지, 동시 작업 및 질문, 초안 전용 직접 실행 및 파일 접근 거부와 승인, 중복 요청, MCP의 실제 JSON 질문/응답·파일 첨부와 산출물 조회.
 - `TestWorkerReconnectAfterServerStop`: 서버 중단/재기동 시 Worker 연결 복구 및 기존 요청 처리.
@@ -30,8 +34,8 @@
 - 임시 키로 서명한 Linux v0.1.1 바이너리를 별도 서버에서 배포해 v0.1.0 Worker 자동 갱신 및 실 heartbeat 성공을 확인했다. 이어서 실패하도록 만든 임시 v0.1.2 아티팩트를 서명·배포하고, v0.1.1로 롤백되어 이전 서명 실행 파일의 활성 포인터가 복원됨을 확인했다. 실제 운영 키·서버는 변경하지 않았다.
 - CI: Linux/Windows 실제 러너의 테스트, Linux amd64/arm64·Windows amd64 cross-build, Claude 브리지 문법과 의존성, Docker 이미지 준비 상태. 최초 Windows CI의 포맷 확인은 checkout의 CRLF 차이로 실패하여 Go 파일의 LF를 명시했고, 이후 CI 7개 작업(Windows 및 Linux 테스트, 3개 cross-build, Claude 브리지, Docker readiness)이 모두 통과했다. 추가로 Linux race detector와 로컬 OS 잠금 및 복구 시 파일 보존 테스트를 진행했다.
 
-## 출시 전 확인 항목
+## 당시 출시 전 확인 항목
 
-실제 로그인된 Provider의 무인 실행·결과·질문·복구·후속 Turn 및 운영체제 자동 시작/업데이트/롤백, 실제 Webhook 수신 및 실제 위임용 MCP 클라이언트 연결은 출시 전에 P6에서 확인한다. 모델의 구조화된 검증 보고서는 remote agent의 검증 결과이며 서버가 외부 사실을 독립적으로 확인했다는 의미는 아니다. 장기간 남기는 background 작업은 실제 실행 상태를 보존하며, 초기 버전은 해당 처리 종료 후 같은 Thread를 재개한다.
+P1 시점에는 실제 로그인된 Provider의 무인 실행·결과·질문·복구·후속 Turn 및 운영체제 자동 시작/업데이트/롤백, 실제 Webhook 수신 및 실제 위임용 MCP 클라이언트 연결을 후속 P6 검증 대상으로 정했다. v0.1.5 출시 이후 실제 확인 범위와 잔여 검증은 [PLAN](../PLAN.md)을 참고한다. 모델의 구조화된 검증 보고서는 remote agent의 검증 결과이며 서버가 외부 사실을 독립적으로 확인했다는 의미는 아니다. 장기간 남기는 background 작업은 실제 실행 상태를 보존하며, 초기 버전은 해당 처리 종료 후 같은 Thread를 재개한다.
 
 기존 외부 세션의 임의 등록은 독립 Workspace를 보장할 수 있는 공식 세션 이전 기능이 확인될 때 도입한다.
