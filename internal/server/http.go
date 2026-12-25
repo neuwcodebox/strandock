@@ -71,6 +71,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	}
 	direct, draft := h.mcp(false), h.mcp(true)
 	mux := http.NewServeMux()
+	h.registerOAuth(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { jsonOut(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("GET /readyz", h.ready)
 	mux.HandleFunc("POST /v1/register", h.publicBody(8<<10, h.register))
@@ -105,6 +106,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 		case "draft":
 			h.authBody(draft.ServeHTTP)(w, r)
 		default:
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp", scope="%s"`, h.issuer(), mcpScope))
 			jsonOut(w, 401, Problem{"unauthorized", "authentication required"})
 		}
 	}))
@@ -225,6 +227,8 @@ func (h *HTTP) role(r *http.Request) string {
 		return "client"
 	case same(tok, h.cfg.DraftToken):
 		return "draft"
+	case r.URL.Path == "/mcp" && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") && h.oauthAuthorized(r.Context(), tok):
+		return "client"
 	}
 	return ""
 }

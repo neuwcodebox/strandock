@@ -42,7 +42,12 @@ func tool[In, Out any](s *mcp.Server, name, desc string, fn func(context.Context
 	if err != nil {
 		panic(err)
 	}
-	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc, InputSchema: input, OutputSchema: output}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
+	var annotations *mcp.ToolAnnotations
+	switch name {
+	case "list_workers", "list_threads", "read_thread", "read_thread_draft", "read_artifact":
+		annotations = &mcp.ToolAnnotations{ReadOnlyHint: true}
+	}
+	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc, InputSchema: input, OutputSchema: output, Annotations: annotations}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
 		out, e := fn(ctx, in)
 		return nil, out, e
 	})

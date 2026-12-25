@@ -133,6 +133,8 @@ func clientFlags(op string) (*flag.FlagSet, *clientOptions, string, string) {
 	switch op {
 	case "admin code":
 		summary, example = "Issue a one-time worker registration code (valid for 15 minutes).", "admin code"
+	case "admin mcp-code":
+		summary, example = "Issue a one-time OAuth MCP connection code (valid for 15 minutes).", "admin mcp-code"
 	case "admin revoke":
 		id("worker")
 		summary, example = "Revoke a worker's credentials.", "admin revoke --id WORKER_ID"
@@ -246,6 +248,8 @@ func (o *clientOptions) request(op string, persistent *bool) (clientRequest, err
 	switch op {
 	case "admin code":
 		return post("/v1/admin/codes", struct{}{}), nil
+	case "admin mcp-code":
+		return post("/v1/admin/mcp-codes", struct{}{}), nil
 	case "admin revoke":
 		if err := requireID(); err != nil {
 			return clientRequest{}, err
