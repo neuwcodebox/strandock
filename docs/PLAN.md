@@ -44,9 +44,9 @@
 - **관련 요구사항:** F2~F4, F6, N1~N3, N5, N6
 - **선행 조건:** P1, P2
 - **상태:** 구현 및 프로토콜 테스트
-- **주요 작업:** 공식 App Server 어댑터, 세션·Turn 매핑/실행, Thread별 독립 Workspace 자동 생성, 직접 실행 및 읽기/검색/재개/지시/중단, Provider 질문·선택지·응답 매핑/승인 경로 및 다른 Thread 비차단, 모델·effort 시작/재개 설정, 초안 등록·검토·일회 실행, 운영자 승인 페이지.
+- **주요 작업:** 공식 App Server 어댑터, 세션·Turn 매핑/실행, Thread별 독립 Workspace 자동 생성, 직접 실행 및 읽기/검색/재개/지시/중단, Provider 질문·선택지·응답 매핑/승인 경로 및 다른 Thread 비차단, 모델·effort 시작/재개 설정, 초안 등록·검토·일회 실행, 운영자 승인 페이지(요청 범위가 정해진 단기 세션·승인/질문 폼), 사람이 읽기 쉬운 CLI와 자동화용 JSON 출력.
 - **완료 기준:** Windows/Linux 실제 Provider에서 독립 작업 폴더 병렬 실행과 각각 작업 완료 및 같은 Thread 재개(모델·effort 유지/변경 포함), 입력/승인 처리, 중단 및 경합 방지, 초안 전용 권한·불변 요청과 승인 전 실행 거부가 검증된다.
-- **검증·완료 근거:** 공식 MCP SDK 연동, 가상 Provider와 Thread 재개·입력·병렬 실행·초안 승인·중복 방지, App Server 프로토콜 fixture의 실제 subprocess 테스트. 실제 모델 호출은 P6.
+- **검증·완료 근거:** 공식 MCP SDK 연동, 가상 Provider와 Thread 재개·입력·병렬 실행·초안 승인·중복 방지, App Server 프로토콜 fixture의 실제 subprocess 테스트, CLI HTTP 경계와 운영자 검토 페이지의 인증·응답·만료 및 stale request 방지 테스트. 실제 모델 호출은 P6.
 
 ### P4. 무인 실행·복구 및 이벤트 전달
 - **목표:** 사용자가 제출한 작업이 연결·일시 오류로 조용히 중단되지 않고 실제 결과를 전달한다.
@@ -62,9 +62,9 @@
 - **관련 요구사항:** F1, F7, F8, N2~N6
 - **선행 조건:** P2, P3, P4
 - **상태:** 구현 / 실제 설치·갱신 검증 대기
-- **주요 작업:** Docker/Compose와 일관된 백업/복구, Windows PowerShell/Linux 셸 간편 설치·초기 설정(등록 및 접속·Provider 준비 진단), Windows 로그인/부팅 및 Linux systemd 설치·상태·해제, cross-platform release와 서명, Worker 버전 협상·안전한 종료/drain·갱신·롤백·오프라인 복귀 시 갱신과 서명 신뢰 루트/마이그레이션 복구, 릴리스 자동화/문서.
+- **주요 작업:** 게시 이미지 기반 Docker/Compose와 일관된 백업/복구, 버전·체크섬·공개키를 고정한 Windows PowerShell/Linux 셸 간편 설치·초기 설정(등록 및 접속·Provider 준비 진단), Windows 로그인/부팅 및 Linux systemd 설치·상태·해제, cross-platform release와 서명, Worker 버전 협상·안전한 종료/drain·갱신·롤백·오프라인 복귀 시 갱신과 서명 신뢰 루트/마이그레이션 복구, 릴리스 자동화/문서.
 - **완료 기준:** 실제 Windows/Linux Worker 간편 설치·초기 설정·자동 시작·실행 준비 진단, 업데이트 drain 중 실행 및 접수 보호, 성공/실패 롤백, 안전한 데이터 보존, 서버만 갱신한 뒤 호환 Worker 자동 갱신이 관찰된다.
-- **검증·완료 근거:** Docker/Compose 및 빌드, CLI 등록·서비스, OS별 릴리스·서명·해시/버전 검증, drain·supervisor 롤백 경로를 구현. 서명 테스트와 CI, 실제 Linux CLI 서버 교체 및 서명 Worker 자동 갱신·실패 롤백을 검증했다. 운영 Windows/Linux의 실제 OS autostart와 ARM64 갱신은 P6.
+- **검증·완료 근거:** Docker/Compose 및 빌드, CLI 등록·서비스, OS별 릴리스·서명·해시/버전 검증, drain·supervisor 롤백 경로를 구현. 서명 테스트와 CI, 실제 Linux CLI 서버 교체 및 서명 Worker 자동 갱신·실패 롤백을 검증했다. 릴리스 설치 파일 생성과 체크섬 불일치·기존 설치 보호·등록/진단 계약을 fixture로 검증한다. 공개 릴리스 발행과 운영 Windows/Linux의 실제 OS autostart 및 ARM64 갱신은 P6.
 
 ### P6. 첫 실사용 종단 간 검증·릴리스
 - **목표:** 플랫폼과 클라이언트가 달라도 사용자에게 작업 결과가 도착하는 형태로 첫 릴리스를 완성한다.

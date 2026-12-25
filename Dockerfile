@@ -7,6 +7,7 @@ COPY internal ./internal
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /strandock ./cmd/strandock
 FROM alpine:3.23
+LABEL org.opencontainers.image.source="https://github.com/neuwcodebox/strandock"
 RUN apk add --no-cache ca-certificates && mkdir -p /data /releases && chown -R 65532:65532 /data /releases
 COPY --from=build /strandock /usr/local/bin/strandock
 COPY releases/ /releases/

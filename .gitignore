@@ -18,6 +18,9 @@ Desktop.ini
 *.test
 *.out
 coverage.out
+/releases/*
+!/releases/.gitkeep
+__pycache__/
 
 # Runtime state, local workspaces and credentials.
 /data/

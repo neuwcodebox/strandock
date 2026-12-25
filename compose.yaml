@@ -1,6 +1,6 @@
 services:
   strandock:
-    build: .
+    image: ghcr.io/neuwcodebox/strandock:${STRANDOCK_VERSION:-latest}
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"

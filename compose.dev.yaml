@@ -1,0 +1,6 @@
+# Optional development overlay. Production uses the published image in compose.yaml.
+services:
+  strandock:
+    image: strandock:dev
+    build: .
+    pull_policy: never

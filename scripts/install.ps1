@@ -1,29 +1,43 @@
 param(
- [Parameter(Mandatory=$true)][string]$ReleaseUrl,
- [Parameter(Mandatory=$true)][string]$Sha256,
  [string]$Server,
  [string]$Name,
- [string]$Description,
- [string]$ReleaseKey
+ [string]$Description
 )
-$ErrorActionPreference = "Stop"
-if (-not $ReleaseUrl.StartsWith("https://")) { throw "HTTPS required" }
-$dir = Join-Path $env:LOCALAPPDATA "Strandock"
+$ErrorActionPreference = 'Stop'
+$version = '@RELEASE_VERSION@'
+$releaseKey = '@RELEASE_PUBLIC_KEY@'
+$sha256 = '@WINDOWS_AMD64_SHA256@'
+if ($version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Use the installer attached to a Strandock release.' }
+if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [System.Runtime.InteropServices.Architecture]::X64) { throw 'Unsupported platform. Windows amd64 is supported.' }
+$releaseUrl = "https://github.com/neuwcodebox/strandock/releases/download/$version/strandock-windows-amd64.exe"
+$dir = Join-Path $env:LOCALAPPDATA 'Strandock'
+$dest = Join-Path $dir 'strandock.exe'
+# Let the existing Worker supervisor handle subsequent updates.
+if (Test-Path -LiteralPath $dest) { throw "Strandock is already installed at $dest. Use its worker commands to finish registration or inspect the existing installation." }
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
-$tmp = Join-Path $dir "strandock-download.tmp"
+$tmp = Join-Path $dir ('strandock-download-' + [Guid]::NewGuid().ToString('N') + '.tmp')
 try {
- Invoke-WebRequest -Uri $ReleaseUrl -OutFile $tmp
- if ((Get-FileHash -Path $tmp -Algorithm SHA256).Hash -ne $Sha256) { throw "Checksum mismatch" }
- $dest = Join-Path $dir "strandock.exe"
- Move-Item $tmp $dest -Force
- $params = @("worker","register","--service")
- if ($Server) { $params += @("--server",$Server) }
- if ($Name) { $params += @("--name",$Name) }
- if ($Description) { $params += @("--description",$Description) }
- if ($ReleaseKey) { $params += @("--release-key",$ReleaseKey) }
+ Invoke-WebRequest -UseBasicParsing -Uri $releaseUrl -OutFile $tmp
+ if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne $sha256) { throw 'Checksum mismatch' }
+ # File.Move without overwrite protects a concurrent installation.
+ [System.IO.File]::Move($tmp, $dest)
+ $params = @('worker','register','--service','--release-key',$releaseKey)
+ if ($Server) { $params += @('--server',$Server) }
+ if ($Name) { $params += @('--name',$Name) }
+ if ($Description) { $params += @('--description',$Description) }
  & $dest @params
- if ($LASTEXITCODE -ne 0) { throw "Registration failed" }
+ if ($LASTEXITCODE -ne 0) { throw 'Registration or service setup failed. The installed executable can be used to continue setup.' }
+ try {
+  $userPath = [Environment]::GetEnvironmentVariable('Path','User')
+  if (($userPath -split ';') -notcontains $dir) {
+   $newPath = (($userPath, $dir) | Where-Object { $_ }) -join ';'
+   [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+  }
+ } catch { Write-Warning "To use strandock directly in new terminals, add $dir to your user PATH." }
+ if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
+ & $dest worker doctor
+ if ($LASTEXITCODE -ne 0) { Write-Warning 'Worker installed; diagnostics reported an error.' }
  Write-Host "Installed $dest"
 } finally {
- if (Test-Path $tmp) { Remove-Item $tmp -Force }
+ if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
 }

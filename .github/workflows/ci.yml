@@ -25,6 +25,8 @@ jobs:
         run: test -z "$(gofmt -l cmd internal)"
       - run: go vet ./...
       - run: go test ./...
+      - name: Test release installation
+        run: python scripts/test_installers.py
   cross-build:
     runs-on: ubuntu-latest
     strategy:
@@ -58,6 +60,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Validate production and development Compose
+        env:
+          STRANDOCK_VERSION: v1.2.3
+          STRANDOCK_ADMIN_TOKEN: ci-admin-0000000000000000000000000000
+          STRANDOCK_CLIENT_TOKEN: ci-client-00000000000000000000000000
+          STRANDOCK_DRAFT_TOKEN: ci-draft-000000000000000000000000000
+        run: |
+          test "$(docker compose config --images)" = 'ghcr.io/neuwcodebox/strandock:v1.2.3'
+          test "$(docker compose -f compose.yaml -f compose.dev.yaml config --images)" = 'strandock:dev'
       - run: docker build -t strandock:ci .
       - name: Verify container readiness
         shell: bash

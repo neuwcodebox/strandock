@@ -21,23 +21,23 @@ jobs:
         env:
           STRANDOCK_SIGNING_KEY: ${{ secrets.STRANDOCK_SIGNING_KEY }}
         run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Use a stable vMAJOR.MINOR.PATCH release tag."; exit 1; }
           test -n "$STRANDOCK_SIGNING_KEY" || { echo "Configure STRANDOCK_SIGNING_KEY before publishing."; exit 1; }
           go build -trimpath -o /tmp/strandock-sign ./cmd/strandock
           mkdir -p releases
+          manifests=$(mktemp)
+          trap 'rm -f "$manifests"' EXIT
           for pair in linux/amd64 linux/arm64 windows/amd64; do
             os=${pair%/*}
             arch=${pair#*/}
             name="strandock-${os}-${arch}"
             if [ "$os" = windows ]; then name="$name.exe"; fi
             GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME" -o "releases/$name" ./cmd/strandock
-            /tmp/strandock-sign release manifest --file "releases/$name" --version "$GITHUB_REF_NAME" --os "$os" --arch "$arch" --url "/v1/releases/$name" >> /tmp/strandock-manifests.jsonl
+            /tmp/strandock-sign release manifest --file "releases/$name" --version "$GITHUB_REF_NAME" --os "$os" --arch "$arch" --url "/v1/releases/$name" >> "$manifests"
           done
-          jq -s . /tmp/strandock-manifests.jsonl > releases/manifest.json
+          jq -s . "$manifests" > releases/manifest.json
           (cd releases && sha256sum strandock-* > SHA256SUMS)
-      - name: Publish binaries
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" releases/strandock-* releases/manifest.json releases/SHA256SUMS --verify-tag --generate-notes
+          python3 scripts/render_installers.py --directory releases --version "$GITHUB_REF_NAME" --public-key "$(/tmp/strandock-sign release public-key)"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -54,3 +54,7 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository }}:${{ github.ref_name }}
             ghcr.io/${{ github.repository }}:latest
+      - name: Publish binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" releases/strandock-* releases/manifest.json releases/SHA256SUMS releases/install.sh releases/install.ps1 releases/release-public-key.txt releases/compose.yaml releases/strandock.env.example --verify-tag --generate-notes
