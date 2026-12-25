@@ -15,8 +15,6 @@
 
 [릴리스](https://github.com/neuwcodebox/strandock/releases)에 게시된 Docker 이미지 `ghcr.io/neuwcodebox/strandock`을 사용합니다. 별도 소스 코드나 개발 환경은 필요하지 않습니다.
 
-> 최초 릴리스 발행 후 아래 설치 명령을 사용할 수 있습니다.
-
 ```sh
 curl -fsSLO https://github.com/neuwcodebox/strandock/releases/latest/download/compose.yaml
 curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/download/strandock.env.example -o .env
@@ -92,7 +90,7 @@ strandock thread read --id THREAD_ID
 strandock thread resume --id THREAD_ID --prompt "오류의 원인을 수정해 줘"
 ```
 
-작업을 제출하면 스레드 ID와 실행 ID를 반환합니다. 동일 Worker에 두 에이전트가 구성되어 있다면 `--provider codex` 또는 `--provider claude`로 선택합니다. 모델과 추론 레벨도 지정할 수 있으며 스레드마다 독립된 작업 공간을 사용합니다.
+작업을 제출하면 스레드 ID와 실행 ID를 반환합니다. 이전 스레드를 재개할 때는 생성 당시의 Worker와 Provider를 그대로 사용합니다. 동일 Worker에 두 에이전트가 구성되어 있다면 `--provider codex` 또는 `--provider claude`로 선택합니다. 모델과 추론 레벨도 지정할 수 있으며 스레드마다 독립된 작업 공간을 사용합니다.
 
 각 명령의 `--help`로 옵션과 예시를 확인하고, 자동화에서 JSON 응답이 필요할 때는 `--json`을 사용합니다. 요청한 산출물은 `thread read-file --id ARTIFACT_ID --output result.txt`로 저장할 수 있습니다.
 
