@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 536" width="1200" height="536" role="img" aria-labelledby="title description">
   <title id="title">Strandock connects your AI to your own computers</title>
-  <desc id="description">An AI client sends work through Strandock to a Windows workstation, mini PC, or Linux server. Each worker runs its own AI agent and sends results back.</desc>
+  <desc id="description">An AI client sends work through Strandock to a Windows workstation, build runner, or Linux server. Each worker runs its own AI agent and sends results back.</desc>
   <defs>
     <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
       <stop stop-color="#14263a"/>
@@ -86,7 +86,7 @@
       <rect x="860" y="284" width="40" height="40" rx="10" fill="#27455b"/>
       <rect x="868" y="294" width="24" height="20" rx="4" fill="none" stroke="#a8cae4" stroke-width="2"/>
       <path d="M873 308h9m5 0h1" stroke="#a8cae4" stroke-width="2" stroke-linecap="round"/>
-      <text x="915" y="295" font-size="19" font-weight="700" fill="#f2f7ff">Always-on mini PC</text>
+      <text x="915" y="295" font-size="19" font-weight="700" fill="#f2f7ff">Build runner</text>
       <text x="915" y="319" font-size="15" fill="#b4c4d8">Codex</text>
       <circle cx="1131" cy="284" r="5" fill="#70dfcd"/>
     </g>
