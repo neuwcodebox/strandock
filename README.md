@@ -142,11 +142,7 @@ strandock thread resume --id THREAD_ID --prompt "Investigate any problems you fo
 
 Thread creation returns a thread ID and an execution ID. A resumed thread uses its original worker and provider. Use `--help` for options, `--json` for automation, and `strandock thread read-file --id ARTIFACT_ID --output result.txt` to download a requested artifact. The [technical design](docs/TECH.md) describes the HTTP API.
 
-### 4. Review requests (when needed)
-
-Drafts and provider approval requests include a review link. Set up operator access at `/operator` by registering a named passkey with the administrator token. Open the review link, sign in if needed, and approve the displayed request or answer the agent's question.
-
-You can use the same operator page to register additional passkeys or revoke existing ones. The administrator token also works for individual reviews and recovery. Opening a review link alone never executes work.
+Review drafts and provider requests using their review links. Register a passkey with the administrator token at `/operator`, then sign in when needed before approving or answering a request. The administrator token is also available for individual reviews and recovery.
 
 ## Operating Strandock
 
