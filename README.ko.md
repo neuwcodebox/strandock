@@ -2,7 +2,7 @@
 
 [English](README.md) · [한국어](README.ko.md) · [릴리스](https://github.com/neuwcodebox/strandock/releases)
 
-![하나의 AI 클라이언트가 Strandock을 통해 Windows PC, 미니 PC, Linux 서버의 에이전트에 작업을 위임하는 모습.](docs/assets/strandock-overview.svg)
+![하나의 AI 클라이언트가 Strandock을 통해 Windows PC, 빌드 워커, Linux 서버의 에이전트에 작업을 위임하는 모습.](docs/assets/strandock-overview.svg)
 
 **내 AI가 내가 가진 컴퓨터에서 직접 일하게 하세요.**
 
@@ -12,9 +12,9 @@ ChatGPT 같은 MCP 클라이언트뿐만 아니라 HTTP API와 CLI에서도 사�
 
 ## 어떻게 활용할 수 있나요?
 
-- ChatGPT에게 Linux 서버의 Kubernetes 서비스 상태를 조사하고 정리해 달라고 요청합니다.
+- ChatGPT에게 Linux 서버에서 운영 중인 서비스의 상태를 점검하고 정리해 달라고 요청합니다.
 - 외출 중에 Windows 워크스테이션에 빌드나 GPU가 필요한 작업을 맡깁니다.
-- 항상 켜져 있는 미니 PC에 작업을 실행해 두고, 나중에 결과를 바탕으로 이어서 요청합니다.
+- 별도 컴퓨터에 시간이 오래 걸리는 데이터 처리 작업을 맡기고, 나중에 결과를 바탕으로 이어서 요청합니다.
 
 원격 터미널을 직접 열거나 작업이 끝날 때까지 클라이언트를 연결해 둘 필요가 없습니다.
 
@@ -118,7 +118,7 @@ ChatGPT에서는 OAuth를 선택합니다. 서버에서 `strandock admin mcp-cod
 
 연결이 완료되었으면 AI에게 다음처럼 요청해 보세요.
 
-> 등록된 워커를 확인하고, Linux 서버에서 실행 중인 Kubernetes 서비스들을 조사해 줘.
+> 등록된 워커를 확인하고, Linux 서버에서 운영 중인 서비스의 상태를 점검해 줘.
 
 별도의 대화 UI는 필요하지 않습니다.
 
