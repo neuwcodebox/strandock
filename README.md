@@ -1,46 +1,74 @@
 # Strandock
 
-여러 PC와 서버에 설치된 AI 에이전트에 작업을 맡기고, 이후에도 같은 스레드에서 이어갈 수 있는 자체 호스팅 플랫폼입니다.
+[English](README.md) · [한국어](README.ko.md) · [Releases](https://github.com/neuwcodebox/strandock/releases)
 
-## 주요 기능
+![Strandock connects an AI client to multiple Windows and Linux workers; choose an agent, model and effort, then execute and resume a thread, retrieve results, and manage worker updates.](docs/assets/strandock-overview.svg)
 
-- Windows·Linux Worker 등록 및 연결 상태 조회
-- Worker마다 여러 AI 에이전트(Codex, Claude Code)를 연결하고, 작업에 맞는 에이전트·모델·추론 레벨 선택
-- MCP·HTTP API·CLI로 작업 시작, 진행 상황 조회, 추가 요청, 중단 및 재개
-- 스레드마다 독립된 작업 공간과 파일 보존·정리
-- 연결이 끊겨도 자동으로 재접속하고 실행 결과·질문·승인 요청을 이벤트로 전달
-- Worker의 간편 설치, 자동 시작 및 서버 버전에 따른 자동 업데이트
+**Give your AI access to the machines you already own.**
 
-## 서버 설치
+Strandock is a self-hosted platform that lets an AI assistant or automation delegate work to AI agents running on your PCs and servers. Connect your machines once, choose the right worker for each job, and return to the same thread whenever you need to continue.
 
-[릴리스](https://github.com/neuwcodebox/strandock/releases)에 게시된 Docker 이미지 `ghcr.io/neuwcodebox/strandock`을 사용합니다. 별도 소스 코드나 개발 환경은 필요하지 않습니다.
+It works with MCP clients such as ChatGPT, as well as HTTP APIs and the command line. Work runs on the selected machine using its installed agent, tools, and provider account.
+
+## What can you do with it?
+
+- Ask ChatGPT to check a service on a Linux server and summarize its health.
+- Send a build or GPU-dependent task to your Windows workstation while you're away.
+- Delegate a long-running data-processing job to a separate machine, then continue the conversation later.
+
+You don't have to open a remote terminal or keep the client connected while the agent is working.
+
+## How it works
+
+1. **Connect your machines.** Run a Strandock worker on each PC or server. The workers register their names, capabilities, providers, and available models with a central server.
+2. **Delegate a thread.** Your AI discovers available workers and sends a request to the machine and agent you choose. Strandock creates a dedicated workspace and starts the native agent session.
+3. **Get the result.** Check progress, receive events, answer questions when necessary, and retrieve output files. Resume the same thread to build on previous work.
+
+Strandock manages execution and connections; it is not a replacement AI model or coding agent. It doesn't require a specific repository or development workflow.
+
+## Features
+
+- **Bring your own machines:** Windows (x64) and Linux (x64/ARM64), with automatic reconnection.
+- **Choose your agent:** Codex App Server and Claude Agent SDK adapters; multiple providers per worker, with model and reasoning-effort selection where supported.
+- **Persistent threads:** Start, inspect, steer, interrupt, and resume work through one API. Each thread has its own workspace and file retention policy.
+- **Background execution:** Submit work asynchronously and retrieve results later. Questions, approval requests, failures, and results are reported as events; signed webhooks can deliver notifications.
+- **Simple operations:** A Docker image for the server, installers and auto-start for workers, and signed automatic worker updates.
+- **Flexible access:** MCP over Streamable HTTP with OAuth or bearer tokens, HTTP API, and CLI. Direct execution and draft-only access are separated.
+
+## Getting started
+
+### 1. Deploy the server
+
+Use the published Docker image; you don't need to clone or build the project.
 
 ```sh
 curl -fsSLO https://github.com/neuwcodebox/strandock/releases/latest/download/compose.yaml
 curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/download/strandock.env.example -o .env
 ```
 
-`.env`에 외부 HTTPS 주소와 인증 토큰을 설정합니다. 각 토큰은 `openssl rand -hex 32` 등으로 서로 다른 값을 생성합니다.
+Edit `.env` before starting:
 
-- `STRANDOCK_PUBLIC_URL`: Worker와 클라이언트가 접속할 서버 주소
-- `STRANDOCK_ADMIN_TOKEN`: Worker 등록 관리 및 사용자 승인
-- `STRANDOCK_CLIENT_TOKEN`: 작업 직접 실행 및 조회
-- `STRANDOCK_DRAFT_TOKEN`: 실행할 작업의 초안 작성 및 조회
+| Variable | Purpose |
+| --- | --- |
+| `STRANDOCK_PUBLIC_URL` | External HTTPS URL used by workers and clients |
+| `STRANDOCK_ADMIN_TOKEN` | Worker enrollment and operator approvals |
+| `STRANDOCK_CLIENT_TOKEN` | Direct thread execution and inspection |
+| `STRANDOCK_DRAFT_TOKEN` | Draft creation and inspection without execution |
 
-데이터는 Docker 볼륨에 저장되며 외부 접속에는 HTTPS 역방향 프록시가 필요합니다.
+Generate a different strong random value for each token (for example, with `openssl rand -hex 32`). The Compose file binds the server to localhost; configure an HTTPS reverse proxy for external access. Server state is persisted in a Docker volume.
 
 ```sh
 docker compose up -d
-
-# Worker 일회용 등록 코드 발급 (15분 유효)
 docker compose exec strandock strandock admin code
 ```
 
-## Worker 설치
+The last command creates a one-time worker enrollment code, valid for 15 minutes.
 
-작업을 수행할 PC 또는 서버에서 Strandock 서버와 동일한 [릴리스 버전](https://github.com/neuwcodebox/strandock/releases)의 설치 명령을 실행합니다. 아래는 최신 릴리스 기준이며 이전 버전을 설치하려면 `latest/download` 대신 `download/v<버전>`을 사용합니다.
+### 2. Register a worker
 
-**Linux (amd64·arm64)**
+On the machine that will execute work, run the installer corresponding to your server's [release](https://github.com/neuwcodebox/strandock/releases). The commands below use the latest release; replace `latest/download` with `download/v<version>` for a pinned version.
+
+**Linux (amd64 / arm64)**
 
 ```sh
 installer=$(curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/download/install.sh) && sh -c "$installer" --
@@ -49,79 +77,97 @@ installer=$(curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/
 **Windows (amd64, PowerShell)**
 
 ```powershell
-$installer = New-TemporaryFile; try { Invoke-WebRequest -UseBasicParsing 'https://github.com/neuwcodebox/strandock/releases/latest/download/install.ps1' -OutFile $installer.FullName -ErrorAction Stop; & ([scriptblock]::Create((Get-Content -LiteralPath $installer.FullName -Raw -Encoding UTF8))) } finally { Remove-Item -LiteralPath $installer.FullName -Force }
+$installer = New-TemporaryFile
+try {
+    Invoke-WebRequest -UseBasicParsing 'https://github.com/neuwcodebox/strandock/releases/latest/download/install.ps1' -OutFile $installer.FullName -ErrorAction Stop
+    & ([scriptblock]::Create((Get-Content -LiteralPath $installer.FullName -Raw -Encoding UTF8)))
+} finally {
+    Remove-Item -LiteralPath $installer.FullName -Force
+}
 ```
 
-서버 주소, Worker 이름, 설명, 작업 폴더 경로(Enter로 기본값 선택)와 일회용 등록 코드를 입력하면 바이너리 다운로드 검증, 등록, 자동 시작 설정 및 진단이 이어집니다. Windows는 로그인 예약 작업, Linux는 systemd 사용자 서비스를 통해 실행됩니다. Linux에서 부팅 직후 실행하려면 해당 사용자의 linger를 활성화합니다.
+Enter the server URL, worker name, description, workspace root (or accept the default), and enrollment code. The installer verifies the binary, registers the worker, configures automatic startup, and runs diagnostics.
 
-### AI 에이전트 구성
+Windows uses a login scheduled task; Linux uses a systemd user service. Enable linger on Linux if the worker should start at boot without an interactive login.
 
-각 Worker에는 사용할 AI 에이전트를 설치하고, Worker를 실행하는 사용자 계정에서 로그인합니다. Codex와 Claude Code를 동일한 Worker에 함께 구성해도 됩니다.
+Install and authenticate the AI agents you want to use under the worker's OS account:
 
-| AI 에이전트 | 설치 및 연결 |
+| Agent | Setup |
 | --- | --- |
-| Codex | Codex CLI 설치 및 로그인. 기본 Provider로 등록되어 있습니다. |
-| Claude Code | [Claude Code 연결 방법](providers/claude)에 따라 필요한 런타임 설치 및 Provider 등록. |
+| Codex | Install the Codex CLI with App Server support and sign in. Registered by default. |
+| Claude Code | Install and configure the [Claude Agent SDK bridge](providers/claude). |
 
-Codex는 App Server를 지원하는 CLI를 사용합니다. 현재 호환성 및 실제 계정 검증 범위는 [개발 계획 및 검증 현황](docs/PLAN.md)에서 확인할 수 있습니다.
+Both agents can be configured on a single worker. Provider capabilities vary; see the [verification notes](docs/PLAN.md) for the tested scope.
 
 ```sh
 strandock worker doctor
 strandock worker service status
 ```
 
-Provider 설정 변경은 진행 중인 작업이 끝나면 자동으로 반영됩니다. 필요하면 `strandock worker service restart`로 재시작을 요청할 수 있습니다. 터미널에서 직접 실행하려면 `strandock worker start`를 사용합니다.
+### 3. Connect your AI
 
-## 작업 위임
+**MCP (recommended for AI assistants)**
 
-직접 실행용 토큰을 `STRANDOCK_TOKEN`에, 서버 주소를 `STRANDOCK_SERVER` 환경 변수에 설정합니다.
-
-```sh
-# Worker, 사용 가능한 Provider와 모델 조회
-strandock thread workers
-
-# 원하는 Worker와 Provider에 새 작업 요청
-strandock thread start --worker WORKER_ID --provider codex --prompt "저장소의 테스트를 확인해 줘"
-
-# 진행 상황 및 결과 조회
-strandock thread read --id THREAD_ID
-
-# 이전 스레드에서 이어서 작업
-strandock thread resume --id THREAD_ID --prompt "오류의 원인을 수정해 줘"
-```
-
-작업을 제출하면 스레드 ID와 실행 ID를 반환합니다. 이전 스레드를 재개할 때는 생성 당시의 Worker와 Provider를 그대로 사용합니다. 동일 Worker에 두 에이전트가 구성되어 있다면 `--provider codex` 또는 `--provider claude`로 선택합니다. 모델과 추론 레벨도 지정할 수 있으며 스레드마다 독립된 작업 공간을 사용합니다.
-
-각 명령의 `--help`로 옵션과 예시를 확인하고, 자동화에서 JSON 응답이 필요할 때는 `--json`을 사용합니다. 요청한 산출물은 `thread read-file --id ARTIFACT_ID --output result.txt`로 저장할 수 있습니다.
-
-### MCP 연결
-
-MCP 클라이언트에 다음을 설정합니다.
+Add the server to any compatible remote MCP client:
 
 - URL: `https://your-server.example/mcp`
-- 전송 방식: Streamable HTTP
-- 인증: Bearer 토큰 또는 OAuth(PKCE). ChatGPT에서는 OAuth를 선택하고 `strandock admin mcp-code`로 발급한 15분 유효 연결 코드를 인증 화면에서 한 번 사용합니다. OAuth 토큰은 MCP에만 사용되며 관리자 권한은 부여하지 않습니다.
+- Transport: Streamable HTTP
+- Authentication: OAuth (PKCE) or a bearer token
 
-직접 실행용 토큰으로는 즉시 작업을 위임할 수 있습니다. 초안 전용 토큰은 운영자가 확인할 검토 링크를 만들며, 승인된 작업만 실행합니다. 에이전트의 권한 요청과 질문은 검토 화면에서 내용을 확인하고 승인·거절 또는 답변할 수 있습니다. 복합 요청에는 검증된 JSON 입력을 사용합니다.
+For ChatGPT, choose OAuth and generate a short-lived connection code with `strandock admin mcp-code` on the server. Use the code once on the authorization screen. The resulting credentials are scoped to MCP, not server administration.
 
-## 운영
+After connecting, try asking your AI:
 
-- **서버 업데이트:** `.env`의 `STRANDOCK_VERSION`을 변경한 뒤 `docker compose pull && docker compose up -d`를 실행합니다. Worker는 고정된 서명 공개키와 체크섬을 검증하고 안전한 시점에 호환 버전으로 자동 갱신합니다.
-- **Worker 설정:** 기본값은 동시 실행 32개, 작업 공간 20 GiB, 비활성 파일 보존 30일입니다. 등록 시 또는 `worker configure worker`로 변경하며 진행 중인 작업이 끝나면 자동 반영됩니다. 실행 중인 작업과 보존 대상으로 지정한 파일은 정리하지 않습니다.
-- **알림:** `STRANDOCK_WEBHOOK_SECRET`을 설정한 운영자 CLI에서 `strandock admin hook --id default --url https://receiver.example/hook`으로 알림 대상을 등록합니다. 수신자는 이벤트 ID와 HMAC 서명·시각을 검증합니다.
-- **백업:** 서버 중지 후 데이터 볼륨을 백업합니다. Worker는 설정, 로컬 DB, 작업 공간 및 Provider의 세션 데이터를 함께 보존합니다. 다른 머신으로의 자동 세션 이전은 지원하지 않습니다.
-- **스레드 재개:** 실행이 끝나도 남아 있는 백그라운드 서비스는 별도로 표시됩니다. 잔여 실행을 종료한 뒤 기존 스레드를 재개할 수 있습니다.
+> List my workers. Use the Linux server to check whether a service is healthy.
 
-## 문서
+No separate chat UI is required.
 
-- [요구사항](docs/SPEC.md)
-- [기술 설계](docs/TECH.md)
-- [개발 계획 및 검증 현황](docs/PLAN.md)
+**CLI / HTTP**
 
-## 개발
+Download the matching Strandock executable from [Releases](https://github.com/neuwcodebox/strandock/releases). Set `STRANDOCK_SERVER` to your server URL and `STRANDOCK_TOKEN` to the direct execution token.
 
-서버와 Worker는 Go로 구현합니다. Codex와 Claude Code의 공통 인터페이스 및 어댑터는 [`internal/provider`](internal/provider)에 있습니다. [`providers/claude`](providers/claude)는 Claude Agent SDK를 연결하는 Node.js 브리지입니다.
+```sh
+# Discover workers and their available agents and models
+strandock thread workers
 
-개발용 CLI는 `go build -o strandock ./cmd/strandock`으로 빌드합니다. 소스에서 서버를 실행하려면 `docker compose -f compose.yaml -f compose.dev.yaml up -d --build`를 사용합니다.
+# Start a thread
+strandock thread start --worker WORKER_ID --provider codex --prompt "Check the health of this server"
 
-[릴리스 워크플로](.github/workflows/release.yml)는 서버 이미지와 서명된 Worker 바이너리, 설치 스크립트 및 Compose 예제를 게시합니다. 유지보수자는 최초 릴리스 전 `STRANDOCK_SIGNING_KEY`를 비밀로 구성하고 GHCR 패키지는 최초 게시 후 [공개 다운로드가 가능하도록 설정](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)합니다.
+# Inspect its progress and result
+strandock thread read --id THREAD_ID
+
+# Continue the same thread
+strandock thread resume --id THREAD_ID --prompt "Investigate any problems you found"
+```
+
+Thread creation returns a thread ID and an execution ID. A resumed thread uses its original worker and provider. Use `--help` for options, `--json` for automation, and `strandock thread read-file --id ARTIFACT_ID --output result.txt` to download a requested artifact. The [technical design](docs/TECH.md) describes the HTTP API.
+
+## Operating Strandock
+
+- **Updates:** Set `STRANDOCK_VERSION` in `.env` to the release you want and run `docker compose pull && docker compose up -d`. Workers verify signed update manifests and checksums and update at a safe point.
+- **Worker settings:** Defaults are 32 concurrent executions, 20 GiB of workspace storage, and 30 days of inactive file retention. Change worker settings with `strandock worker configure worker`; provider changes take effect once active work finishes. Use `strandock worker service restart` when needed.
+- **Events:** Register signed webhook notifications with `strandock admin hook --id default --url https://receiver.example/hook` after configuring `STRANDOCK_WEBHOOK_SECRET`. Receivers verify event IDs, timestamps, and HMAC signatures.
+- **Trust:** Workers run agents with the permissions of their OS user. Keep direct execution credentials private and use draft-only access when an operator must authorize execution. Configure HTTPS and your provider accounts on trusted machines.
+- **Retention and backup:** Running and protected workspaces are not cleaned up. Back up the server data volume while stopped, and preserve worker configuration, local state, workspace files, and native provider session data. Automatic migration of a thread to a different machine is not supported.
+
+A completed AI turn may still have background work running; Strandock reports it separately. End the remaining execution before resuming the thread.
+
+## Documentation
+
+The engineering documents are currently in Korean:
+
+- [Requirements](docs/SPEC.md)
+- [Technical design](docs/TECH.md)
+- [Development and verification](docs/PLAN.md)
+
+## Development
+
+Strandock's server and worker are written in Go. The provider abstraction and adapters are in [`internal/provider`](internal/provider); the [Claude bridge](providers/claude) uses the official Node.js Agent SDK.
+
+```sh
+go build -o strandock ./cmd/strandock
+go test ./...
+docker compose -f compose.yaml -f compose.dev.yaml up -d --build
+```
+
+The [release workflow](.github/workflows/release.yml) publishes multi-architecture server images, signed workers, installers, and Compose examples. Maintainers configure `STRANDOCK_SIGNING_KEY` before publishing and enable [public GHCR package downloads](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).

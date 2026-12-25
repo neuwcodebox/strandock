@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="730" viewBox="0 0 1200 730" role="img" aria-labelledby="title description">
+  <title id="title">Strandock — one AI, a fleet of machines</title>
+  <desc id="description">Connect any AI using MCP, HTTP or CLI. Choose an available Windows or Linux worker, agent, model and reasoning effort, then create a thread. Workers execute with their own native agents. Persistent workspaces support thread control and resumption; asynchronous results, files, questions, approvals and webhooks flow back. Workers reconnect, start automatically and receive signed updates.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#14273b"/>
+      <stop offset="1" stop-color="#0b1421"/>
+    </linearGradient>
+    <linearGradient id="control" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#20425a"/>
+      <stop offset="1" stop-color="#142d40"/>
+    </linearGradient>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M28 0H0V28" fill="none" stroke="#b4c9da" stroke-opacity=".065"/>
+    </pattern>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M1 1l5 3-5 3" fill="none" stroke="#77e4d4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="730" rx="24" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="728" rx="23" fill="none" stroke="#344b60"/>
+  <path d="M0 152H1200V706Q1200 730 1176 730H24Q0 730 0 706Z" fill="url(#grid)"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+    <text x="40" y="45" font-size="16" font-weight="750" letter-spacing="2" fill="#77e4d4">STRANDOCK</text>
+    <text x="40" y="91" fill="#f3f7fc" font-size="41" font-weight="750">One AI. A fleet of machines.</text>
+    <text x="40" y="124" fill="#b8cadd" font-size="19">Delegate to the right worker, receive the result, and resume the same thread.</text>
+    <g transform="translate(992 42)">
+      <rect width="168" height="32" rx="10" fill="#204054" stroke="#476579"/>
+      <circle cx="17" cy="16" r="4" fill="#77e4d4"/>
+      <text x="30" y="22" font-size="14" font-weight="650" fill="#d2e6f2">Self-hosted</text>
+    </g>
+
+    <!-- Bidirectional links between the client, coordinator and worker fleet. -->
+    <g fill="none" stroke="#77e4d4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M322 301H372" marker-end="url(#arrow)"/>
+      <path d="M372 341H322" stroke-dasharray="4 6" marker-end="url(#arrow)"/>
+      <path d="M748 301H804" marker-end="url(#arrow)"/>
+      <path d="M804 341H748" stroke-dasharray="4 6" marker-end="url(#arrow)"/>
+    </g>
+
+    <!-- AI client and an illustrative request/result in the same conversation. -->
+    <g>
+      <rect x="40" y="170" width="282" height="344" rx="19" fill="#182a3d" stroke="#435d76" stroke-width="1.4"/>
+      <text x="60" y="202" font-size="13" font-weight="700" letter-spacing="1.6" fill="#8faec8">01  CONNECT</text>
+      <text x="60" y="238" font-size="26" font-weight="720" fill="#f3f7fc">Your AI</text>
+      <text x="60" y="263" font-size="16" fill="#b6cbe0">ChatGPT or another client</text>
+
+      <rect x="60" y="289" width="242" height="71" rx="11" fill="#2b435a"/>
+      <text x="74" y="311" font-size="12" font-weight="700" letter-spacing="1.2" fill="#a9c7e0">REQUEST</text>
+      <text x="74" y="334" font-size="16.5" fill="#f3f7fc">Run the tests on</text>
+      <text x="74" y="353" font-size="16.5" fill="#f3f7fc">a Linux worker.</text>
+
+      <rect x="60" y="371" width="242" height="71" rx="11" fill="#203c47" stroke="#35616b"/>
+      <text x="74" y="394" font-size="12" font-weight="700" letter-spacing="1.2" fill="#77e4d4">RESULT</text>
+      <path d="M75 414l5 5 9-10" fill="none" stroke="#77e4d4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="98" y="419" font-size="16.5" fill="#f3f7fc">Tests completed.</text>
+
+      <rect x="60" y="463" width="242" height="30" rx="8" fill="#283f55"/>
+      <text x="181" y="483" font-size="14.5" font-weight="620" text-anchor="middle" fill="#d6e8fb">MCP · HTTP API · CLI</text>
+    </g>
+
+    <!-- A single control plane exposes the choices, thread identity and status. -->
+    <g>
+      <rect x="375" y="170" width="374" height="344" rx="19" fill="url(#control)" stroke="#77e4d4" stroke-width="1.8"/>
+      <text x="397" y="202" font-size="13" font-weight="700" letter-spacing="1.6" fill="#8de2d5">02  DELEGATE</text>
+      <text x="397" y="238" font-size="26" font-weight="750" fill="#f3f7fc">Strandock server</text>
+      <text x="397" y="263" font-size="16" fill="#c1dce4">Docker · Worker discovery</text>
+
+      <text x="397" y="293" font-size="12" font-weight="700" letter-spacing="1.1" fill="#a0bcca">WORKER</text>
+      <rect x="397" y="302" width="330" height="35" rx="8" fill="#142b3e" stroke="#486779"/>
+      <circle cx="413" cy="319.5" r="4.5" fill="#77e4d4"/>
+      <text x="426" y="325" font-size="16" font-weight="650" fill="#f1f7fc">Linux worker</text>
+      <path d="M704 316l5 5 5-5" fill="none" stroke="#a9c3d1" stroke-width="1.5" stroke-linecap="round"/>
+
+      <text x="397" y="358" font-size="12" font-weight="700" letter-spacing="1.1" fill="#a0bcca">AGENT</text>
+      <text x="566" y="358" font-size="12" font-weight="700" letter-spacing="1.1" fill="#a0bcca">MODEL / EFFORT</text>
+      <rect x="397" y="367" width="156" height="35" rx="8" fill="#142b3e" stroke="#486779"/>
+      <rect x="566" y="367" width="161" height="35" rx="8" fill="#142b3e" stroke="#486779"/>
+      <text x="410" y="390" font-size="16" font-weight="650" fill="#f3f7fc">Codex</text>
+      <path d="M530 381l5 5 5-5" fill="none" stroke="#a9c3d1" stroke-width="1.5"/>
+      <text x="579" y="390" font-size="15" font-weight="620" fill="#f3f7fc">Selectable</text>
+      <path d="M704 381l5 5 5-5" fill="none" stroke="#a9c3d1" stroke-width="1.5"/>
+
+      <rect x="397" y="416" width="330" height="77" rx="10" fill="#1c4b51" stroke="#43837d"/>
+      <text x="411" y="439" fill="#a9e3d9" font-size="12" font-weight="700" letter-spacing="1.1">THREAD CREATED</text>
+      <text x="411" y="468" fill="#e7fffa" font-size="17" font-weight="680">Thread + execution IDs</text>
+      <rect x="631" y="433" width="82" height="24" rx="7" fill="#316d65"/>
+      <circle cx="643" cy="445" r="3.5" fill="#94f5db"/>
+      <text x="653" y="450" fill="#e0fff4" font-size="12" font-weight="700">Running</text>
+    </g>
+
+    <!-- Supported worker platforms; illustrative provider availability, not a real deployment. -->
+    <g>
+      <rect x="807" y="170" width="353" height="344" rx="19" fill="#182a3d" stroke="#435d76" stroke-width="1.4"/>
+      <text x="827" y="202" font-size="13" font-weight="700" letter-spacing="1.6" fill="#8faec8">03  EXECUTE</text>
+      <text x="827" y="238" font-size="26" font-weight="720" fill="#f3f7fc">Worker fleet</text>
+      <text x="827" y="263" font-size="16" fill="#b6cbe0">Local accounts, tools, hardware</text>
+
+      <g>
+        <rect x="827" y="284" width="313" height="58" rx="10" fill="#20384d" stroke="#456079"/>
+        <rect x="839" y="296" width="34" height="34" rx="8" fill="#2d4d64"/>
+        <g fill="#9bc9e2">
+          <rect x="846" y="303" width="9" height="9" rx="1"/>
+          <rect x="857" y="303" width="9" height="9" rx="1"/>
+          <rect x="846" y="314" width="9" height="9" rx="1"/>
+          <rect x="857" y="314" width="9" height="9" rx="1"/>
+        </g>
+        <text x="883" y="307" font-size="17" font-weight="700" fill="#f3f7fc">Windows · x64</text>
+        <text x="883" y="328" font-size="14.5" fill="#b9cde0">Codex / Claude Code</text>
+        <circle cx="1126" cy="302" r="4.5" fill="#77e4d4"/>
+      </g>
+      <g>
+        <rect x="827" y="354" width="313" height="58" rx="10" fill="#20384d" stroke="#77e4d4" stroke-width="1.6"/>
+        <rect x="839" y="366" width="34" height="34" rx="8" fill="#2a5360"/>
+        <path d="M847 376l6 6-6 6m9 0h9" fill="none" stroke="#b3f1e2" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        <text x="883" y="377" font-size="17" font-weight="700" fill="#f3f7fc">Linux · x64</text>
+        <text x="883" y="398" font-size="14.5" fill="#b9cde0">Codex / Claude Code</text>
+        <circle cx="1126" cy="372" r="4.5" fill="#77e4d4"/>
+      </g>
+      <g>
+        <rect x="827" y="424" width="313" height="58" rx="10" fill="#20384d" stroke="#456079"/>
+        <rect x="839" y="436" width="34" height="34" rx="8" fill="#2d4d64"/>
+        <rect x="847" y="443" width="18" height="20" rx="2.5" fill="none" stroke="#9bc9e2" stroke-width="2"/>
+        <path d="M851 449h10m-10 7h10" stroke="#9bc9e2" stroke-width="2" stroke-linecap="round"/>
+        <text x="883" y="447" font-size="17" font-weight="700" fill="#f3f7fc">Linux · ARM64</text>
+        <text x="883" y="468" font-size="14.5" fill="#b9cde0">Codex / Claude Code</text>
+        <circle cx="1126" cy="442" r="4.5" fill="#77e4d4"/>
+      </g>
+    </g>
+
+    <!-- The product's three operational advantages. -->
+    <text x="40" y="549" font-size="13" font-weight="700" letter-spacing="1.7" fill="#86a8c3">BUILT FOR CONTINUOUS WORK</text>
+    <g>
+      <rect x="40" y="567" width="354" height="129" rx="15" fill="#182b3e" stroke="#3a566d"/>
+      <circle cx="68" cy="597" r="14" fill="#2d5060"/>
+      <path d="M64 590v11h10m-10-11h9m-6 15h8" fill="none" stroke="#a3efdf" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="90" y="604" font-size="21" font-weight="720" fill="#f3f7fc">Persistent threads</text>
+      <text x="60" y="638" font-size="16" fill="#c1d0e3">Start · steer · interrupt · resume</text>
+      <text x="60" y="664" font-size="16" fill="#c1d0e3">One workspace per thread</text>
+    </g>
+    <g>
+      <rect x="408" y="567" width="395" height="129" rx="15" fill="#182b3e" stroke="#3a566d"/>
+      <circle cx="436" cy="597" r="14" fill="#2d5060"/>
+      <path d="M429 593h14v9h-7l-5 4v-4h-2z" fill="none" stroke="#a3efdf" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="458" y="604" font-size="21" font-weight="720" fill="#f3f7fc">Async results &amp; events</text>
+      <text x="428" y="638" font-size="16" fill="#c1d0e3">Progress · files · questions · approvals</text>
+      <text x="428" y="664" font-size="16" fill="#c1d0e3">Background work &amp; signed webhooks</text>
+    </g>
+    <g>
+      <rect x="817" y="567" width="343" height="129" rx="15" fill="#182b3e" stroke="#3a566d"/>
+      <circle cx="845" cy="597" r="14" fill="#2d5060"/>
+      <path d="M838 597a7 7 0 0 1 12-5l2 3m0-5v5h-5m-9 5a7 7 0 0 0 12 3" fill="none" stroke="#a3efdf" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="867" y="604" font-size="21" font-weight="720" fill="#f3f7fc">Managed workers</text>
+      <text x="837" y="638" font-size="16" fill="#c1d0e3">Install · auto-start · reconnect</text>
+      <text x="837" y="664" font-size="16" fill="#c1d0e3">Signed automatic updates</text>
+    </g>
+  </g>
+</svg>
