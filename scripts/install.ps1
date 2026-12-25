@@ -8,7 +8,12 @@ $version = '@RELEASE_VERSION@'
 $releaseKey = '@RELEASE_PUBLIC_KEY@'
 $sha256 = '@WINDOWS_AMD64_SHA256@'
 if ($version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Use the installer attached to a Strandock release.' }
-if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [System.Runtime.InteropServices.Architecture]::X64) { throw 'Unsupported platform. Windows amd64 is supported.' }
+# WOW64 exposes the native OS architecture separately from the PowerShell process.
+$nativeArchitecture = $env:PROCESSOR_ARCHITEW6432
+if ([string]::IsNullOrWhiteSpace($nativeArchitecture)) { $nativeArchitecture = $env:PROCESSOR_ARCHITECTURE }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $nativeArchitecture -ne 'AMD64') {
+ throw "Unsupported platform ($nativeArchitecture). Windows amd64 is supported."
+}
 $releaseUrl = "https://github.com/neuwcodebox/strandock/releases/download/$version/strandock-windows-amd64.exe"
 $dir = Join-Path $env:LOCALAPPDATA 'Strandock'
 $dest = Join-Path $dir 'strandock.exe'
