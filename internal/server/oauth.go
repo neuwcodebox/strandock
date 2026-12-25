@@ -131,7 +131,7 @@ var authorizeTemplate = template.Must(template.New("authorize").Parse(`<!doctype
 
 func (h *HTTP) oauthPage(w http.ResponseWriter, a oauthAuthorization, message string, status int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' "+mcpRedirect+"; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
