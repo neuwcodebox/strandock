@@ -165,7 +165,9 @@ button { border:1px solid GrayText; border-radius:.4rem; background:Canvas; colo
 func writeReview(w http.ResponseWriter, status int, page reviewPage) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'")
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	// Browser form POSTs can serialize Origin as "null" under no-referrer.
+	// Preserve the origin (but never the review URL path) for same-origin forms.
+	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.WriteHeader(status)
 	_ = reviewTemplate.Execute(w, page)
 }
