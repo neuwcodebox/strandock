@@ -33,6 +33,7 @@ Commands:
   configure worker    Set worker metadata, capacity or retention
   configure provider  Set a provider binary and model defaults
   service install     Install and start the user autostart service
+  service restart     Restart after active work finishes
   service status      Check the autostart service status
   service uninstall   Uninstall the autostart service
   pin                 Preserve or unpin a thread's local workspace

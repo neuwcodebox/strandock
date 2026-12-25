@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/neuwcodebox/strandock/internal/process"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/neuwcodebox/strandock/internal/config"
+	"github.com/neuwcodebox/strandock/internal/process"
 )
 
 const Name = "strandock-worker"
@@ -91,6 +93,25 @@ Register-ScheduledTask -TaskName $env:STRANDOCK_SERVICE_NAME -Action $action -Tr
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 	return c.Run()
+}
+
+// Restart signals a running Worker to drain and restart without killing
+// active native sessions. If it is stopped, start its registered service.
+func Restart(ctx context.Context, home string) error {
+	lock, err := InstanceLock(filepath.Join(home, "supervisor.lock"))
+	if err != nil {
+		return os.WriteFile(filepath.Join(home, config.RestartRequest), nil, 0600)
+	}
+	if err := lock.Close(); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		return run(ctx, "schtasks", "/Run", "/TN", Name)
+	}
+	if runtime.GOOS == "linux" {
+		return run(ctx, "systemctl", "--user", "start", Name+".service")
+	}
+	return errors.New("unsupported OS")
 }
 
 func Status(ctx context.Context) error {

@@ -70,7 +70,7 @@ strandock worker doctor
 strandock worker service status
 ```
 
-Provider 설정을 변경하면 Worker를 재시작해 적용합니다. 터미널에서 직접 실행하려면 `strandock worker start`를 사용합니다.
+Provider 설정 변경은 진행 중인 작업이 끝나면 자동으로 반영됩니다. 필요하면 `strandock worker service restart`로 재시작을 요청할 수 있습니다. 터미널에서 직접 실행하려면 `strandock worker start`를 사용합니다.
 
 ## 작업 위임
 

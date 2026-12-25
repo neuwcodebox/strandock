@@ -53,7 +53,7 @@ func workerCmd(ctx context.Context, args []string) error {
 		}
 		sub, args = args[0], args[1:]
 	} else if op == "service" {
-		if groupHelp(args, "Usage: strandock worker service <install|status|uninstall> [options]\nRun strandock worker service <command> --help for options.\n") {
+		if groupHelp(args, "Usage: strandock worker service <install|restart|status|uninstall> [options]\nRun strandock worker service <command> --help for options.\n") {
 			return nil
 		}
 		sub, args = args[0], args[1:]
@@ -86,13 +86,13 @@ func workerCmd(ctx context.Context, args []string) error {
 		summary, example = "Register a worker using a one-time code (prompted or STRANDOCK_REGISTRATION_CODE).", "worker register --server https://strandock.example.com --name home-pc --description 'Development PC' --service"
 	case "worker configure worker":
 		workerSettings()
-		summary, example = "Change local worker settings; restart the worker to apply changes.", "worker configure worker --slots 16 --retention-days 60"
+		summary, example = "Change local worker settings; apply automatically when current work finishes.", "worker configure worker --slots 16 --retention-days 60"
 	case "worker configure provider":
 		f.StringVar(&o.providerName, "provider", "codex", "provider (codex or claude)")
 		f.StringVar(&o.model, "model", "", "default model (empty resets the default)")
 		f.StringVar(&o.effort, "effort", "", "default reasoning effort (empty resets the default)")
 		f.StringVar(&o.binary, "binary", "", "Codex executable or Claude bridge script")
-		summary, example = "Configure or enable a local AI provider; restart the worker to apply changes.", "worker configure provider --provider codex --model MODEL_ID --effort high"
+		summary, example = "Configure or enable a local AI provider; apply automatically when current work finishes.", "worker configure provider --provider codex --model MODEL_ID --effort high"
 	case "worker pin":
 		f.StringVar(&o.threadID, "thread-id", "", "thread ID (required)")
 		f.BoolVar(&o.pin, "pin", true, "preserve thread files; use --pin=false to unpin")
@@ -106,6 +106,8 @@ func workerCmd(ctx context.Context, args []string) error {
 		summary, example = "Run the internal worker process directly (normally use worker start).", "worker run"
 	case "worker service install":
 		summary, example = "Install and start the OS user autostart service.", "worker service install"
+	case "worker service restart":
+		summary, example = "Restart the Worker after active work finishes, or start a stopped service.", "worker service restart"
 	case "worker service status":
 		summary, example = "Show the OS user autostart service status.", "worker service status"
 	case "worker service uninstall":
@@ -265,9 +267,19 @@ func workerCmd(ctx context.Context, args []string) error {
 		if e := config.Save(o.home, cfg); e != nil {
 			return e
 		}
-		fmt.Println("Worker settings saved. Restart the worker to apply changes.")
+		fmt.Println("Worker settings saved. Running Worker will apply changes automatically after active work finishes.")
 		return nil
 	case "service":
+		if sub == "restart" {
+			if _, e := config.Load(o.home); e != nil {
+				return e
+			}
+			if e := service.Restart(ctx, o.home); e != nil {
+				return e
+			}
+			fmt.Println("Worker restart requested; active work will finish first.")
+			return nil
+		}
 		if sub == "install" {
 			if _, e := config.Load(o.home); e != nil {
 				return fmt.Errorf("register the worker before installing the service: %w", e)
@@ -334,6 +346,9 @@ func workerCmd(ctx context.Context, args []string) error {
 		e = worker.New(cfg, db, engines, version, slog.New(slog.NewJSONHandler(os.Stderr, nil))).Run(ctx)
 		if errors.Is(e, worker.ErrUpdateReady) {
 			os.Exit(75)
+		}
+		if errors.Is(e, worker.ErrRestartReady) {
+			os.Exit(76)
 		}
 		return e
 	}
