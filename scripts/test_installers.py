@@ -99,6 +99,43 @@ done
         self.assertFalse(dest.exists())
         self.assertEqual(log.read_bytes(), old)
 
+    @unittest.skipUnless(os.name == "nt", "Windows bootstrap test")
+    def test_windows_native_architecture_detection(self):
+        self.prepare()
+        wrapper = self.root / "architecture.ps1"
+        wrapper.write_text('''$ErrorActionPreference = 'Stop'
+$env:PROCESSOR_ARCHITECTURE = $env:STRANDOCK_TEST_PROCESS_ARCH
+$env:PROCESSOR_ARCHITEW6432 = $env:STRANDOCK_TEST_NATIVE_ARCH
+function Invoke-WebRequest { throw 'STRANDOCK_TEST_DOWNLOAD_REACHED' }
+& ([scriptblock]::Create((Get-Content -LiteralPath $env:STRANDOCK_TEST_INSTALLER -Raw -Encoding UTF8)))
+''', encoding="utf-8")
+        shells = [shell for shell in ("pwsh", "powershell") if shutil.which(shell)]
+        self.assertTrue(shells, "Windows PowerShell must be available")
+        for shell in shells:
+            for process_arch, native_arch, supported in (
+                ("AMD64", "", True),
+                ("x86", "AMD64", True),
+                ("AMD64", "ARM64", False),
+                ("ARM64", "", False),
+                ("x86", "", False),
+            ):
+                with self.subTest(shell=shell, process_arch=process_arch, native_arch=native_arch):
+                    env = dict(os.environ, LOCALAPPDATA=str(self.root / "architecture-home"),
+                               STRANDOCK_TEST_PROCESS_ARCH=process_arch,
+                               STRANDOCK_TEST_NATIVE_ARCH=native_arch,
+                               STRANDOCK_TEST_INSTALLER=str(self.release / "install.ps1"),
+                               STRANDOCK_TEST_WRAPPER=str(wrapper))
+                    command = "& ([scriptblock]::Create((Get-Content -LiteralPath $env:STRANDOCK_TEST_WRAPPER -Raw -Encoding UTF8)))"
+                    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
+                                            env=env, capture_output=True, timeout=30)
+                    output = (result.stdout + result.stderr).decode(errors="replace")
+                    self.assertNotEqual(result.returncode, 0)
+                    if supported:
+                        self.assertIn("STRANDOCK_TEST_DOWNLOAD_REACHED", output)
+                    else:
+                        self.assertIn("Unsupported platform", output)
+                        self.assertNotIn("STRANDOCK_TEST_DOWNLOAD_REACHED", output)
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh") and shutil.which("go"), "Windows bootstrap test")
     def test_windows_install_and_checksum_failure(self):
         source = self.root / "fixture.go"
