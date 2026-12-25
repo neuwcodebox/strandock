@@ -2,8 +2,8 @@
 # Published release installers pin the release version, public key and binary digests.
 set -eu
 if [ "${1:-}" = '--help' ] || [ "${1:-}" = '-h' ]; then
- echo 'Usage: install.sh [--server URL] [--name NAME] [--description DESCRIPTION] [worker registration options]'
- echo 'Without options, prompts for server, name, description and registration code.'
+ echo 'Usage: install.sh [--server URL] [--name NAME] [--description DESCRIPTION] [--workspace-root PATH] [worker registration options]'
+ echo 'Without options, prompts for server, name, description, workspace root and registration code.'
  exit 0
 fi
 # The bootstrap chooses the trust key and installs the service; do not override either.

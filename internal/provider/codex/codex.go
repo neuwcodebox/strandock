@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/neuwcodebox/strandock/internal/process"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -25,7 +26,7 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 		p.Reason = "codex executable not found"
 		return p
 	}
-	if b, x := exec.CommandContext(ctx, path, "--version").Output(); x == nil {
+	if b, x := process.CommandContext(ctx, path, "--version").Output(); x == nil {
 		p.Version = strings.TrimSpace(string(b))
 	}
 	s, err := e.Open(ctx)
@@ -445,12 +446,18 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		return err
 	}
 	s.launchMu.Lock()
-	if !s.wasCancelled() && r.Thread.Persistent && len([]rune(r.Prompt)) <= 4000 {
+	var goalErr error
+	if !s.wasCancelled() && r.Thread.Persistent {
 		gctx, gcancel := context.WithTimeout(ctx, 10*time.Second)
-		_ = s.rpc.call(gctx, "thread/goal/set", map[string]any{"threadId": th.Thread.ID, "objective": r.Prompt, "status": "active", "origin": "automatic"}, nil)
+		goalErr = s.rpc.call(gctx, "thread/goal/set", map[string]any{"threadId": th.Thread.ID, "objective": r.Prompt, "status": "active", "origin": "automatic"}, nil)
 		gcancel()
 	}
 	s.launchMu.Unlock()
+	if goalErr != nil {
+		if err := emit("thread.execution.warning", tr.Turn.ID, map[string]string{"reason": "Native persistent goal could not be confirmed; continuing the current turn: " + bounded(goalErr.Error())}); err != nil {
+			return err
+		}
+	}
 	return s.observe(ctx, th.Thread.ID, emit, nil)
 }
 
@@ -949,10 +956,8 @@ func bounded(s string) string {
 	return s
 }
 func (s *session) handleNativeRequest(m message, n notice, emit provider.Emit) error {
-	// No native requestUserInput authority discriminator exists: model-authored
-	// free text and yes/no questions therefore default to operator review.
-	known := protocol.NativeApprovalMethod(m.Method)
-	approval := known
+	known := protocol.NativeRequestMethod(m.Method)
+	approval := protocol.OperatorQuestionMethod(m.Method, m.Params)
 	if !known {
 		return s.rpc.reject(m.ID)
 	}

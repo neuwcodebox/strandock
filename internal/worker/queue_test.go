@@ -237,7 +237,7 @@ func TestQuestionQuotaUsesAuthoritativeIdentityBeforeJournaling(t *testing.T) {
 	if len(p.Events) != 0 {
 		t.Fatalf("oversized event poisoned journal: %d", len(p.Events))
 	}
-	q = protocol.Question{ID: "valid", ExecutionID: "spoofed-execution", TurnID: "spoofed-turn", ReviewURL: "https://invalid.example", Kind: "question", Method: "AskUserQuestion", Params: json.RawMessage(`{}`)}
+	q = protocol.Question{ID: "valid", ExecutionID: "spoofed-execution", TurnID: "spoofed-turn", ReviewURL: "https://invalid.example", Kind: "question", Method: "item/commandExecution/requestApproval", Params: json.RawMessage(`{}`)}
 	if err := w.emit(cmd, "thread.input_required", th.TurnID, map[string]any{"question": q}); err != nil {
 		t.Fatal(err)
 	}

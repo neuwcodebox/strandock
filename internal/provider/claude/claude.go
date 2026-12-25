@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/neuwcodebox/strandock/internal/process"
 	"io"
 	"os/exec"
 	"strings"
@@ -24,7 +25,7 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 		p.Reason = "Node.js runtime required by optional Claude SDK bridge"
 		return p
 	}
-	b, err := exec.CommandContext(ctx, "node", e.Bridge, "probe").Output()
+	b, err := process.CommandContext(ctx, "node", e.Bridge, "probe").Output()
 	if err != nil {
 		p.Reason = "Claude SDK bridge or login unavailable"
 		return p
@@ -53,7 +54,7 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 	return p
 }
 func (e Engine) Open(ctx context.Context) (provider.Session, error) {
-	cmd := exec.CommandContext(ctx, "node", e.Bridge, "run")
+	cmd := process.CommandContext(ctx, "node", e.Bridge, "run")
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

@@ -1,7 +1,8 @@
 param(
  [string]$Server,
  [string]$Name,
- [string]$Description
+ [string]$Description,
+ [string]$WorkspaceRoot
 )
 $ErrorActionPreference = 'Stop'
 $version = '@RELEASE_VERSION@'
@@ -38,6 +39,7 @@ try {
  if ($Server) { $params += @('--server',$Server) }
  if ($Name) { $params += @('--name',$Name) }
  if ($Description) { $params += @('--description',$Description) }
+ if ($PSBoundParameters.ContainsKey('WorkspaceRoot')) { $params += @('--workspace-root',$WorkspaceRoot) }
  & $dest @params
  if ($LASTEXITCODE -ne 0) { throw 'Registration or autostart failed; see the error above. Use strandock worker service install if registration succeeded.' }
  & $dest worker doctor

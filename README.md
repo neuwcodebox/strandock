@@ -52,7 +52,7 @@ installer=$(curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/
 $installer = New-TemporaryFile; try { Invoke-WebRequest -UseBasicParsing 'https://github.com/neuwcodebox/strandock/releases/latest/download/install.ps1' -OutFile $installer.FullName -ErrorAction Stop; & ([scriptblock]::Create((Get-Content -LiteralPath $installer.FullName -Raw -Encoding UTF8))) } finally { Remove-Item -LiteralPath $installer.FullName -Force }
 ```
 
-서버 주소, Worker 이름, 설명과 일회용 등록 코드를 입력하면 바이너리 다운로드 검증, 등록, 자동 시작 설정 및 진단이 이어집니다. Windows는 로그인 예약 작업, Linux는 systemd 사용자 서비스를 통해 실행됩니다. Linux에서 부팅 직후 실행하려면 해당 사용자의 linger를 활성화합니다.
+서버 주소, Worker 이름, 설명, 작업 폴더 경로(Enter로 기본값 선택)와 일회용 등록 코드를 입력하면 바이너리 다운로드 검증, 등록, 자동 시작 설정 및 진단이 이어집니다. Windows는 로그인 예약 작업, Linux는 systemd 사용자 서비스를 통해 실행됩니다. Linux에서 부팅 직후 실행하려면 해당 사용자의 linger를 활성화합니다.
 
 ### AI 에이전트 구성
 

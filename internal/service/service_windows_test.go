@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,8 +54,8 @@ $t = Get-ScheduledTask -TaskName $env:STRANDOCK_TEST_TASK_NAME
 	if err := json.Unmarshal(output, &got); err != nil {
 		t.Fatal(err)
 	}
-	if !got.UserLogon || !got.Limited || !got.Interactive || got.Executable != exe ||
-		got.Arguments != "worker start --home \""+home+"\"" || got.ExecutionTimeLimit != "PT0S" || got.RestartCount != 3 {
+	if !got.UserLogon || !got.Limited || !got.Interactive || !strings.EqualFold(filepath.Base(got.Executable), "wscript.exe") ||
+		got.Arguments != "//B //Nologo //E:JScript \""+filepath.Join(home, "worker-launch.js")+"\" \""+exe+"\" \""+home+"\"" || got.ExecutionTimeLimit != "PT0S" || got.RestartCount != 3 {
 		t.Fatalf("unexpected task registration: %+v", got)
 	}
 }

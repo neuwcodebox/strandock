@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/neuwcodebox/strandock/internal/process"
 	"io"
 	"os"
 	"os/exec"
@@ -117,7 +118,7 @@ func supervise(ctx context.Context, home string) error {
 	delay := time.Second
 	for ctx.Err() == nil {
 		_ = os.Remove(readyFile)
-		child := exec.CommandContext(ctx, current, "worker", "run", "--home", home)
+		child := process.CommandContext(ctx, current, "worker", "run", "--home", home)
 		child.Stdout = os.Stdout
 		child.Stderr = os.Stderr
 		child.Stdin = os.Stdin

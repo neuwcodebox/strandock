@@ -8,7 +8,7 @@ test("finite background completion announces the next continuation turn", { time
   // Replace only the SDK boundary. No model credentials or inference are needed.
   const fixture = `
     export function query({prompt,options}) {
-      if(options.settingSources.length!==0||options.strictMcpConfig!==true||options.skills.length!==0)throw Error("untrusted project configuration enabled");
+      if("settingSources" in options||"strictMcpConfig" in options||"skills" in options||"permissionMode" in options)throw Error("native settings were overridden");
       const run = (async function* () {
         yield {type:"system",subtype:"init",session_id:"native",model:"fixture"};
         let turn = 0;
@@ -138,7 +138,7 @@ test("deferred tool reports blocker but retains interruptible background", { tim
 test("failed background output cannot reuse a premature success report", {timeout:10000}, async()=>{
   const fixture=`
     export function query({prompt,options}){
-      if(options.settingSources.length!==0||!options.strictMcpConfig)throw Error("workspace hooks enabled");
+      if("settingSources" in options||"strictMcpConfig" in options||"skills" in options||"permissionMode" in options)throw Error("native settings were overridden");
       const run=(async function*(){
         let count=0;
         yield {type:"system",subtype:"init",session_id:"native",model:"fixture"};

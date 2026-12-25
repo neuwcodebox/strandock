@@ -14,14 +14,13 @@ const outcomeSchema = {
   }
 };
 const bound = (text) => String(text ?? "").slice(0, 128 * 1024);
-// A Thread workspace, including attached files and cloned repositories, is
-// untrusted configuration. SDK isolation disables implicit hooks/settings and
-// strict MCP prevents workspace-defined executable servers from autostarting.
-const isolatedOptions = cwd => ({cwd, settingSources:[], strictMcpConfig:true, skills:[]});
+// Discovery must not launch the user's MCP servers or hooks just to list models.
+// Real queries use the SDK's native configuration and permission behavior.
+const probeOptions = cwd => ({cwd, settingSources:[], strictMcpConfig:true, skills:[]});
 if (mode === "probe") {
   // Do not use a paid model request for discovery. Initialization is empty.
   const empty = async function*(){};
-  const session = query({prompt:empty(), options:isolatedOptions(process.cwd())});
+  const session = query({prompt:empty(), options:probeOptions(process.cwd())});
   try {
     const models = await session.supportedModels();
     const account = await session.accountInfo();
@@ -126,11 +125,11 @@ if (mode === "probe") {
       if(x.type!=="start")return;
       initial=x;
       enqueue(x.prompt+"\nComplete the requested task, resolve routine decisions within scope, verify and report the actual result as structured status, summary, evidence and retained_background.");
-      const options={...isolatedOptions(x.cwd),permissionMode:"default",outputFormat:{type:"json_schema",schema:outcomeSchema},
+      const options={cwd:x.cwd,outputFormat:{type:"json_schema",schema:outcomeSchema},
         canUseTool:async(name,toolInput,context)=>{
           if(executionStopped)return {behavior:"deny",message:"Execution interrupted"};
-          const id=randomUUID(),kind="approval";
-          send("event",{kind:"thread.approval_required",data:{question:{id,kind,method:name,params:toolInput}}});
+          const id=randomUUID(),kind=name==="AskUserQuestion"?"question":"approval";
+          send("event",{kind:kind==="question"?"thread.input_required":"thread.approval_required",data:{question:{id,kind,method:name,params:toolInput}}});
           const a=await new Promise(resolve=>{
             pending.set(id,resolve);
             context.signal?.addEventListener("abort",()=>{pending.delete(id);resolve(null);send("event",{kind:"thread.request_resolved",data:{question_id:id}});},{once:true});

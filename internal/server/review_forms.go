@@ -64,18 +64,19 @@ func providerReview(provider string, q protocol.Question) reviewForm {
 			f.JSONFallback = false
 			f.Choices = []reviewChoice{
 				choice("accept", "Approve once", true, `{"decision":"accept"}`),
+				choice("acceptForSession", "Approve for this session", false, `{"decision":"acceptForSession"}`),
 				choice("decline", "Decline (continue)", false, `{"decision":"decline"}`),
 				choice("cancel", "Decline and stop turn", false, `{"decision":"cancel"}`),
 			}
 			if q.Method == "item/commandExecution/requestApproval" {
 				f.Choices = availableChoices(q.Params, f.Choices)
 				if len(f.Choices) == 0 {
-					f.Unavailable = "This request does not offer a supported one-time decision."
+					f.Unavailable = "This request does not offer a supported decision."
 				}
 			}
 		case "item/permissions/requestApproval":
 			// A deny response grants nothing. Approval copies the requested
-			// profile without extending it and always limits it to the turn.
+			// profile without extending it; the operator chooses its native scope.
 			f.Choices = []reviewChoice{choice("decline", "Decline permissions", false, `{"permissions":{},"scope":"turn"}`)}
 			var params struct {
 				Permissions map[string]json.RawMessage `json:"permissions"`
@@ -83,7 +84,8 @@ func providerReview(provider string, q protocol.Question) reviewForm {
 			if json.Unmarshal(q.Params, &params) == nil && len(params.Permissions) != 0 {
 				grant, _ := json.Marshal(map[string]any{"permissions": params.Permissions, "scope": "turn"})
 				if protocol.ValidateQuestionResponse(q.Method, q.Params, grant) == nil {
-					f.Choices = append([]reviewChoice{choice("accept", "Grant for this turn", true, string(grant))}, f.Choices...)
+					sessionGrant, _ := json.Marshal(map[string]any{"permissions": params.Permissions, "scope": "session"})
+					f.Choices = append([]reviewChoice{choice("accept", "Grant for this turn", true, string(grant)), choice("session", "Grant for this session", false, string(sessionGrant))}, f.Choices...)
 				}
 			}
 		case "item/tool/requestUserInput", "tool/requestUserInput":
@@ -142,6 +144,22 @@ func availableChoices(params json.RawMessage, defaults []reviewChoice) []reviewC
 	for _, c := range defaults {
 		if allowed[c.Action] {
 			selected = append(selected, c)
+		}
+	}
+	for i, item := range items {
+		var decision map[string]json.RawMessage
+		if json.Unmarshal(item, &decision) != nil {
+			continue
+		}
+		label := ""
+		if _, ok := decision["acceptWithExecpolicyAmendment"]; ok {
+			label = "Approve and apply proposed command policy"
+		} else if _, ok := decision["applyNetworkPolicyAmendment"]; ok {
+			label = "Apply proposed network policy"
+		}
+		if label != "" {
+			answer, _ := json.Marshal(map[string]json.RawMessage{"decision": item})
+			selected = append(selected, choice(fmt.Sprintf("native_%d", i), label, false, string(answer)))
 		}
 	}
 	return selected

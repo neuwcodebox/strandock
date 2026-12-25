@@ -151,7 +151,7 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 
 func allowedThreadEvent(kind string) bool {
 	switch kind {
-	case "thread.execution.started", "thread.execution.recovering", "thread.execution.retry_wait",
+	case "thread.execution.started", "thread.execution.recovering", "thread.execution.retry_wait", "thread.execution.warning",
 		"thread.execution.completed", "thread.execution.failed", "thread.execution.blocked", "thread.execution.interrupted",
 		"thread.input_required", "thread.approval_required", "thread.request_resolved", "thread.background_active", "thread.background_finished", "thread.background_unknown", "thread.background_failed",
 		"thread.workspace_cleaned", "thread.artifact_ready", "thread.artifact_failed", "thread.control_accepted", "thread.control_failed",

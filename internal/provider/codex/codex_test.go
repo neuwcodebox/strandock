@@ -367,7 +367,7 @@ func TestAppServerQuestionAndLateBackgroundCompletion(t *testing.T) {
 	dir := t.TempDir()
 	go func() {
 		done <- session.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "execution"}, Prompt: "test", Dir: dir}, func(k, _ string, p any) error {
-			if k == "thread.approval_required" {
+			if k == "thread.input_required" {
 				v := p.(map[string]any)["question"].(protocol.Question)
 				mu.Lock()
 				question = v.ID
@@ -395,11 +395,11 @@ func TestAppServerQuestionAndLateBackgroundCompletion(t *testing.T) {
 			return
 		case kind := <-events:
 			switch kind {
-			case "thread.approval_required":
+			case "thread.input_required":
 				mu.Lock()
 				id := question
 				mu.Unlock()
-				if e := session.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{QuestionID: id, Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}}); e != nil {
+				if e := session.Control(ctx, protocol.Command{Kind: "answer", Control: protocol.Control{QuestionID: id, Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}}); e != nil {
 					t.Fatal(e)
 				}
 			case "thread.background_active":
@@ -435,7 +435,7 @@ func TestInterruptAfterTurnCompletion(t *testing.T) {
 	dir := t.TempDir()
 	go func() {
 		done <- s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "test", Dir: dir}, func(kind, turn string, data any) error {
-			if kind == "thread.approval_required" {
+			if kind == "thread.input_required" {
 				q := data.(map[string]any)["question"].(protocol.Question)
 				events <- "question:" + q.ID
 			} else {
@@ -463,7 +463,7 @@ func TestInterruptAfterTurnCompletion(t *testing.T) {
 		case kind := <-events:
 			switch {
 			case strings.HasPrefix(kind, "question:"):
-				err = s.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{QuestionID: strings.TrimPrefix(kind, "question:"), Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}})
+				err = s.Control(ctx, protocol.Command{Kind: "answer", Control: protocol.Control{QuestionID: strings.TrimPrefix(kind, "question:"), Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}})
 			case kind == "thread.background_active":
 				err = s.Control(ctx, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution"}})
 			case kind == "thread.execution.completed":
@@ -615,7 +615,7 @@ func TestBlockedGoalKeepsBackgroundSupervised(t *testing.T) {
 	dir := t.TempDir()
 	go func() {
 		done <- s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "exec"}, Prompt: "fixture", Dir: dir}, func(k, _ string, v any) error {
-			if k == "thread.approval_required" {
+			if k == "thread.input_required" {
 				q := v.(map[string]any)["question"].(protocol.Question)
 				events <- "question:" + q.ID
 			} else {
@@ -644,7 +644,7 @@ func TestBlockedGoalKeepsBackgroundSupervised(t *testing.T) {
 			return
 		case k := <-events:
 			if strings.HasPrefix(k, "question:") {
-				if err = s.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{QuestionID: strings.TrimPrefix(k, "question:"), Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}}); err != nil {
+				if err = s.Control(ctx, protocol.Command{Kind: "answer", Control: protocol.Control{QuestionID: strings.TrimPrefix(k, "question:"), Answer: json.RawMessage(`{"answers":{"q":{"answers":["path"]}}}`)}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -979,12 +979,12 @@ func TestRecoveredNewNativeTurnIsAnnouncedBeforeQuestion(t *testing.T) {
 				return fmt.Errorf("wrong recovered turn %s", turn)
 			}
 			turns++
-		case "thread.approval_required":
+		case "thread.input_required":
 			if turns != 1 || turn != "new-turn" {
 				return fmt.Errorf("question preceded durable recovered turn: %d %s", turns, turn)
 			}
 			q := v.(map[string]any)["question"].(protocol.Question)
-			if err := s.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{TurnID: turn, QuestionID: q.ID, Answer: json.RawMessage(`{"answers":{"q":{"answers":["yes"]}}}`)}}); err != nil {
+			if err := s.Control(ctx, protocol.Command{Kind: "answer", Control: protocol.Control{TurnID: turn, QuestionID: q.ID, Answer: json.RawMessage(`{"answers":{"q":{"answers":["yes"]}}}`)}}); err != nil {
 				return err
 			}
 			answered = true
@@ -1117,12 +1117,12 @@ func TestRejectedConditionalStopObservesExistingNewTurnWithoutReopen(t *testing.
 	rejected, completed := false, false
 	err = s.Run(ctx, provider.Run{Recovery: true, CancelOnly: true, CancelTurnID: "old-turn", AcceptCancellation: func() error { t.Fatal("stale stop accepted"); return nil }, RejectCancellation: func() (string, error) { rejected = true; return "original prompt", nil }, Thread: protocol.Thread{ID: "thread", ExecutionID: "exec", NativeID: "native", TurnID: "old-turn", Model: "example", Effort: "medium"}, Dir: t.TempDir()}, func(k, turn string, v any) error {
 		switch k {
-		case "thread.approval_required":
+		case "thread.input_required":
 			if !rejected || turn != "new-turn" {
 				return errors.New("stale stop did not yield to recovered turn")
 			}
 			q := v.(map[string]any)["question"].(protocol.Question)
-			return s.Control(ctx, protocol.Command{Kind: "approve", Control: protocol.Control{TurnID: turn, QuestionID: q.ID, Answer: json.RawMessage(`{"answers":{"q":{"answers":["yes"]}}}`)}})
+			return s.Control(ctx, protocol.Command{Kind: "answer", Control: protocol.Control{TurnID: turn, QuestionID: q.ID, Answer: json.RawMessage(`{"answers":{"q":{"answers":["yes"]}}}`)}})
 		case "thread.execution.completed":
 			completed = true
 		case "thread.execution.interrupted":
