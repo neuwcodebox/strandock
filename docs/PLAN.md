@@ -1,125 +1,64 @@
-# Strandock — 개발 계획
+# Strandock 개발 계획
 
 ## 현재 상태
 
-<!-- 진행 단계, 목표 일정·가용 시간, 장애와 남은 확인 사항을 간결하게 유지한다. 구현 상태와 검증 범위를 구분해 어디까지 확인했는지 밝힌다. -->
+<!-- 구현 상태와 검증 범위를 구분해 어디까지 확인했는지 밝힌다. -->
 
-- **현재 단계:** v0.1.5 첫 실사용 성공 및 v0.1.6 수정 릴리스 운영 반영(2026-12-25). P6의 기본 종단 간 흐름을 확인했으며, 운영 신뢰성 및 예외 흐름 검증을 이어간다.
-- **실환경 확인:** 운영 Server에 Windows amd64/Linux arm64 Worker가 등록·연결되어 있고 v0.1.5에서 v0.1.6으로 자동 갱신됐다. 인증된 Codex CLI 0.180.0(안정 버전)에서 실제 작업이 완료됐다. ChatGPT의 OAuth MCP 연결을 통해 Worker 탐색, 작업 시작·결과 조회·재개, 작업 폴더의 파일 유지, Linux Kubernetes 서비스 현황 조사까지 확인했다. 추가 검증에서 양 플랫폼의 명시 첨부·산출물 회수(바이트 비교), 동시 실행, 동일 요청 ID 중복 실행 방지, 실행 중 steer/interrupt, 모델·effort 변경 후 재개, 짧은 persistent goal 및 유한 background 감독·중단을 확인했다. v0.1.6에서 보존된 초안을 실제 운영자가 브라우저로 승인하고 Codex 실행 및 결과 수신까지 확인했다.
-- **자동 검증:** [v0.1.5 CI](https://github.com/neuwcodebox/strandock/actions/runs/51722345450), [서명 릴리스](https://github.com/neuwcodebox/strandock/actions/runs/51722350320), [README 개편 후 main CI](https://github.com/neuwcodebox/strandock/actions/runs/51729239720) 성공. 두 CI의 7개 작업(Windows/Linux 테스트·설치 계약, 3개 대상 cross-build, Claude 브리지, Docker readiness)이 모두 통과했다. 운영자 검토 폼 수정 후 [PR CI](https://github.com/neuwcodebox/strandock/actions/runs/51775538563)와 [main CI](https://github.com/neuwcodebox/strandock/actions/runs/51775861386)의 7개 작업 및 [v0.1.6 서명 릴리스](https://github.com/neuwcodebox/strandock/actions/runs/51776039044)도 모두 성공했다. 실제 장기 실행·장애 복구·OS 자동 시작 등을 대신하지 않는다.
-- **발견한 문제·잔여 검증:** v0.1.5의 운영자 검토 폼에서 `origin mismatch` 발생([#12](https://github.com/neuwcodebox/strandock/pull/12) 수정, v0.1.6 운영 갱신 후 실제 브라우저 인증·승인·Codex 실행 완료 확인). 같은 초안의 중복 승인 거부는 실환경에서 추가 확인한다. 실제 Codex 일반 질문 도구는 기본 세션에서 노출되지 않아 입력·Provider 승인 응답은 미검증이다. 실행 중 서버/Worker/Provider 재시작·한도 회복, Webhook, 장기·복합 background 및 실행 중 갱신 drain·실패 롤백·백업 복원, OAuth 갱신/취소, Claude 실계정은 아래 우선순위에 따라 확인한다.
+단일 서버와 Windows·Linux 워커의 기본 위임 흐름은 운영 릴리스에서 확인했다. 운영 근거의 기준은 v0.1.6이다. 검토 대상인 [PR #13](https://github.com/neuwcodebox/strandock/pull/13)의 브라우저 검토와 Provider 응답 계약은 자동 검증에 포함된다. Claude 브리지는 사용할 수 있는 선택 구성으로 구현되어 있으며, 실제 인증 계정에서의 실행 검증은 남아 있다.
 
 ## 개발 단계
 
-<!-- 목표 일정과 가용 시간을 고려해 단계의 범위·우선순위를 조정한다. 가까운 작업만 상세화한다. 각 단계에서 구현하거나 검증할 F/N을 관련 요구사항에 적고, 완료 기준과 연결한다. 완료한 단계에는 확인 결과 요약과 근거 링크를 남긴다. -->
+<!-- 단계의 범위, 관련 F/N과 완료 근거를 연결한다. 가까운 작업은 남은 검증에 상세히 적는다. -->
 
-### P1. 공식 Provider 계약 및 구현 기반 검증
-
-- **목표:** 확정된 요구를 실제 App Server/공식 SDK·OS·MCP 계약에 연결하고 구현에서 불필요한 추측을 줄인다.
-- **관련 요구사항:** F1~F11, N1~N6
-- **선행 조건:** 본 문서, [요구사항](SPEC.md), [기술 설계](TECH.md).
-- **상태:** 구현 기반 검증 완료 / 실제 Codex 기본 흐름 확인(P6)
-- **주요 작업:**
-  - [x] 설치된 Codex CLI 버전 및 공식 JSON schema, initialize/model/list/account/read 계약 확인. 실제 인증된 Turn과 짧은 persistent goal은 P6에서 확인했으며 장기·복합 goal 흐름은 추가 검증한다.
-  - [x] 공식 backgroundTerminals 및 요청 schema 대조, fixture에서 Turn 완료 후 터미널 상태와 질문 응답 연결 검증. 실 Provider의 유한 background 완료·중단은 P6에서 확인했으며 복합 요청 및 장기 작업은 추가 검증한다.
-  - [x] 안정 버전 Codex App Server 및 Worker 전용 작업 경로에서 사용자 인증·기본 권한 설정을 사용하는 방식과 Windows/Linux 설치·서비스 방식을 확정. 실제 등록 및 기본 작업은 P6에서 확인했으며, 부팅/로그인 자동 시작·갱신/복구는 P6의 잔여 검증으로 둔다.
-  - [x] Claude Code 공식 SDK 세션·모델·스트리밍·permission·중단·재개 및 task 이벤트 계약을 검토하고 선택 브리지 구현.
-  - [x] 공식 MCP SDK Streamable HTTP, 인증 분리, 초안/운영자 승인, 요청·결과·이벤트 계약 구현 및 실제 MCP 클라이언트 통합 테스트. ChatGPT OAuth MCP 연결은 P6에서 확인.
-  - [x] Go 프로젝트 구조, SQLite 단일 프로세스, 32 슬롯, 20 GiB/30일 보존 정책, durable ACK 및 포맷터·go vet·CI 구성.
-  - [x] 명시 파일 전달을 채택하고 기존 외부 세션 등록은 격리 경계를 보존하기 위해 보류.
-- **완료 기준:** 실제 Codex 계약·상태·복구/승인 한계가 기록되고 Provider-neutral 설계, 저장·전송·인증, OS별 운영 접근이 구현 가능한 형태로 확정되어 P2/P3에 착수할 수 있다.
-- **검증·완료 근거:** [최초 검증 기록](history/2026-12-25-P1-provider-validation.md)의 공식 스키마·초기화·모델 목록 조회를 기반으로 구현했다. 이후 [#5](https://github.com/neuwcodebox/strandock/pull/5), [#6](https://github.com/neuwcodebox/strandock/pull/6)에서 실험적 신뢰 필드 요구와 강제 비신뢰 설정을 제거하고 Codex의 기본 신뢰·권한·샌드박스와 일반 질문 동작을 보존하도록 변경했다. 안정 버전 0.180.0의 실제 Turn 실행·재개는 P6에서 확인했다.
-
-### P2. 중앙 서버와 Worker 등록
-- **목표:** 실제 Worker를 중앙 서버에 안전하게 연결하고 등록 정보와 내부 작업 공간 루트·용량/보존 설정을 관리한다.
-- **관련 요구사항:** F1, F2, F7, N2~N6
-- **선행 조건:** P1
-- **상태:** 구현 및 통합 테스트 / 운영 Windows amd64·Linux arm64 등록·조회 확인
-- **주요 작업:** Go Server/Worker/CLI 기반, SQLite 마이그레이션과 볼륨, 개별 Worker 등록 인증·상시 연결/heartbeat 재연결·capability 수집과 기본 모델/effort 설정 및 구성 가능한 병렬 슬롯, CLI 등록·수정·해제, Thread 내부 작업 공간 루트·용량 관리 기본 설정, HTTP/MCP Worker 조회 및 온라인/실행 준비 상태 구분.
-- **완료 기준:** 실제 Windows/Linux Worker 등록·조회와 인증 거부, 재접속 및 작업 공간 루트·설정 검증이 가능하다.
-- **검증·완료 근거:** 일회용 등록, Worker 탐색, WebSocket, heartbeat와 재연결, 구성, 저장소 관리. Linux loopback 테스트 및 CI cross-build에 더해 운영 Windows amd64/Linux arm64 Worker의 병행 등록·온라인·Provider 실행 준비 및 작업 완료를 확인했다. 실제 자동 시작·재접속 및 장애 복구의 전체 흐름은 P6.
-
-### P3. Codex Provider 및 Thread 실행·제어
-- **목표:** MCP/HTTP/CLI에서 실제 Codex에 위임하고 기존 Thread를 이어갈 수 있다.
-- **관련 요구사항:** F2~F4, F6, N1~N3, N5, N6
-- **선행 조건:** P1, P2
-- **상태:** 구현 및 프로토콜 테스트 / 실제 기본 실행·재개·동시 작업·제어 및 운영자 초안 승인 확인 / Provider 질문·권한 승인 검증 진행
-- **주요 작업:** 공식 App Server 어댑터, 세션·Turn 매핑/실행, Thread별 독립 Workspace 자동 생성, 직접 실행 및 읽기/검색/재개/지시/중단, Provider 질문·선택지·응답 매핑/승인 경로 및 다른 Thread 비차단, 모델·effort 시작/재개 설정, 초안 등록·검토·일회 실행, 운영자 검토 페이지 및 브라우저 인증, 사람이 읽기 쉬운 CLI와 자동화용 JSON 출력.
-- **완료 기준:** Windows/Linux 실제 Provider에서 독립 작업 폴더 병렬 실행과 각각 작업 완료 및 같은 Thread 재개(모델·effort 유지/변경 포함), 입력/승인 처리, 중단 및 경합 방지, 초안 전용 권한·불변 요청과 승인 전 실행 거부가 검증된다.
-- **검증·완료 근거:** 공식 MCP SDK 연동, 가상 Provider와 Thread 재개·입력·병렬 실행·초안 승인·중복 방지, App Server 프로토콜 fixture의 실제 subprocess 테스트, CLI HTTP 경계와 HTTPS 브라우저 검토의 패스키 로그인·인증 세션·요청 귀속·만료·권한 분리 및 중복 실행 방지 테스트(Chromium 가상 인증기). 실제 Windows/Linux Codex 작업 시작·결과 조회와 같은 Thread에서 이전 파일을 읽는 재개를 확인했다. 실제 독립 폴더 동시 실행, 동일 요청 ID 재사용 시 기존 Thread/Execution 반환, 모델·effort 변경 후 재개, steer 후 요청한 결과 변경 및 중단 상태를 확인했다. v0.1.6에서 운영자 초안 검토·승인 후 실제 Codex 실행·결과 수신을 확인했다. 실제 기기 패스키 및 Provider 계정 검증은 P6에 남긴다.
-
-### P4. 무인 실행·복구 및 이벤트 전달
-- **목표:** 사용자가 제출한 작업이 연결·일시 오류로 조용히 중단되지 않고 실제 결과를 전달한다.
-- **관련 요구사항:** F2~F6, N1~N3, N5, N6
-- **선행 조건:** P2, P3
-- **상태:** 구현 및 장애 경계 테스트 / 실제 유한 background 완료·중단 및 짧은 goal 확인 / 운영 장애·장기 실행 검증 대기
-- **주요 작업:** durable 명령/실행 요청/대기열/이벤트·outbox 및 질문/답변, offline 대기 만료와 취소, 상시 Worker 재연결, 상태 재조정·개별 실행 장애 격리, Turn과 잔여 배경 작업/goal/하위 에이전트 수명 및 완료/중단 범위 처리, 크리티컬 차단과 복구 가능 오류 분류(한도 회복·호스트/Provider 재시작 포함), Provider native 지속 실행·재개 활용, 실제 진척에 맞춘 재시도와 중복 방지, 통지 대상과 Webhook 및 커서 조회, 알림 실패 재시도·요청별 대상 및 별도 전송 상태, 대화/결과·미전송 필수 이벤트 보존, 요청별 결과/검증 근거·차단 표시, Thread별 용량·보존 관리 및 정리 경쟁 방지.
-- **완료 기준:** 서버 미가동 상태의 Worker 기동/계속 재연결, 연결 단절, 서버/Worker/Provider 재시작, 일시 장애·한도 회복, 정상 장시간 실행, 오프라인 대기 만료/중단, 중복 전송·복구 불가 상황에서 요구된 동작·결과 및 통지가 확인된다. 수신기 중단 후 복구/재전송과 질문/답변·대기·실행·통지 상태가 독립적으로 관찰된다. 넉넉한 동시 실행 테스트에서 한 Thread의 Provider 오류/비정상 종료·질문 대기·과다 출력·Webhook 실패가 Server/Worker 또는 다른 Thread에 전파되지 않는다. Turn 완료 후 유한/상시 백그라운드 실행, 하위 에이전트, 공식 goal 후속 Turn 등을 구분하고 정확한 완료·중단·업데이트·정리 동작을 확인한다. 불확실한 실행을 중복 재시작하지 않는다. 정책에 따른 비활성 공간 정리와 활성·보존 공간 보호, 정리 후 상태, 여유 확보 실패 통지를 검증한다.
-- **검증·완료 근거:** durable 명령/이벤트, 연결 단절 후 재연결, 오프라인 만료와 통지 상태, Turn 이후 유한 백그라운드 작업을 fixture로 검증. Worker별 이벤트/초안 보존량·속도 한도 및 만료/진행 델타 정리를 테스트했다. 실제 Linux Codex에서 Turn이 종료된 뒤 유한 background의 `active`/`finished` 상태와 후속 Turn을 관찰했고 산출물로 완료를 확인했다. 별도 background 실행을 중단해 `interrupted` 상태를 확인하고 예정 산출물의 미생성을 같은 Thread 재개 후 읽기 전용 파일 존재 확인으로 검증했다. 짧은 persistent 요청의 완료 및 Provider의 goal 완료 보고도 확인했다. 실제 장시간 모델/하위 에이전트/한도/서비스 장애 및 장기 용량 검증은 P6.
-
-### P5. 릴리스, 자동 시작·Worker 업데이트
-- **목표:** 운영자가 서버 배포와 초기 Worker 등록만으로 반복 운영할 수 있다.
-- **관련 요구사항:** F1, F7, F8, N2~N6
-- **선행 조건:** P2, P3, P4
-- **상태:** v0.1.5 및 v0.1.6 서명 릴리스·운영 반영, Windows amd64/Linux arm64 자동 갱신 확인 / 실행 중 drain·복구 검증 대기
-- **주요 작업:** 게시 이미지 기반 Docker/Compose와 일관된 백업/복구, 버전·체크섬·공개키를 고정한 Windows PowerShell/Linux 셸 간편 설치·초기 설정(등록 및 접속·Provider 준비 진단), Windows 로그인/부팅 및 Linux systemd 설치·상태·해제, cross-platform release와 서명, Worker 버전 협상·안전한 종료/drain·갱신·롤백·오프라인 복귀 시 갱신과 서명 신뢰 루트/마이그레이션 복구, 릴리스 자동화/문서.
-- **완료 기준:** 실제 Windows/Linux Worker 간편 설치·초기 설정·자동 시작·실행 준비 진단, 업데이트 drain 중 실행 및 접수 보호, 성공/실패 롤백, 안전한 데이터 보존, 서버만 갱신한 뒤 호환 Worker 자동 갱신이 관찰된다.
-- **검증·완료 근거:** Docker/Compose 및 빌드, CLI 등록·서비스, OS별 릴리스·서명·해시/버전 검증, drain·supervisor 롤백 경로를 구현. 서명 테스트와 CI, 실제 Linux CLI 서버 교체 및 서명 Worker 자동 갱신·실패 롤백을 검증했다. 릴리스 설치 파일 생성과 체크섬 불일치·기존 설치 보호·등록/진단 계약을 fixture로 검증한다. [v0.1.5](https://github.com/neuwcodebox/strandock/releases/tag/v0.1.5) 릴리스 발행, 운영 Server 배포, Windows amd64/Linux arm64 Worker의 v0.1.5 연결과 실제 실행을 확인했다. [#7](https://github.com/neuwcodebox/strandock/pull/7)의 설정 자동 반영·안전한 재시작 및 버전별 실행 파일 배치는 자동 테스트로 검증했다. v0.1.6은 서명 릴리스 발행 후 운영 Server 이미지만 교체했고, 개별 Worker 수동 조작 없이 Windows amd64/Linux arm64의 버전이 v0.1.5에서 v0.1.6으로 변경되고 연결·Provider 준비가 복구됨을 MCP 조회로 관찰했다. 실제 부팅/로그인 자동 시작 및 갱신 중 실행 보호(drain)·실패 롤백은 별도 확인한다.
+| 단계 | 관련 요구사항 | 진행 상태와 종료 근거 |
+| --- | --- | --- |
+| **P1. 구현 기반 검증** | F1–F11, N1–N6 | 공식 MCP·Provider 계약과 설치 방식을 확인했다. Codex 공식 스키마·initialize·model/list·account/read, 실제 SDK 및 모델 탐색, 별도 Linux Server/Worker 프로세스와 프로토콜 fixture 결과를 [초기 검증 기록](history/2026-12-25-P1-provider-validation.md)에 보존한다. 실제 기본 Codex 실행은 P6에 기록한다. |
+| **P2. 서버와 워커 연결** | F1, F2, F7, N2–N6 | 일회용 등록·인증 거부, heartbeat·WebSocket·재연결, 기본 설정과 저장 경계를 구현하고 통합 테스트했다. 운영 Windows amd64·Linux arm64의 병행 등록과 준비 상태를 확인했다. 자동 시작과 긴 단절 뒤 복구는 P6의 운영 검증에 포함한다. |
+| **P3. 실행과 제어** | F2–F4, F6, N1–N3, N5, N6 | CLI/HTTP/MCP, 공식 App Server subprocess fixture, 스레드 재개·동시 실행·질문 및 초안 검토의 외부 계약을 검증했다. 실제 모델 설정·지시·중단과 초안 실행은 P6에서 확인했다. 실계정의 Provider 입력·권한 승인과 물리 인증기는 추가 확인한다. |
+| **P4. 복구·무인 실행·통지** | F2–F6, N1–N3, N5, N6 | 명령·이벤트·outbox의 내구 저장, 오프라인 만료, 백그라운드 감독·제어, 저널 재조정 및 용량 한도에서의 상태 보호를 fixture로 검증했다. 실제 유한 백그라운드 실행과 짧은 goal은 확인했다. 장기 작업과 장애·통지 회복은 P6에서 확인한다. |
+| **P5. 설치·갱신·복구** | F1, F7, F8, N2–N6 | v0.1.5와 v0.1.6을 서명해 배포했다. 스크립트의 설치·체크섬 불일치·기존 설치 보호와 OS별 자동 시작 계약은 CI에서 확인한다. [설정 반영·안전한 재시작 및 버전별 바이너리 배치](https://github.com/neuwcodebox/strandock/pull/7)는 자동 테스트로 검증했다. Linux CLI 검증 환경에서 서버 교체, 서명된 워커 갱신과 실패 롤백을 확인했다. 운영 장치에서 실행과 겹치는 drain·실패 롤백·백업 복원은 P6에서 확인한다. |
+| **P6. 대상 환경의 종단 간 검증** | F1–F8, N1–N6 | 운영 릴리스의 기본 경로는 확인했다. [실환경 근거와 남은 검증](#p6-첫-실사용-종단-간-검증릴리스)을 기준으로 예외 흐름을 확인한다. |
+| **P7. Claude Code 실계정 검증** | F1, F3–F6, F10, N1–N3, N5, N6 | 공식 Agent SDK 브리지와 모델 조회, 세션·스트리밍·질문·권한·백그라운드 이벤트 매핑이 있다. 의존성·문법·브리지 테스트가 CI에 포함되며 실제 계정에서 실행·재개·제어와 기능 차이를 확인해야 한다. |
+| **P8. 파일 전달과 기존 세션** | F9, F11, N2–N6 | 경로·용량·무결성을 자동 검증했고 양 플랫폼의 실제 첨부와 산출물 회수도 확인했다. 장기 보존 만료는 검증 대상이다. 기존 세션 등록은 Provider가 작업 경로의 안전한 이전과 독립 소유를 공식 지원하는 경우 검토한다. |
 
 ### P6. 첫 실사용 종단 간 검증·릴리스
-- **목표:** 플랫폼과 클라이언트가 달라도 사용자에게 작업 결과가 도착하는 형태로 첫 릴리스를 완성한다.
-- **관련 요구사항:** F1~F8, N1~N6
-- **선행 조건:** P3, P4, P5. P1에서 첫 릴리스에 포함하기로 한 선택 기능은 P8의 해당 범위까지 검증.
-- **상태:** 기본 종단 간 실사용 확인 및 릴리스 완료 / 전체 완료 기준의 잔여 실환경 검증 진행
-- **주요 작업:** 운영 Server 및 실제 Windows/Linux Worker의 기본 실행 경로 확인에 이어, 실제 MCP 클라이언트에서 모델·effort 변경/중단/질문·승인과 이벤트 전달, 장애·업데이트·백업 복구를 검증한다. 작업 제출 후 클라이언트가 종료된 상태에서 실제 결과가 Webhook/후속 조회로 전달되는 무인 시나리오(긴 정상 병렬 실행, 서버 미가동 상태의 Worker 기동/복구, 개별 작업 장애 격리, Turn 종료 후 잔여 실행, 대기/호스트 재시작, 알림 재전송, 실제 사용자 조치 필요)를 확인한다. 결과 검증 및 문서·사용자 설치 CLI 예제를 갱신한다.
-- **완료 기준:** 실제 목표 머신에서 원격 작업 결과와 후속 스레드 맥락, 에러 발생 시 통지, 반복 터치 없는 자율 실행이 검증되고 핵심 F/N의 증거가 남는다. CI 성공만으로 완료하지 않는다.
-- **검증·완료 근거 (2026-12-25):**
-  - **실환경:** v0.1.5 운영 배포, Windows amd64/Linux arm64 Worker 온라인 및 인증된 Codex 실행. 각 플랫폼의 전용 작업 공간에서 파일을 생성·검증하고 같은 Thread를 재개하여 파일이 유지됨을 확인했다. ChatGPT에서 OAuth 연결 후 작업 위임·조회·재개 및 Linux Kubernetes 서비스 현황 조사를 수행해 결과를 수신했다. 첨부 문서 검증 작업도 완료됐다. 운영 조회 및 완료된 실행 기록에 근거하며 개인 환경 식별 정보나 작업 원문은 공개하지 않는다. 모델의 결과 보고는 Server의 독립적인 사실 검증을 의미하지 않는다.
-  - **추가 실사용 테스트:** Windows amd64와 Linux arm64에 테스트 스레드 5개를 동시에 실행했다. 명시 첨부 입력의 바이트 검증, 양 플랫폼 산출물 요청 및 실제 payload 바이트 일치, 같은 요청 ID로 재요청 시 기존 실행 반환, 모델/effort 변경 후 동일 Thread 재개, 실행 중 steer 결과 반영 및 중단, 짧은 persistent 요청 완료, 유한 background 종료·후속 Turn·실제 파일 회수 및 별도 background 실행 중단 후 예정 파일 미생성을 확인했다. 일반 질문 테스트는 native `request_user_input` 도구 미노출을 보고하고 `blocked`로 종료되어 질문 답변은 검증하지 못했다(다른 작업은 완료). 초안 생성/조회 시 실행 ID가 없음을 확인했으나 실제 승인 폼은 `origin mismatch`로 차단되었다. [#12](https://github.com/neuwcodebox/strandock/pull/12)에서 정확한 Origin·CSRF 검증은 유지하고 Referrer-Policy를 수정하고 v0.1.6을 배포했다. Server 갱신과 Worker 자동 갱신 이후 이전의 실행 전 초안과 원래 요청 내용이 유지됨을 조회로 확인했다. 갱신 전 Windows Thread를 갱신 후 재개하여 원래 입력·산출물의 바이트 일치를 확인했다. 배포 전 시작한 120초 테스트는 정상 완료했으나 갱신 시작과의 중첩은 관찰하지 못했으므로 실행 중 drain·재연결 검증으로 간주하지 않는다. 실제 Chromium 브라우저에서 별도의 비실행 검증 경로로 가짜 토큰을 제출해 Origin 오류 대신 정상적인 토큰 거부 응답이 반환됨을 확인했다. 이후 실제 운영자가 보존된 초안을 승인하자 Thread/Execution ID가 연결되고, `queued`→`started`→`turn.started`→`message.completed`→`thread.execution.completed` 이벤트와 `completed` 상태, 예상 결과 `DRAFT_APPROVAL_OK`를 MCP에서 확인했다. 동일 초안에 대한 중복 승인 거부 및 실제 Provider 권한 승인은 별도 확인한다.
-  - **자동 검증:** OAuth discovery/DCR·일회용 연결 코드·PKCE·토큰 갱신/취소·MCP 리소스 격리([#8](https://github.com/neuwcodebox/strandock/pull/8)), 브라우저 callback CSP 회귀 테스트([#9](https://github.com/neuwcodebox/strandock/pull/9)). P2~P5의 fixture와 CI, [최초 검증 기록](history/2026-12-25-P1-provider-validation.md)도 참고한다. [#10](https://github.com/neuwcodebox/strandock/pull/10)에서 한·영 README를 실제 설치·사용 흐름에 맞게 갱신했다.
-  - **추가 확인:** 아래 우선순위별 실환경 검증 항목을 충족하기 전에는 P6 전체 완료로 간주하지 않는다.
 
-### P7. Claude Code Provider 연동
-- **목표:** Codex 다음으로 Claude Code를 동일한 Worker와 Thread 관리 경험에서 사용할 수 있게 한다.
-- **관련 요구사항:** F1, F3~F6, F10, N1~N3, N5, N6
-- **선행 조건:** P1, P6, 실제 Claude 사용 권한.
-- **상태:** 선택 어댑터 구현 / 실계정 확인 대기
-- **주요 작업:** 공식 로컬 Agent SDK/CLI의 실제 세션·인증·권한·스트리밍·중단 기능 검증, 적절한 어댑터 구현, capability·기존 API 계약 확인, 실제 Provider 통합 및 재개 테스트.
-- **완료 기준:** Claude Worker의 기본 Thread 실행·재개·상태/이벤트가 별도의 클라이언트 전용 구현 없이 동작하며 지원 기능의 차이가 올바르게 보고된다.
-- **검증·완료 근거:** 공식 TypeScript Agent SDK 브리지, 세션·모델·질문/permission·중단 및 백그라운드 이벤트 매핑. 의존성 lock/syntax CI; 실제 Claude 로그인 환경에서 실행·재개 확인 필요.
+#### 대상 환경에서 확인한 동작
 
-### P8. 선택적 아티팩트 및 기존 세션 등록
-- **목표:** 사용자 입장에서 가치가 있는 단순한 파일 입출력·이미 존재하는 Provider 세션 연동 제공.
-- **관련 요구사항:** F9, F11, N2~N6
-- **선행 조건:** P1, P3. Claude 기존 세션은 P7 이후.
-- **상태:** 실제 파일 첨부·산출물 회수 확인 / 기존 세션 등록 보류
-- **주요 작업:** 합리적 범위 및 보안·공식 API 제공 여부 확인, 적용 가능하면 명시적 파일 첨부·산출물 전달 및 선택 세션 등록, 경로·권한·무결성·기존 상태 확인.
-- **완료 기준:** 지원 대상의 실제 파일 입출력·세션 이어가기 검증, 불포함 범위가 있다면 이유와 재개 조건을 기록.
-- **검증·완료 근거:** 경로 이탈·파일 크기·파일 전달 테스트를 통과했다. 운영 Worker에서 명시 첨부된 문서 읽기·검증 및 전용 작업 공간 파일 생성·재개 후 유지가 확인됐다. Windows amd64/Linux arm64에서 동일 입력 파일을 첨부해 작업 결과를 생성하고 클라이언트에서 실제 산출물 payload를 요청·회수해 바이트 일치를 확인했다. 장기 보존 만료 후 동작은 별도 확인한다. 임의 기존 세션/외부 프로젝트 직접 등록은 독립 Workspace 계약과 충돌하므로 제외한다.
+운영 검증은 2026-12-25의 v0.1.5–v0.1.6 배포, Windows amd64·Linux arm64 워커와 인증된 Codex CLI 0.180.0에 해당한다. 작업 환경의 식별 정보와 원문 대신 실행 상태·이벤트·파일의 관찰 결과를 근거로 삼는다.
 
-## 바로 이어갈 작업
+| 검증 | 관찰한 결과 |
+| --- | --- |
+| 연결과 위임 | ChatGPT의 OAuth MCP 연결에서 워커 탐색, 작업 시작·읽기·재개가 동작했다. Linux의 Kubernetes 서비스 현황을 조사한 결과와 첨부 문서 검증 결과를 받았다. 모델 보고는 서버의 독립 사실 검증과 구분한다. |
+| 독립 실행과 파일 | 두 플랫폼에 테스트 스레드 5개를 동시에 실행했다. 전용 공간에서 파일을 생성하고 같은 스레드로 재개한 뒤 파일 유지 여부를 확인했다. 명시 입력 첨부의 바이트와 양 플랫폼에서 회수한 산출물의 payload를 대조했다. |
+| 재개와 제어 | 동일 요청 ID에는 기존 Thread/Execution이 반환됐다. 모델·추론 설정을 바꿔 같은 스레드를 재개했고, 실행 중 지시가 결과에 반영되는 것과 중단 상태를 확인했다. |
+| 목표와 잔여 작업 | 짧은 persistent goal의 완료를 확인했다. Linux Codex에서 턴 종료 뒤 유한 작업의 `active`·`finished`와 후속 턴을 관찰하고 산출물을 회수했다. 별도 백그라운드 실행을 중단한 뒤 같은 스레드에서 예정 산출물이 생성되지 않았음을 읽기 전용으로 확인했다. |
+| 서버 교체와 워커 갱신 | v0.1.6 운영 배포에서는 서버 이미지만 교체했다. MCP에서 양 플랫폼 워커가 v0.1.5에서 v0.1.6으로 갱신되고 연결·Provider 준비가 돌아오는 것을 관찰했다. 이전 초안의 요청 내용이 보존됐고, Windows 스레드 재개 후 입력과 산출물 바이트도 일치했다. 배포 전 시작한 120초 작업은 완료했지만 교체와 실행의 중첩은 관찰하지 못했다. |
+| 초안 검토에서 실제 실행까지 | v0.1.5에서 생성·조회한 초안에는 실행 ID가 없었고 브라우저 폼은 Origin 오류로 차단됐다. [공개 오리진 검증 수정](https://github.com/neuwcodebox/strandock/pull/12)을 포함한 v0.1.6에서 별도의 비실행 Chromium 검증으로 잘못된 토큰이 정상 거부되는 것을 확인했다. 실제 운영자가 보존된 초안을 승인하자 Thread/Execution ID가 연결됐고, `queued` → `started` → `turn.started` → `message.completed` → `thread.execution.completed`, 최종 `completed`와 예상 결과 `DRAFT_APPROVAL_OK`를 MCP로 확인했다. |
+| Provider 입력 환경 | 실제 Codex의 기본 세션에서 `request_user_input`이 노출되지 않아 해당 테스트는 `blocked`로 종료됐다. 실계정의 일반 질문 응답과 권한 승인 검증이 남아 있다. |
 
-<!-- 새 세션에서도 바로 착수할 수 있도록 다음 행동과 참고할 위치를 기록한다. -->
+#### 자동 검증의 범위
 
-- **대상 단계:** P6의 잔여 검증, P8의 파일 입출력 검증, P7의 Claude 실계정 검증. 이미 확인한 기본 실행·재개·동시 작업·파일 전달·일반 제어·유한 background·짧은 goal은 변경 회귀 확인 시에만 반복한다.
-- **우선순위 높음 — 실행 제어·무인 운영:**
-  - [ ] 일반 질문 도구가 제공되는 실제 Provider 환경에서 질문 응답 및 운영자 승인 분리를 검증한다. 실제 기기(Windows Hello·휴대전화)에서 운영자 검토 링크·패스키 등록 및 로그인, 질문 응답·권한 승인을 검증한다.
-  - [ ] 서버 연결 단절·Server/Worker/Provider 재시작 후 실행 상태/파일/결과 복구, 중복 실행 방지, 한도·오프라인 대기 및 복구 불가 시 명확한 차단을 확인한다.
-  - [ ] 클라이언트 종료 후 Webhook 완료/실패/질문 알림 수신 및 수신기 장애 후 재전송, 후속 결과 조회를 확인한다. OAuth access token 만료 후 갱신 및 취소·재연결도 실클라이언트에서 확인한다.
-- **우선순위 중간 — 장시간 실행·운영 수명 주기:**
-  - [ ] 장시간 persistent goal 후속 Turn·하위 에이전트·복합/상시 background 감독 및 장시간 병렬 작업을 검증한다.
-  - [ ] Windows 로그인·Linux 부팅 자동 시작, 설정 반영/서비스 재시작, 서명 Worker 갱신 중 작업 유지(drain)·실패 롤백, 서버/Worker 백업 복원을 통제된 환경에서 확인한다. Linux amd64 운영 검증도 대상 환경이 확보되면 진행한다.
-  - [ ] 장기 저장 공간 사용·보존 만료와 활성·보호 작업 공간 보존을 확인한다(P8).
-- **후속 — 선택 기능:**
-  - [ ] Claude 실계정이 제공되면 실행·재개·질문/권한·중단 및 background 상태를 확인하고 Codex와의 capability 차이를 기록한다(P7).
-  - [ ] 추가 MCP 클라이언트 호환성은 각 사용처가 필요해질 때 확인한다.
-- **참고할 위치:** [README](../README.md), [최초 검증 기록](history/2026-12-25-P1-provider-validation.md), [TECH](TECH.md).
+- **프로토콜과 장애 경계.** 공식 MCP/HTTP와 SQLite를 사용하는 loopback 테스트, Codex JSON-RPC subprocess fixture에서 재연결·응답·중복 요청, 대기 만료, 실행 제어, 파일 경계, 저장 압박과 긴급 제어를 확인한다. 최초 항목과 제약은 [검증 기록](history/2026-12-25-P1-provider-validation.md)에 보존한다.
+- **인증과 브라우저.** OAuth discovery·동적 등록·일회용 코드·PKCE·갱신·취소·리소스 격리와 callback CSP를 테스트한다. HTTPS 역방향 프록시와 Chromium 가상 인증기로 공개 오리진, 링크 복귀, 세션 재사용·만료·복구, CSRF·리비전·중복 초안 승인, CLI 권한 분리 및 Provider 응답을 확인한다. 같은 세션에서 네이티브 요청 ID가 후속 실행에 재사용돼도 이전 폼은 거부되고 새 응답과 재시도는 한 번만 전달된다. 실제 휴대전화·Windows Hello는 아래 대상 장치 검증에 포함한다. [OAuth 검증](https://github.com/neuwcodebox/strandock/pull/8) · [callback 검증](https://github.com/neuwcodebox/strandock/pull/9) · [브라우저 계약](https://github.com/neuwcodebox/strandock/pull/13)
+- **릴리스와 CI.** CI는 Windows/Linux 테스트·설치 검증, 3개 대상 교차 빌드, Claude 브리지, 컨테이너 readiness의 7개 작업을 실행한다. 아래 실행 기록은 모두 성공했다. 브라우저 가상 인증기 검증은 PR #13의 Linux 테스트 작업에 포함된다.
 
-## 보류한 범위
+| 기준 | 확인한 기록 |
+| --- | --- |
+| v0.1.5 운영 릴리스 | [CI](https://github.com/neuwcodebox/strandock/actions/runs/51722345450) · [서명 릴리스](https://github.com/neuwcodebox/strandock/actions/runs/51722350320) · [README 변경 후 main CI](https://github.com/neuwcodebox/strandock/actions/runs/51729239720) |
+| v0.1.6 운영 릴리스 | [검토 폼 PR CI](https://github.com/neuwcodebox/strandock/actions/runs/51775538563) · [main CI](https://github.com/neuwcodebox/strandock/actions/runs/51775861386) · [서명 릴리스](https://github.com/neuwcodebox/strandock/actions/runs/51776039044) |
+| PR #13 검토 기준 | [초기 CI](https://github.com/neuwcodebox/strandock/actions/runs/51782218697) · [검토 기준 커밋 CI](https://github.com/neuwcodebox/strandock/actions/runs/51783691135) |
 
-<!-- 관련 요구·단계와 보류 이유, 다시 진행할 조건을 기록한다. -->
+## 남은 대상 환경 검증
 
-### 기존 세션 등록
-- **관련 요구·단계:** F11, P8
-- **보류 이유:** 일반 기존 세션은 외부 프로젝트와 작업 경로를 공유하므로 한 Thread에 하나의 격리된 Workspace를 보장하기 어렵다.
-- **재개 조건:** Provider가 세션과 작업 경로의 안전한 이전을 공식적으로 지원하고 격리·동시 실행 계약을 지킬 수 있을 때 도입한다.
+<!-- 다음 세션에서 착수할 수 있도록 환경, 시나리오와 통과 기준을 남긴다. -->
+
+| 우선순위와 단계 | 확인할 시나리오와 완료 조건 |
+| --- | --- |
+| **높음 · P3, P6** | 입력 도구가 노출되는 인증된 Provider에서 질문 답변과 권한 승인을 해당 실행에만 적용한다. Windows Hello와 휴대전화에서 패스키 등록·로그인·원래 링크 복귀, 복구와 폐기를 확인한다. 배포 환경에서 이미 승인한 초안을 다시 제출해 새 실행이 생기지 않는지 확인한다. |
+| **높음 · P4, P6** | 서버 미가동 상태에서 워커를 기동하고, 실행 중 연결 단절과 서버·워커·Provider 재시작, 일시 장애 및 한도 회복을 재현한다. 파일·상태·결과의 보존, 중복 없이 가능한 복구, 불확실한 경우의 차단을 확인한다. 오프라인 대기·만료와 한 실행의 과부하가 다른 작업으로 번지지 않는 동작도 확인한다. |
+| **높음 · P4, P6** | 작업을 의뢰한 클라이언트를 종료한 뒤 완료·실패·질문 웹훅을 받는다. 수신기 장애 후 재전송과 커서 조회로 결과를 회수한다. 실제 MCP 클라이언트에서도 OAuth 만료·갱신·취소와 재연결을 확인한다. |
+| **중간 · P4, P6** | 장시간 동시 실행, persistent goal의 후속 턴, 하위 에이전트와 유한·상시 백그라운드 작업을 감독한다. 상시 서비스의 준비 결과, 뒤늦은 장애 통지 및 실행 중단의 소유권 경계를 확인한다. |
+| **중간 · P5, P6** | 실제 Windows 로그인·Linux 부팅 자동 시작, 설정 반영과 서비스 재시작, 작업 중 서명 갱신 drain·실패 롤백, 서버 및 워커 백업 복원을 확인한다. 대상 Linux amd64 운영 워커가 확보되면 등록·실행·업데이트를 확인한다. |
+| **중간 · P8** | 장기 저장 압박과 보존 만료에서 비활성 공간만 정리되고 활성·보호 작업, 미전달 결과와 산출물이 남는지 확인한다. 정리 뒤 재개에 파일 소실이 표시되는지 확인한다. |
+| **후속 · P7, P8** | Claude 실계정에서 모델·실행·재개·질문·권한·중단과 배경 상태를 확인한다. 추가 MCP 클라이언트는 실제 사용처에서 호환성을 확인한다. 기존 세션 등록은 공식 경로 이전과 격리가 성립할 때 재검토한다. |
