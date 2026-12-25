@@ -61,7 +61,7 @@ func TestCLIHelpIncludesCommandsAndExamples(t *testing.T) {
 	}{
 		{"", []string{"server", "worker", "admin", "thread", "release", "version"}},
 		{"worker", []string{"register", "doctor", "configure worker", "configure provider", "service install", "service restart", "service status", "service uninstall", "pin", "start", "run"}},
-		{"admin", []string{"code", "revoke", "hook", "deliveries", "approve"}},
+		{"admin", []string{"code", "mcp-code", "revoke", "hook", "deliveries", "approve"}},
 		{"thread", []string{"workers", "list", "start", "read", "resume", "steer", "interrupt", "answer", "request-file", "read-file"}},
 		{"release", []string{"keygen", "public-key", "manifest"}},
 	}
@@ -83,7 +83,7 @@ func TestCLIHelpIncludesCommandsAndExamples(t *testing.T) {
 		"server", "worker register", "worker doctor", "worker configure worker",
 		"worker configure provider", "worker service install", "worker service restart", "worker service status",
 		"worker service uninstall", "worker pin", "worker start", "worker run",
-		"admin code", "admin revoke", "admin hook", "admin deliveries", "admin approve",
+		"admin code", "admin mcp-code", "admin revoke", "admin hook", "admin deliveries", "admin approve",
 		"thread workers", "thread list", "thread start", "thread read", "thread resume",
 		"thread steer", "thread interrupt", "thread answer", "thread request-file", "thread read-file",
 		"release keygen", "release public-key", "release manifest", "version",

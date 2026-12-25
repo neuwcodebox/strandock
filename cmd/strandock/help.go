@@ -54,6 +54,7 @@ Usage: strandock admin <command> [options]
 
 Commands:
   code          Issue a 15-minute one-time worker registration code
+  mcp-code      Issue a 15-minute one-time OAuth MCP connection code
   revoke        Revoke a worker's credentials
   hook          Register or update a notification webhook
   deliveries    Inspect notification delivery status

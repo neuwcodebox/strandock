@@ -100,14 +100,14 @@ MCP 클라이언트에 다음을 설정합니다.
 
 - URL: `https://your-server.example/mcp`
 - 전송 방식: Streamable HTTP
-- 인증: Bearer 토큰
+- 인증: Bearer 토큰 또는 OAuth(PKCE). ChatGPT에서는 OAuth를 선택하고 `strandock admin mcp-code`로 발급한 15분 유효 연결 코드를 인증 화면에서 한 번 사용합니다. OAuth 토큰은 MCP에만 사용되며 관리자 권한은 부여하지 않습니다.
 
 직접 실행용 토큰으로는 즉시 작업을 위임할 수 있습니다. 초안 전용 토큰은 운영자가 확인할 검토 링크를 만들며, 승인된 작업만 실행합니다. 에이전트의 권한 요청과 질문은 검토 화면에서 내용을 확인하고 승인·거절 또는 답변할 수 있습니다. 복합 요청에는 검증된 JSON 입력을 사용합니다.
 
 ## 운영
 
 - **서버 업데이트:** `.env`의 `STRANDOCK_VERSION`을 변경한 뒤 `docker compose pull && docker compose up -d`를 실행합니다. Worker는 고정된 서명 공개키와 체크섬을 검증하고 안전한 시점에 호환 버전으로 자동 갱신합니다.
-- **Worker 설정:** 기본값은 동시 실행 32개, 작업 공간 20 GiB, 비활성 파일 보존 30일입니다. 등록 시 또는 `worker configure worker`로 변경하고 Worker를 재시작합니다. 실행 중인 작업과 보존 대상으로 지정한 파일은 정리하지 않습니다.
+- **Worker 설정:** 기본값은 동시 실행 32개, 작업 공간 20 GiB, 비활성 파일 보존 30일입니다. 등록 시 또는 `worker configure worker`로 변경하며 진행 중인 작업이 끝나면 자동 반영됩니다. 실행 중인 작업과 보존 대상으로 지정한 파일은 정리하지 않습니다.
 - **알림:** `STRANDOCK_WEBHOOK_SECRET`을 설정한 운영자 CLI에서 `strandock admin hook --id default --url https://receiver.example/hook`으로 알림 대상을 등록합니다. 수신자는 이벤트 ID와 HMAC 서명·시각을 검증합니다.
 - **백업:** 서버 중지 후 데이터 볼륨을 백업합니다. Worker는 설정, 로컬 DB, 작업 공간 및 Provider의 세션 데이터를 함께 보존합니다. 다른 머신으로의 자동 세션 이전은 지원하지 않습니다.
 - **스레드 재개:** 실행이 끝나도 남아 있는 백그라운드 서비스는 별도로 표시됩니다. 잔여 실행을 종료한 뒤 기존 스레드를 재개할 수 있습니다.

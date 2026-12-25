@@ -247,7 +247,7 @@ func renderClientResult(out io.Writer, op string, body []byte, o *clientOptions)
 		return nil
 	}
 	switch op {
-	case "admin code":
+	case "admin code", "admin mcp-code":
 		var v struct {
 			Code string `json:"code"`
 		}
@@ -257,7 +257,11 @@ func renderClientResult(out io.Writer, op string, body []byte, o *clientOptions)
 		if v.Code == "" {
 			return errors.New("server did not return a registration code")
 		}
-		fmt.Fprintf(&b, "One-time registration code (valid for 15 minutes):\n%s\n", oneLine(v.Code))
+		label := "registration"
+		if op == "admin mcp-code" {
+			label = "MCP connection"
+		}
+		fmt.Fprintf(&b, "One-time %s code (valid for 15 minutes):\n%s\n", label, oneLine(v.Code))
 	case "admin deliveries":
 		var deliveries []server.Delivery
 		if err := decode(&deliveries); err != nil {
