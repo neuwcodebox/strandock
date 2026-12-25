@@ -5,7 +5,7 @@
 ## 주요 기능
 
 - Windows·Linux Worker 등록 및 연결 상태 조회
-- 하나의 Worker에서 Codex와 Claude Code를 함께 사용하고, 작업마다 Provider·모델·추론 레벨 선택
+- Worker마다 여러 AI 에이전트(Codex, Claude Code)를 연결하고, 작업에 맞는 에이전트·모델·추론 레벨 선택
 - MCP·HTTP API·CLI로 작업 시작, 진행 상황 조회, 추가 요청, 중단 및 재개
 - 스레드마다 독립된 작업 공간과 파일 보존·정리
 - 연결이 끊겨도 자동으로 재접속하고 실행 결과·질문·승인 요청을 이벤트로 전달
@@ -56,20 +56,23 @@ $installer = New-TemporaryFile; try { Invoke-WebRequest -UseBasicParsing 'https:
 
 서버 주소, Worker 이름, 설명과 일회용 등록 코드를 입력하면 바이너리 다운로드 검증, 등록, 자동 시작 설정 및 진단이 이어집니다. Windows는 로그인 예약 작업, Linux는 systemd 사용자 서비스를 통해 실행됩니다. Linux에서 부팅 직후 실행하려면 해당 사용자의 linger를 활성화합니다.
 
-### Provider 구성
+### AI 에이전트 구성
 
-한 Worker에는 여러 Provider를 등록할 수 있습니다. 사용할 AI 에이전트는 Worker를 실행할 OS 사용자로 설치하고 로그인합니다.
+각 Worker에는 사용할 AI 에이전트를 설치하고, Worker를 실행하는 사용자 계정에서 로그인합니다. Codex와 Claude Code를 동일한 Worker에 함께 구성해도 됩니다.
 
-- **Codex:** 기본 등록된 Provider입니다. 프로젝트 자동 신뢰 방지 기능(`disableImplicitProjectTrust`)을 지원하는 Codex CLI가 필요합니다. 공식 스키마와 스레드 시작은 `0.181.0-alpha.18`에서 검증했습니다.
-- **Claude Code:** [Claude Code 브리지](providers/claude) 설치 후 Worker에 등록할 수 있습니다. 실제 Claude 계정으로 모델 호출하는 검증은 별도 환경에서 수행합니다.
+| AI 에이전트 | 설치 및 연결 |
+| --- | --- |
+| Codex | Codex CLI 설치 및 로그인. 기본 Provider로 등록되어 있습니다. |
+| Claude Code | [Claude Code 연결 방법](providers/claude)에 따라 필요한 런타임 설치 및 Provider 등록. |
+
+Codex CLI는 프로젝트 자동 신뢰 방지 기능(`disableImplicitProjectTrust`)을 지원해야 합니다. 현재 호환성 및 실제 계정 검증 범위는 [개발 계획 및 검증 현황](docs/PLAN.md)에서 확인할 수 있습니다.
 
 ```sh
-strandock worker configure provider --provider claude --binary /path/to/bridge.mjs
 strandock worker doctor
 strandock worker service status
 ```
 
-Provider 설정을 바꾼 뒤 Worker를 재시작하면 변경 사항이 적용됩니다. 서비스 대신 터미널에서 실행하려면 `strandock worker start`를 사용합니다.
+Provider 설정을 변경하면 Worker를 재시작해 적용합니다. 터미널에서 직접 실행하려면 `strandock worker start`를 사용합니다.
 
 ## 작업 위임
 
@@ -80,7 +83,7 @@ Provider 설정을 바꾼 뒤 Worker를 재시작하면 변경 사항이 적용�
 strandock thread workers
 
 # 원하는 Worker와 Provider에 새 작업 요청
-strandock thread start --worker WORKER_ID --provider codex --prompt "저장소의 테스트를 확인해 줘" --persistent
+strandock thread start --worker WORKER_ID --provider codex --prompt "저장소의 테스트를 확인해 줘"
 
 # 진행 상황 및 결과 조회
 strandock thread read --id THREAD_ID
@@ -89,7 +92,7 @@ strandock thread read --id THREAD_ID
 strandock thread resume --id THREAD_ID --prompt "오류의 원인을 수정해 줘"
 ```
 
-작업을 제출하면 스레드 ID와 실행 ID를 반환합니다. 작업에 사용할 Provider·모델·추론 레벨을 지정할 수 있고, 각각의 스레드가 독립적인 작업 공간을 사용합니다.
+작업을 제출하면 스레드 ID와 실행 ID를 반환합니다. 동일 Worker에 두 에이전트가 구성되어 있다면 `--provider codex` 또는 `--provider claude`로 선택합니다. 모델과 추론 레벨도 지정할 수 있으며 스레드마다 독립된 작업 공간을 사용합니다.
 
 각 명령의 `--help`로 옵션과 예시를 확인하고, 자동화에서 JSON 응답이 필요할 때는 `--json`을 사용합니다. 요청한 산출물은 `thread read-file --id ARTIFACT_ID --output result.txt`로 저장할 수 있습니다.
 
@@ -118,6 +121,8 @@ MCP 클라이언트에 다음을 설정합니다.
 - [개발 계획 및 검증 현황](docs/PLAN.md)
 
 ## 개발
+
+서버와 Worker는 Go로 구현합니다. Codex와 Claude Code의 공통 인터페이스 및 어댑터는 [`internal/provider`](internal/provider)에 있습니다. [`providers/claude`](providers/claude)는 Claude Agent SDK를 연결하는 Node.js 브리지입니다.
 
 개발용 CLI는 `go build -o strandock ./cmd/strandock`으로 빌드합니다. 소스에서 서버를 실행하려면 `docker compose -f compose.yaml -f compose.dev.yaml up -d --build`를 사용합니다.
 
