@@ -87,7 +87,7 @@ func (f *reviewFixture) login(path string) (*http.Cookie, string) {
 	if r.StatusCode != 200 || strings.Contains(body, reviewAdmin) || strings.Contains(body, `name="token"`) {
 		f.t.Fatalf("authenticated review did not render without the operator token: %d %s", r.StatusCode, body)
 	}
-	if !strings.Contains(r.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'") || r.Header.Get("Cache-Control") != "no-store" {
+	if !strings.Contains(r.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'") || r.Header.Get("Cache-Control") != "no-store" || r.Header.Get("Referrer-Policy") != "strict-origin" {
 		f.t.Fatal("review security headers missing")
 	}
 	return cs[0], body
@@ -130,6 +130,15 @@ func TestBrowserDraftReviewSessionAndExplicitExecution(t *testing.T) {
 	if r.StatusCode != 200 || strings.Contains(body, "Fix the test") || !strings.Contains(body, `name="token"`) {
 		t.Fatal("unauthenticated preview disclosed the draft or omitted login")
 	}
+	if r.Header.Get("Referrer-Policy") != "strict-origin" {
+		t.Fatal("review login must preserve the Origin header on browser form submissions without disclosing the review URL")
+	}
+	for _, origin := range []string{"null", "https://other.example"} {
+		r, _ = f.request("POST", path, url.Values{"action": {"review"}, "token": {reviewAdmin}}, nil, origin)
+		if r.StatusCode != http.StatusForbidden || len(r.Cookies()) != 0 {
+			t.Fatalf("review login accepted invalid origin %q: %d", origin, r.StatusCode)
+		}
+	}
 	r, _ = f.request("POST", path, url.Values{"action": {"execute"}, "token": {reviewAdmin}}, nil, "")
 	if r.StatusCode != 401 {
 		t.Fatal("token alone bypassed review")
@@ -149,7 +158,7 @@ func TestBrowserDraftReviewSessionAndExplicitExecution(t *testing.T) {
 	if r.StatusCode != 200 || strings.Contains(body, "Fix the test") {
 		t.Fatal("tampered session accepted")
 	}
-	for _, attempt := range []struct{ token, origin string }{{"", ""}, {"wrong-csrf", ""}, {csrf, "https://other.example"}} {
+	for _, attempt := range []struct{ token, origin string }{{"", ""}, {"wrong-csrf", ""}, {csrf, "null"}, {csrf, "https://other.example"}} {
 		r, _ = f.request("POST", path, url.Values{"action": {"execute"}, "csrf": {attempt.token}}, cookie, attempt.origin)
 		if r.StatusCode != 403 {
 			t.Fatalf("unverified submit returned %d", r.StatusCode)
@@ -177,7 +186,7 @@ func TestBrowserDraftReviewSessionAndExplicitExecution(t *testing.T) {
 	}
 	f.poll(w, "codex")
 	cookie, body = f.login(path)
-	r, body = f.request("POST", path, url.Values{"action": {"execute"}, "csrf": {hidden(t, body, "csrf")}}, cookie, "")
+	r, body = f.request("POST", path, url.Values{"action": {"execute"}, "csrf": {hidden(t, body, "csrf")}}, cookie, "https://strandock.example.com")
 	if r.StatusCode != 200 || !strings.Contains(body, "Execution submitted") || !strings.Contains(body, "execution was queued") {
 		t.Fatalf("draft execution: %d %s", r.StatusCode, body)
 	}
