@@ -1,37 +1,48 @@
 # Strandock
 
-여러 PC와 서버의 AI 에이전트에 작업을 위임하고 지속적인 Thread를 관리하는 자체 호스팅 분산 실행 플랫폼입니다.
+여러 PC와 서버에 설치된 AI 에이전트에 작업을 맡기고, 이후에도 같은 스레드에서 이어갈 수 있는 자체 호스팅 플랫폼입니다.
 
 ## 주요 기능
 
-- Windows·Linux Worker 등록, Provider·모델·추론 레벨 선택
-- MCP 및 HTTP API에서 Thread 시작·조회·재개·중단, 실행 중 질문과 사용자 승인
-- Thread별 독립 작업 공간, 비동기 병렬 실행과 내구성 있는 이벤트·Webhook
-- 간편한 설치 및 자동 시작, 서명된 Worker 릴리스의 호환 업데이트
-- Codex App Server 및 선택적 Claude Agent SDK 어댑터
+- Windows·Linux Worker 등록 및 연결 상태 조회
+- 하나의 Worker에서 Codex와 Claude Code를 함께 사용하고, 작업마다 Provider·모델·추론 레벨 선택
+- MCP·HTTP API·CLI로 작업 시작, 진행 상황 조회, 추가 요청, 중단 및 재개
+- 스레드마다 독립된 작업 공간과 파일 보존·정리
+- 연결이 끊겨도 자동으로 재접속하고 실행 결과·질문·승인 요청을 이벤트로 전달
+- Worker의 간편 설치, 자동 시작 및 서버 버전에 따른 자동 업데이트
 
 ## 서버 설치
 
-서버는 릴리스에 게시된 `ghcr.io/neuwcodebox/strandock` 이미지를 사용합니다. 소스 코드나 Go 개발 환경은 필요하지 않습니다. [릴리스](https://github.com/neuwcodebox/strandock/releases)에서 Compose와 환경 설정 예제를 내려받습니다.
+[릴리스](https://github.com/neuwcodebox/strandock/releases)에 게시된 Docker 이미지 `ghcr.io/neuwcodebox/strandock`을 사용합니다. 별도 소스 코드나 개발 환경은 필요하지 않습니다.
+
+> 최초 릴리스 발행 후 아래 설치 명령을 사용할 수 있습니다.
 
 ```sh
 curl -fsSLO https://github.com/neuwcodebox/strandock/releases/latest/download/compose.yaml
 curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/download/strandock.env.example -o .env
 ```
 
-`.env`에 릴리스 버전과 실제 HTTPS 서버 주소, 서로 다른 충분히 긴 무작위 운영자·직접 실행·초안 토큰을 설정합니다(각각 `openssl rand -hex 32`로 생성). 비어 있거나 알려진 예시 문자열이면 서버가 기동하지 않습니다. 외부 접속은 HTTPS 역방향 프록시를 사용합니다. 서버의 데이터는 Docker 볼륨에 보존합니다.
+`.env`에 외부 HTTPS 주소와 인증 토큰을 설정합니다. 각 토큰은 `openssl rand -hex 32` 등으로 서로 다른 값을 생성합니다.
+
+- `STRANDOCK_PUBLIC_URL`: Worker와 클라이언트가 접속할 서버 주소
+- `STRANDOCK_ADMIN_TOKEN`: Worker 등록 관리 및 사용자 승인
+- `STRANDOCK_CLIENT_TOKEN`: 작업 직접 실행 및 조회
+- `STRANDOCK_DRAFT_TOKEN`: 실행할 작업의 초안 작성 및 조회
+
+데이터는 Docker 볼륨에 저장되며 외부 접속에는 HTTPS 역방향 프록시가 필요합니다.
 
 ```sh
 docker compose up -d
-# Worker 등록 코드 발급(15분 유효)
+
+# Worker 일회용 등록 코드 발급 (15분 유효)
 docker compose exec strandock strandock admin code
 ```
 
 ## Worker 설치
 
-Worker를 실행할 OS 사용자로 Codex CLI를 설치하고 로그인합니다. 프로젝트 자동 신뢰 방지 기능(`disableImplicitProjectTrust`)이 있는 CLI가 필요하며 `0.181.0-alpha.18`에서 공식 스키마와 Thread 시작을 확인했습니다. [동일 버전의 릴리스](https://github.com/neuwcodebox/strandock/releases)에 게시된 설치 스크립트를 사용합니다. 아래 명령은 최신 릴리스용이며 특정 버전의 서버를 운영할 때는 `latest/download` 대신 `download/v<버전>` 경로를 사용합니다.
+작업을 수행할 PC 또는 서버에서 Strandock 서버와 동일한 [릴리스 버전](https://github.com/neuwcodebox/strandock/releases)의 설치 명령을 실행합니다. 아래는 최신 릴리스 기준이며 이전 버전을 설치하려면 `latest/download` 대신 `download/v<버전>`을 사용합니다.
 
-**Linux (amd64/arm64)**
+**Linux (amd64·arm64)**
 
 ```sh
 installer=$(curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/download/install.sh) && sh -c "$installer" --
@@ -43,41 +54,64 @@ installer=$(curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/
 $installer = New-TemporaryFile; try { Invoke-WebRequest -UseBasicParsing 'https://github.com/neuwcodebox/strandock/releases/latest/download/install.ps1' -OutFile $installer.FullName -ErrorAction Stop; & ([scriptblock]::Create((Get-Content -LiteralPath $installer.FullName -Raw -Encoding UTF8))) } finally { Remove-Item -LiteralPath $installer.FullName -Force }
 ```
 
-서버 주소, Worker 이름·설명, 일회용 등록 코드를 입력하면 다운로드 검증, 등록, 자동 시작 설정 및 진단이 이어집니다. 설치 스크립트는 신뢰하는 GitHub 릴리스에서 HTTPS로 내려받으며 해당 릴리스의 OS별 체크섬과 업데이트용 서명 공개키를 고정합니다. 기존 Worker는 설치 스크립트로 덮어쓰지 않고 자동 업데이트합니다.
+서버 주소, Worker 이름, 설명과 일회용 등록 코드를 입력하면 바이너리 다운로드 검증, 등록, 자동 시작 설정 및 진단이 이어집니다. Windows는 로그인 예약 작업, Linux는 systemd 사용자 서비스를 통해 실행됩니다. Linux에서 부팅 직후 실행하려면 해당 사용자의 linger를 활성화합니다.
+
+### Provider 구성
+
+한 Worker에는 여러 Provider를 등록할 수 있습니다. 사용할 AI 에이전트는 Worker를 실행할 OS 사용자로 설치하고 로그인합니다.
+
+- **Codex:** 기본 등록된 Provider입니다. 프로젝트 자동 신뢰 방지 기능(`disableImplicitProjectTrust`)을 지원하는 Codex CLI가 필요합니다. 공식 스키마와 스레드 시작은 `0.181.0-alpha.18`에서 검증했습니다.
+- **Claude Code:** [Claude Code 브리지](providers/claude) 설치 후 Worker에 등록할 수 있습니다. 실제 Claude 계정으로 모델 호출하는 검증은 별도 환경에서 수행합니다.
 
 ```sh
+strandock worker configure provider --provider claude --binary /path/to/bridge.mjs
 strandock worker doctor
 strandock worker service status
 ```
 
-Windows는 로그인 기준 예약 작업, Linux는 systemd 사용자 서비스를 설치합니다. Linux 부팅 직후 시작이 필요한 경우 운영자가 해당 사용자의 linger를 활성화합니다. 서비스 대신 터미널에서 실행하려면 `strandock worker start`를 사용합니다.
+Provider 설정을 바꾼 뒤 Worker를 재시작하면 변경 사항이 적용됩니다. 서비스 대신 터미널에서 실행하려면 `strandock worker start`를 사용합니다.
 
-## 사용 방법
+## 작업 위임
 
 직접 실행용 토큰을 `STRANDOCK_TOKEN`에, 서버 주소를 `STRANDOCK_SERVER` 환경 변수에 설정합니다.
 
 ```sh
+# Worker, 사용 가능한 Provider와 모델 조회
 strandock thread workers
+
+# 원하는 Worker와 Provider에 새 작업 요청
 strandock thread start --worker WORKER_ID --provider codex --prompt "저장소의 테스트를 확인해 줘" --persistent
+
+# 진행 상황 및 결과 조회
 strandock thread read --id THREAD_ID
+
+# 이전 스레드에서 이어서 작업
 strandock thread resume --id THREAD_ID --prompt "오류의 원인을 수정해 줘"
 ```
 
-각 명령의 `--help`에서 옵션과 예시를 확인합니다. 스크립트에서 HTTP 응답이 필요한 경우 `--json`을 사용하고 요청한 파일은 `thread read-file --id ARTIFACT_ID --output result.txt`로 저장할 수 있습니다.
+작업을 제출하면 스레드 ID와 실행 ID를 반환합니다. 작업에 사용할 Provider·모델·추론 레벨을 지정할 수 있고, 각각의 스레드가 독립적인 작업 공간을 사용합니다.
 
-MCP를 사용하는 클라이언트에는 서버의 `/mcp` Streamable HTTP 주소 및 Bearer 인증 토큰을 설정합니다. 초안 전용 토큰은 실행 요청을 검토용으로 등록하고, 운영자가 검토 링크에서 토큰을 입력하고 요청 내용을 확인한 뒤 승인·실행합니다. Provider의 권한 승인과 질문은 Thread 상태의 검토 링크에서 명령·요청 범위를 확인하고 버튼이나 입력 폼으로 응답합니다. 복합 응답은 검증된 JSON 입력을 사용합니다. 작업 파일의 산출물 조회는 직접 실행 또는 운영자 권한에 한정됩니다.
+각 명령의 `--help`로 옵션과 예시를 확인하고, 자동화에서 JSON 응답이 필요할 때는 `--json`을 사용합니다. 요청한 산출물은 `thread read-file --id ARTIFACT_ID --output result.txt`로 저장할 수 있습니다.
 
-Claude는 선택적 로컬 Provider입니다. [Claude 브리지](providers/claude)의 패키지 설치 후 해당 파일 경로를 Worker 설정에 등록할 수 있습니다. 실제 Claude Code 인증 및 SDK 버전별 기능 검증은 별도 환경에서 필요합니다.
+### MCP 연결
+
+MCP 클라이언트에 다음을 설정합니다.
+
+- URL: `https://your-server.example/mcp`
+- 전송 방식: Streamable HTTP
+- 인증: Bearer 토큰
+
+직접 실행용 토큰으로는 즉시 작업을 위임할 수 있습니다. 초안 전용 토큰은 운영자가 확인할 검토 링크를 만들며, 승인된 작업만 실행합니다. 에이전트의 권한 요청과 질문은 검토 화면에서 내용을 확인하고 승인·거절 또는 답변할 수 있습니다. 복합 요청에는 검증된 JSON 입력을 사용합니다.
 
 ## 운영
 
-- 서버를 갱신할 때 `.env`의 `STRANDOCK_VERSION`을 새 릴리스 버전으로 변경하고 `docker compose pull && docker compose up -d`로 배포합니다. Worker는 안전한 시점에 서버가 제공하는 서명된 호환 릴리스로 자동 갱신합니다.
-- 기본 Worker 실행 슬롯은 32, 작업 공간 한도는 20 GiB, 비활성 파일 보존은 30일입니다. 등록 또는 `worker configure worker`로 설정하고 Worker를 재시작하여 적용합니다. 실행 중인 작업이나 고정된 파일은 정리하지 않습니다.
-- 운영자 토큰으로 `admin hook --id default --url https://receiver.example/hook`을 호출해 기본 통지 대상을 설정할 수 있습니다. 서명 키는 `STRANDOCK_WEBHOOK_SECRET` 환경 변수로 전달합니다. 수신자는 이벤트 ID와 HMAC 서명/시각을 확인합니다.
-- 서버 백업은 서버 중지 후 Docker 데이터 볼륨 전체를 백업합니다. Worker도 중지 후 설정·로컬 DB·작업 공간과 원래 Provider의 세션 데이터는 함께 보존합니다. 다른 머신으로의 세션 자동 이전은 지원하지 않습니다.
-- 계속 실행되는 서비스가 남아 있는 Thread는 작업 완료와 배경 실행 상태가 별개이며, 남은 실행을 명시적으로 종료한 뒤 재개합니다.
+- **서버 업데이트:** `.env`의 `STRANDOCK_VERSION`을 변경한 뒤 `docker compose pull && docker compose up -d`를 실행합니다. Worker는 고정된 서명 공개키와 체크섬을 검증하고 안전한 시점에 호환 버전으로 자동 갱신합니다.
+- **Worker 설정:** 기본값은 동시 실행 32개, 작업 공간 20 GiB, 비활성 파일 보존 30일입니다. 등록 시 또는 `worker configure worker`로 변경하고 Worker를 재시작합니다. 실행 중인 작업과 보존 대상으로 지정한 파일은 정리하지 않습니다.
+- **알림:** `STRANDOCK_WEBHOOK_SECRET`을 설정한 운영자 CLI에서 `strandock admin hook --id default --url https://receiver.example/hook`으로 알림 대상을 등록합니다. 수신자는 이벤트 ID와 HMAC 서명·시각을 검증합니다.
+- **백업:** 서버 중지 후 데이터 볼륨을 백업합니다. Worker는 설정, 로컬 DB, 작업 공간 및 Provider의 세션 데이터를 함께 보존합니다. 다른 머신으로의 자동 세션 이전은 지원하지 않습니다.
+- **스레드 재개:** 실행이 끝나도 남아 있는 백그라운드 서비스는 별도로 표시됩니다. 잔여 실행을 종료한 뒤 기존 스레드를 재개할 수 있습니다.
 
-## 검증 및 문서
+## 문서
 
 - [요구사항](docs/SPEC.md)
 - [기술 설계](docs/TECH.md)
@@ -85,4 +119,6 @@ Claude는 선택적 로컬 Provider입니다. [Claude 브리지](providers/claud
 
 ## 개발
 
-개발용 CLI는 `go build -o strandock ./cmd/strandock`으로 생성합니다. 소스에서 실행하는 변경 검증에는 `docker compose -f compose.yaml -f compose.dev.yaml up -d --build`를 사용합니다. 공식 배포 이미지는 [릴리스 워크플로](.github/workflows/release.yml)가 서명 키로 Worker 아티팩트 및 설치 파일을 생성하고 함께 게시합니다. 처음 릴리스를 게시하기 전에는 `STRANDOCK_SIGNING_KEY`를 유지보수용 비밀로 구성하고, GHCR 패키지는 첫 게시 후 [공개 다운로드가 가능하도록 설정](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)합니다. 실제 릴리스가 없는 개발 버전은 공개 이미지·설치 파일을 사용할 수 없습니다.
+개발용 CLI는 `go build -o strandock ./cmd/strandock`으로 빌드합니다. 소스에서 서버를 실행하려면 `docker compose -f compose.yaml -f compose.dev.yaml up -d --build`를 사용합니다.
+
+[릴리스 워크플로](.github/workflows/release.yml)는 서버 이미지와 서명된 Worker 바이너리, 설치 스크립트 및 Compose 예제를 게시합니다. 유지보수자는 최초 릴리스 전 `STRANDOCK_SIGNING_KEY`를 비밀로 구성하고 GHCR 패키지는 최초 게시 후 [공개 다운로드가 가능하도록 설정](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)합니다.
