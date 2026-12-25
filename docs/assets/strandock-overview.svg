@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 536" width="1200" height="536" role="img" aria-labelledby="title description">
+  <title id="title">Strandock connects your AI to your own computers</title>
+  <desc id="description">An AI client sends work through Strandock to a Windows workstation, mini PC, or Linux server. Each worker runs its own AI agent and sends results back.</desc>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#14263a"/>
+      <stop offset="0.52" stop-color="#101a2b"/>
+      <stop offset="1" stop-color="#0c1521"/>
+    </linearGradient>
+    <linearGradient id="dock" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#1f4056"/>
+      <stop offset="1" stop-color="#172c40"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M1 1l5 3-5 3" fill="none" stroke="#70dfcd" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M28 0H0V28" fill="none" stroke="#9ab9d5" stroke-opacity=".07"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="536" rx="24" fill="url(#sky)"/>
+  <rect x="1" y="1" width="1198" height="534" rx="23" fill="none" stroke="#35495e"/>
+  <path d="M0 157H1200V512Q1200 536 1176 536H24Q0 536 0 512Z" fill="url(#grid)"/>
+
+  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+    <text x="48" y="53" font-size="16" font-weight="700" letter-spacing="2.5" fill="#75dfce">STRANDOCK</text>
+    <text x="48" y="100" font-size="41" font-weight="700" fill="#f2f7ff">Your AI. Your machines.</text>
+    <text x="48" y="132" font-size="20" fill="#b4c4d8">Delegate work anywhere. Pick up the same thread later.</text>
+
+    <!-- Solid arrows show dispatch; dashed arrows show results flowing back. -->
+    <g fill="none" stroke="#70dfcd" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M294 270H425" marker-end="url(#arrow)"/>
+      <path d="M425 314H294" stroke-dasharray="5 7" marker-end="url(#arrow)"/>
+      <path d="M732 270H792V212H841" marker-end="url(#arrow)"/>
+      <path d="M792 270V300H841" marker-end="url(#arrow)"/>
+      <path d="M792 300V388H841" marker-end="url(#arrow)"/>
+      <path d="M841 234H813V322H732" stroke-dasharray="5 7" marker-end="url(#arrow)"/>
+      <path d="M841 322H813M841 410H813V322" stroke-dasharray="5 7"/>
+    </g>
+    <text x="360" y="255" text-anchor="middle" font-size="15" fill="#b6dcd8">Request</text>
+    <text x="360" y="337" text-anchor="middle" font-size="15" fill="#b6dcd8">Result</text>
+    <text x="792" y="169" text-anchor="middle" font-size="14" font-weight="600" fill="#9db6ca">Workers</text>
+
+    <!-- The client is any AI or automation with one connection to the server. -->
+    <g>
+      <rect x="48" y="194" width="246" height="196" rx="20" fill="#192a3e" stroke="#4a637d" stroke-width="1.5"/>
+      <rect x="69" y="215" width="48" height="48" rx="13" fill="#2a4760"/>
+      <path d="M81 228h24a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H94l-8 6v-6h-5a4 4 0 0 1-4-4v-10a4 4 0 0 1 4-4z" fill="none" stroke="#b9d5f4" stroke-width="2.1" stroke-linejoin="round"/>
+      <circle cx="87" cy="237" r="1.9" fill="#b9d5f4"/>
+      <circle cx="94" cy="237" r="1.9" fill="#b9d5f4"/>
+      <circle cx="101" cy="237" r="1.9" fill="#b9d5f4"/>
+      <text x="69" y="298" font-size="27" font-weight="700" fill="#f2f7ff">Your AI</text>
+      <text x="69" y="324" font-size="17" fill="#b4c4d8">ChatGPT or any AI</text>
+      <rect x="69" y="344" width="204" height="27" rx="8" fill="#253c51"/>
+      <text x="171" y="363" text-anchor="middle" font-size="15" font-weight="600" fill="#d9e8fa">MCP · HTTP API · CLI</text>
+    </g>
+
+    <!-- Central routing and thread registry, not a model runtime. -->
+    <g>
+      <rect x="428" y="194" width="304" height="196" rx="20" fill="url(#dock)" stroke="#70dfcd" stroke-width="2"/>
+      <g transform="translate(451 215)">
+        <rect width="48" height="48" rx="13" fill="#2f636b"/>
+        <path d="M12 16h24M12 24h24M12 32h24" stroke="#c4f9ee" stroke-width="2.5" stroke-linecap="round"/>
+        <circle cx="18" cy="16" r="3.5" fill="#70dfcd"/>
+        <circle cx="30" cy="24" r="3.5" fill="#70dfcd"/>
+        <circle cx="23" cy="32" r="3.5" fill="#70dfcd"/>
+      </g>
+      <text x="451" y="298" font-size="27" font-weight="700" fill="#f2f7ff">Strandock</text>
+      <text x="451" y="324" font-size="17" fill="#b9d9dd">Self-hosted server</text>
+      <rect x="451" y="344" width="258" height="27" rx="8" fill="#23505b"/>
+      <text x="580" y="363" text-anchor="middle" font-size="15" font-weight="600" fill="#baf3e9">Worker discovery · Threads</text>
+    </g>
+
+    <!-- Worker examples are platform labels, not deployment-specific hosts. -->
+    <g>
+      <rect x="844" y="180" width="308" height="72" rx="14" fill="#192a3e" stroke="#435f77"/>
+      <rect x="860" y="196" width="40" height="40" rx="10" fill="#27455b"/>
+      <rect x="868" y="204" width="24" height="17" rx="2" fill="none" stroke="#a8cae4" stroke-width="2"/>
+      <path d="M880 221v6m-8 0h16" stroke="#a8cae4" stroke-width="2" stroke-linecap="round"/>
+      <text x="915" y="207" font-size="19" font-weight="700" fill="#f2f7ff">Windows PC</text>
+      <text x="915" y="231" font-size="15" fill="#b4c4d8">Codex · Claude Code</text>
+      <circle cx="1131" cy="196" r="5" fill="#70dfcd"/>
+    </g>
+    <g>
+      <rect x="844" y="268" width="308" height="72" rx="14" fill="#192a3e" stroke="#435f77"/>
+      <rect x="860" y="284" width="40" height="40" rx="10" fill="#27455b"/>
+      <rect x="868" y="294" width="24" height="20" rx="4" fill="none" stroke="#a8cae4" stroke-width="2"/>
+      <path d="M873 308h9m5 0h1" stroke="#a8cae4" stroke-width="2" stroke-linecap="round"/>
+      <text x="915" y="295" font-size="19" font-weight="700" fill="#f2f7ff">Always-on mini PC</text>
+      <text x="915" y="319" font-size="15" fill="#b4c4d8">Codex</text>
+      <circle cx="1131" cy="284" r="5" fill="#70dfcd"/>
+    </g>
+    <g>
+      <rect x="844" y="356" width="308" height="72" rx="14" fill="#192a3e" stroke="#435f77"/>
+      <rect x="860" y="372" width="40" height="40" rx="10" fill="#27455b"/>
+      <g fill="none" stroke="#a8cae4" stroke-width="2">
+        <rect x="868" y="380" width="24" height="10" rx="2"/>
+        <rect x="868" y="394" width="24" height="10" rx="2"/>
+        <path d="M872 385h2m-2 14h2" stroke-linecap="round"/>
+      </g>
+      <text x="915" y="383" font-size="19" font-weight="700" fill="#f2f7ff">Linux server</text>
+      <text x="915" y="407" font-size="15" fill="#b4c4d8">Codex · Claude Code</text>
+      <circle cx="1131" cy="372" r="5" fill="#70dfcd"/>
+    </g>
+
+    <path d="M48 458H1152" stroke="#344b61"/>
+    <g font-size="16" font-weight="550" fill="#c0d2e5">
+      <circle cx="58" cy="489" r="5" fill="#70dfcd"/>
+      <text x="74" y="495">Native agent sessions</text>
+      <circle cx="442" cy="489" r="5" fill="#70dfcd"/>
+      <text x="458" y="495">Per-thread workspaces</text>
+      <circle cx="852" cy="489" r="5" fill="#70dfcd"/>
+      <text x="868" y="495">Resumable work</text>
+    </g>
+  </g>
+</svg>
