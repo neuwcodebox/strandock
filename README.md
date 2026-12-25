@@ -2,7 +2,7 @@
 
 [English](README.md) · [한국어](README.ko.md) · [Releases](https://github.com/neuwcodebox/strandock/releases)
 
-![One AI client connects to Strandock and delegates work to a Windows workstation, a mini PC, or a Linux server.](docs/assets/strandock-overview.svg)
+![One AI client connects to Strandock and delegates work to a Windows workstation, a build runner, or a Linux server.](docs/assets/strandock-overview.svg)
 
 **Give your AI access to the machines you already own.**
 
@@ -12,9 +12,9 @@ It works with MCP clients such as ChatGPT, as well as HTTP APIs and the command 
 
 ## What can you do with it?
 
-- Ask ChatGPT to inspect your Linux server's Kubernetes services and report what's running.
+- Ask ChatGPT to check a service on a Linux server and summarize its health.
 - Send a build or GPU-dependent task to your Windows workstation while you're away.
-- Have an always-on mini PC carry out a background task, then continue the conversation later.
+- Delegate a long-running data-processing job to a separate machine, then continue the conversation later.
 
 You don't have to open a remote terminal or keep the client connected while the agent is working.
 
@@ -118,7 +118,7 @@ For ChatGPT, choose OAuth and generate a short-lived connection code with `stran
 
 After connecting, try asking your AI:
 
-> List my workers. Use the Linux server to check which Kubernetes services are running.
+> List my workers. Use the Linux server to check whether a service is healthy.
 
 No separate chat UI is required.
 
