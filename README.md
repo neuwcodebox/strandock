@@ -63,7 +63,7 @@ $installer = New-TemporaryFile; try { Invoke-WebRequest -UseBasicParsing 'https:
 | Codex | Codex CLI 설치 및 로그인. 기본 Provider로 등록되어 있습니다. |
 | Claude Code | [Claude Code 연결 방법](providers/claude)에 따라 필요한 런타임 설치 및 Provider 등록. |
 
-Codex CLI는 프로젝트 자동 신뢰 방지 기능(`disableImplicitProjectTrust`)을 지원해야 합니다. 현재 호환성 및 실제 계정 검증 범위는 [개발 계획 및 검증 현황](docs/PLAN.md)에서 확인할 수 있습니다.
+Codex는 App Server를 지원하는 CLI를 사용합니다. 현재 호환성 및 실제 계정 검증 범위는 [개발 계획 및 검증 현황](docs/PLAN.md)에서 확인할 수 있습니다.
 
 ```sh
 strandock worker doctor

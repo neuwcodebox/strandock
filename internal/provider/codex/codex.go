@@ -31,9 +31,6 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 	s, err := e.Open(ctx)
 	if err != nil {
 		p.Reason = "app server initialization failed"
-		if errors.Is(err, errTrustGuard) {
-			p.Reason = errTrustGuard.Error()
-		}
 		return p
 	}
 	defer s.Close()
@@ -96,9 +93,6 @@ func (e Engine) Probe(ctx context.Context) protocol.Provider {
 func (e Engine) Open(ctx context.Context) (provider.Session, error) {
 	binary, err := exec.LookPath(e.Binary)
 	if err != nil {
-		return nil, err
-	}
-	if err = verifyTrustGuard(ctx, binary); err != nil {
 		return nil, err
 	}
 	r, err := openRPC(ctx, binary)
@@ -287,9 +281,9 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		cancel()
 		return err
 	}
-	// Even previously trusted parent paths cannot authorize workspace-local
-	// configuration. Apply explicit untrusted scope to both start and resume.
-	overrides := map[string]any{"projects": map[string]any{workspace: map[string]string{"trust_level": "untrusted"}}}
+	// Use the native Codex project trust and permission settings. The worker
+	// allocates and verifies the dedicated thread workspace.
+	overrides := map[string]any{}
 	params := map[string]any{"cwd": workspace, "config": overrides}
 	if r.Thread.Model != "" {
 		params["model"] = r.Thread.Model
@@ -304,8 +298,6 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		method = "thread/resume"
 		params["threadId"] = r.Thread.NativeID
 		params["excludeTurns"] = true
-	} else {
-		params["disableImplicitProjectTrust"] = true
 	}
 	err = s.rpc.call(setup, method, params, &th)
 	cancel()

@@ -23,23 +23,8 @@ func init() {
 		return
 	}
 	if len(os.Args) > 2 && os.Args[2] == "generate-json-schema" {
-		var dir string
-		for i, arg := range os.Args {
-			if arg == "--out" && i+1 < len(os.Args) {
-				dir = os.Args[i+1]
-			}
-		}
-		if dir == "" {
-			os.Exit(1)
-		}
-		_ = os.MkdirAll(filepath.Join(dir, "v2"), 0700)
-		params := `{"properties":{"disableImplicitProjectTrust":{"type":"boolean"}}}`
-		if os.Getenv("STRANDOCK_FAKE_NO_TRUST_GUARD") == "1" {
-			params = `{"properties":{}}`
-		}
-		_ = os.WriteFile(filepath.Join(dir, "v2", "ThreadStartParams.json"), []byte(params), 0600)
-		_ = os.WriteFile(filepath.Join(dir, "ClientRequest.json"), []byte(`{"definitions":{"ThreadStartParams":`+params+`},"oneOf":[{"properties":{"method":{"enum":["thread/start"]},"params":{"$ref":"#/definitions/ThreadStartParams"}}}]}`), 0600)
-		os.Exit(0)
+		// Older stable App Servers need no experimental schema discovery.
+		os.Exit(1)
 	}
 	enc := json.NewEncoder(os.Stdout)
 	scan := bufio.NewScanner(os.Stdin)
@@ -79,16 +64,13 @@ func init() {
 			reply(m.ID, map[string]any{"account": map[string]string{"type": "chatgpt"}})
 		case "thread/start", "thread/resume":
 			var params struct {
-				Model                       string         `json:"model"`
-				CWD                         string         `json:"cwd"`
-				DisableImplicitProjectTrust bool           `json:"disableImplicitProjectTrust"`
-				Config                      map[string]any `json:"config"`
+				Model  string         `json:"model"`
+				CWD    string         `json:"cwd"`
+				Config map[string]any `json:"config"`
 			}
 			_ = json.Unmarshal(m.Params, &params)
-			projects, _ := params.Config["projects"].(map[string]any)
-			project, _ := projects[params.CWD].(map[string]any)
-			if project["trust_level"] != "untrusted" || (m.Method == "thread/start") != params.DisableImplicitProjectTrust {
-				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "unsafe workspace trust"}})
+			if _, overridden := params.Config["projects"]; overridden || params.CWD == "" {
+				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "workspace or native trust settings changed"}})
 				continue
 			}
 			if params.Model != "example" || params.Config["model_reasoning_effort"] != "medium" {
@@ -771,20 +753,17 @@ func TestExecutionInterruptStopsDescendantBackground(t *testing.T) {
 	}
 }
 
-func TestTrustGuardRequiredBeforeOpeningNativeProcess(t *testing.T) {
+func TestProbeWithoutExperimentalTrustSchema(t *testing.T) {
 	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
-	t.Setenv("STRANDOCK_FAKE_NO_TRUST_GUARD", "1")
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := (Engine{Binary: exe}).Open(context.Background())
-	if s != nil {
-		s.Close()
-		t.Fatal("unsupported App Server was opened")
-	}
-	if !errors.Is(err, errTrustGuard) {
-		t.Fatalf("unexpected error: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p := (Engine{Binary: exe}).Probe(ctx)
+	if !p.Ready || len(p.Models) == 0 {
+		t.Fatalf("stable App Server not ready: %+v", p)
 	}
 }
 
