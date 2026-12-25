@@ -26,12 +26,6 @@ try {
  if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne $sha256) { throw 'Checksum mismatch' }
  # File.Move without overwrite protects a concurrent installation.
  [System.IO.File]::Move($tmp, $dest)
- $params = @('worker','register','--service','--release-key',$releaseKey)
- if ($Server) { $params += @('--server',$Server) }
- if ($Name) { $params += @('--name',$Name) }
- if ($Description) { $params += @('--description',$Description) }
- & $dest @params
- if ($LASTEXITCODE -ne 0) { throw 'Registration or service setup failed. The installed executable can be used to continue setup.' }
  try {
   $userPath = [Environment]::GetEnvironmentVariable('Path','User')
   if (($userPath -split ';') -notcontains $dir) {
@@ -40,6 +34,12 @@ try {
   }
  } catch { Write-Warning "To use strandock directly in new terminals, add $dir to your user PATH." }
  if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
+ $params = @('worker','register','--service','--release-key',$releaseKey)
+ if ($Server) { $params += @('--server',$Server) }
+ if ($Name) { $params += @('--name',$Name) }
+ if ($Description) { $params += @('--description',$Description) }
+ & $dest @params
+ if ($LASTEXITCODE -ne 0) { throw 'Registration or autostart failed; see the error above. Use strandock worker service install if registration succeeded.' }
  & $dest worker doctor
  if ($LASTEXITCODE -ne 0) { Write-Warning 'Worker installed; diagnostics reported an error.' }
  Write-Host "Installed $dest"

@@ -29,7 +29,7 @@ flowchart TD
 
 ### Provider
 - **책임·소유 상태:** 각 로컬 AI 런타임의 세션 및 실행, 메시지와 도구 정책. 같은 Worker에 복수 Provider를 등록할 수 있고 Worker별 지원 기능을 보고한다.
-- **구현 방식:** 공식 인터페이스 기반 어댑터. 첫 구현은 Codex App Server JSON-RPC/stdin·stdout, 선택 Claude Code는 공식 로컬 TypeScript Agent SDK 브리지로 연동. Provider의 세션 저장·엔진·샌드박스·모델 탐색·권한·지속 실행·이벤트·재접속 기능을 재사용한다. 공통 기능을 억지로 동일하게 만들지 않는다. 작업 폴더는 신뢰하지 않는다. Codex는 공식 App Server의 `disableImplicitProjectTrust`를 시작에 적용하고 시작/재개 시 폴더를 명시적으로 untrusted로 지정한다. 로컬 실행 파일의 공식 실험 스키마로 기능을 검증하고 지원하지 않는 버전은 준비 불가로 보고한다. Claude는 공식 SDK의 설정 소스 격리와 strict MCP를 적용해 폴더 내 설정·훅·MCP 서버가 사용자 승인 없이 실행되지 않도록 한다.
+- **구현 방식:** 공식 인터페이스 기반 어댑터. 첫 구현은 Codex App Server JSON-RPC/stdin·stdout, 선택 Claude Code는 공식 로컬 TypeScript Agent SDK 브리지로 연동. Provider의 세션 저장·엔진·샌드박스·모델 탐색·권한·지속 실행·이벤트·재접속 기능을 재사용한다. 공통 기능을 억지로 동일하게 만들지 않는다. Codex는 Worker가 생성·검증한 전용 작업 폴더에서 시작/재개하며, 프로젝트 신뢰·권한·샌드박스는 Codex의 기본 동작과 사용자 설정을 따른다. 안정 버전 App Server의 공개 인터페이스를 사용한다. Claude는 공식 SDK의 설정 소스 격리와 strict MCP를 적용해 폴더 내 설정·훅·MCP 서버가 사용자 승인 없이 실행되지 않도록 한다.
 - **관련 요구:** F1, F3~F6, F10, F11, N1, N3, N5
 
 ## 주요 경계와 계약

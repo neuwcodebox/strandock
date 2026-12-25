@@ -51,16 +51,7 @@ func Install(ctx context.Context, exe, home string) error {
 		}
 		return run(ctx, "systemctl", "--user", "enable", "--now", Name+".service")
 	case "windows":
-		// Scheduled login task runs using the invoking user, retaining their provider login.
-		if strings.ContainsAny(exe+home, "\"") {
-			return errors.New("invalid Windows service path")
-		}
-		cmd := "\"" + exe + "\" worker start --home \"" + home + "\""
-		if e := run(ctx, "schtasks", "/Create", "/TN", Name, "/TR", cmd, "/SC", "ONLOGON", "/RL", "LIMITED", "/F"); e != nil {
-			return e
-		}
-		// Disable the default task execution time limit and start it immediately.
-		if e := run(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Set-ScheduledTask -TaskName 'strandock-worker' -Settings $s | Out-Null"); e != nil {
+		if e := registerWindowsTask(ctx, Name, exe, home); e != nil {
 			return e
 		}
 		return run(ctx, "schtasks", "/Run", "/TN", Name)
@@ -68,6 +59,27 @@ func Install(ctx context.Context, exe, home string) error {
 		return errors.New("automatic service installation unsupported on this OS")
 	}
 }
+
+// A user-specific interactive logon trigger does not require administrator
+// privileges and retains the invoking user's provider login.
+func registerWindowsTask(ctx context.Context, name, exe, home string) error {
+	if strings.ContainsAny(exe+home, "\"") {
+		return errors.New("invalid Windows service path")
+	}
+	const script = `$ErrorActionPreference = 'Stop'
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$action = New-ScheduledTaskAction -Execute $env:STRANDOCK_SERVICE_EXE -Argument ('worker start --home "' + $env:STRANDOCK_SERVICE_HOME + '"')
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $env:STRANDOCK_SERVICE_NAME -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Strandock Worker' -Force | Out-Null`
+	c := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	c.Env = append(os.Environ(), "STRANDOCK_SERVICE_NAME="+name, "STRANDOCK_SERVICE_EXE="+exe, "STRANDOCK_SERVICE_HOME="+home)
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+	return c.Run()
+}
+
 func Status(ctx context.Context) error {
 	if runtime.GOOS == "windows" {
 		return run(ctx, "schtasks", "/Query", "/TN", Name, "/V", "/FO", "LIST")

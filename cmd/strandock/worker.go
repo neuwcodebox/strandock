@@ -203,7 +203,9 @@ func workerCmd(ctx context.Context, args []string) error {
 			if e != nil {
 				return e
 			}
-			return service.Install(ctx, exe, o.home)
+			if e = service.Install(ctx, exe, o.home); e != nil {
+				return fmt.Errorf("worker registered, but login autostart setup failed: %w", e)
+			}
 		}
 		return nil
 	case "configure":
