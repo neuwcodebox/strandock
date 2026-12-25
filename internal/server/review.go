@@ -1,15 +1,12 @@
 package server
 
 import (
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"html/template"
 	"net/http"
-	"net/url"
 	"strconv"
-	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -17,64 +14,8 @@ import (
 	"github.com/neuwcodebox/strandock/internal/protocol"
 )
 
-// The browser review credential is separate from the API bearer token. It is
-// short-lived, bound to a single review URL and accepted only by the review
-// handlers. The original operator token never appears in a cookie or a form
-// rendered by the server.
-const (
-	reviewTTL        = 10 * time.Minute
-	reviewCookieName = "strandock_review"
-)
-
-func (h *HTTP) reviewMAC(purpose, path, value string) string {
-	mac := hmac.New(sha256.New, []byte(h.cfg.AdminToken))
-	_, _ = mac.Write([]byte("strandock:review:" + purpose + "\n" + path + "\n" + value))
-	return hex.EncodeToString(mac.Sum(nil))
-}
-
 func (h *HTTP) reviewPublicPath(r *http.Request) string {
-	u, _ := url.Parse(h.cfg.PublicURL)
-	return strings.TrimSuffix(u.EscapedPath(), "/") + r.URL.EscapedPath()
-}
-
-func (h *HTTP) reviewCookie(w http.ResponseWriter, r *http.Request, value string, expires time.Time, maxAge int) {
-	u, _ := url.Parse(h.cfg.PublicURL)
-	http.SetCookie(w, &http.Cookie{
-		Name: reviewCookieName, Value: value, Path: h.reviewPublicPath(r),
-		Expires: expires, MaxAge: maxAge, HttpOnly: true,
-		Secure: u.Scheme == "https", SameSite: http.SameSiteStrictMode,
-	})
-}
-
-func (h *HTTP) issueReview(w http.ResponseWriter, r *http.Request) string {
-	expires := h.core.now().Add(reviewTTL)
-	path := r.URL.EscapedPath()
-	payload := strconv.FormatInt(expires.Unix(), 10) + "." + protocol.ID()
-	value := payload + "." + h.reviewMAC("session", path, payload)
-	h.reviewCookie(w, r, value, expires, int(reviewTTL/time.Second))
-	return h.reviewMAC("csrf", path, value)
-}
-
-func (h *HTTP) reviewCSRF(r *http.Request) string {
-	cookie, err := r.Cookie(reviewCookieName)
-	if err != nil || len(cookie.Value) > 160 {
-		return ""
-	}
-	parts := strings.Split(cookie.Value, ".")
-	if len(parts) != 3 {
-		return ""
-	}
-	expires, err := strconv.ParseInt(parts[0], 10, 64)
-	path := r.URL.EscapedPath()
-	if err != nil || !h.core.now().Before(time.Unix(expires, 0)) ||
-		!same(parts[2], h.reviewMAC("session", path, parts[0]+"."+parts[1])) {
-		return ""
-	}
-	return h.reviewMAC("csrf", path, cookie.Value)
-}
-
-func (h *HTTP) finishReview(w http.ResponseWriter, r *http.Request) {
-	h.reviewCookie(w, r, "", time.Unix(1, 0).UTC(), -1)
+	return h.operator.prefix + r.URL.EscapedPath()
 }
 
 type reviewField struct {
@@ -97,6 +38,9 @@ type reviewPage struct {
 	Choices                                              []reviewChoice
 	Questions                                            []reviewQuestion
 	Login, Draft, RequestAction, JSONFallback, Success   bool
+	Operator, SignedIn                                   bool
+	Revision, PasskeyURL, ScriptURL                      string
+	Passkeys                                             []operatorPasskey
 	BackURL                                              string
 }
 
@@ -128,11 +72,37 @@ button { border:1px solid GrayText; border-radius:.4rem; background:Canvas; colo
 @media (max-width:35rem) { dl { display:block; } dt { margin-top:.7rem; } }
 </style></head><body><main><header>STRANDOCK / REVIEW</header><h1>{{.Title}}</h1>
 {{if .Message}}<p{{if not .Success}} class="error"{{end}}>{{.Message}}</p>{{end}}
+{{if and .PasskeyURL (not .Operator)}}<p><a href="{{.PasskeyURL}}">Manage operator access</a></p>{{end}}
+{{if .ScriptURL}}
+<section data-operator="{{.PasskeyURL}}" aria-label="Passkey access">
+{{if not .SignedIn}}<form method="post" data-action="login"><div class="actions"><button class="primary">Sign in with a passkey</button></div></form>{{end}}
+{{if .Operator}}
+{{if .SignedIn}}<p>Signed in as operator. Return to your review link to make a decision.</p>
+<form method="post" action="{{.PasskeyURL}}/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Sign out</button></form>{{end}}
+<h2>Register a passkey</h2>
+<p>Open this page on the device you want to add. Have the operator access token ready, then use your device PIN, fingerprint, or face recognition.</p>
+<form method="post" data-action="register">
+<label for="device">Device name</label><input id="device" type="text" maxlength="80" required placeholder="e.g. Work laptop">
+<label for="register-token">Operator access token</label><input id="register-token" type="password" required autocomplete="off">
+<div class="actions"><button>Register passkey</button></div></form>
+<details><summary>Recover access or remove a passkey</summary>
+<p>Use the operator access token. Each recovery action signs out all operator browsers. Resetting passkeys requires registering one again.</p>
+<form method="post" data-action="recovery">
+<label for="recovery-token">Operator access token</label><input id="recovery-token" type="password" required autocomplete="off">
+{{if .Passkeys}}<label for="passkey">Registered passkey</label><select id="passkey">{{range .Passkeys}}<option value="{{.ID}}">{{.Label}} ({{.Added.Format "2006-01-02 15:04 UTC"}})</option>{{end}}</select>{{end}}
+<div class="actions">{{if .Passkeys}}<button value="remove">Remove selected passkey</button>{{end}}<button value="sessions">Sign out all browsers</button><button value="reset">Remove all passkeys</button></div></form>
+</details>
+{{end}}
+<p id="passkey-status" role="status" aria-live="polite"></p>
+<noscript><p>Enable JavaScript to use a passkey. You can also use the operator access token on the review page.</p></noscript>
+</section><script src="{{.ScriptURL}}" defer></script>
+{{end}}
 {{if .Login}}
-<p>Enter your operator access token to review this request. Reviewing does not start or approve it.</p>
+<p>Sign in to view this request. Approval or a response requires a separate action.</p>
+<details {{if not .ScriptURL}}open{{end}}><summary>Review with the operator access token</summary>
 <form method="post"><label for="token">Operator access token</label>
-<input id="token" name="token" type="password" autocomplete="off" required autofocus>
-<div class="actions"><button class="primary" name="action" value="review">Review request</button></div></form>
+<input id="token" name="token" type="password" autocomplete="off" required>
+<div class="actions"><button name="action" value="review">Review request</button></div></form></details>
 {{end}}
 {{if .Fields}}<dl>{{range .Fields}}<dt>{{.Label}}</dt><dd>{{.Value}}</dd>{{end}}</dl>{{end}}
 {{if .Prompt}}<h2>Instructions</h2><pre>{{.Prompt}}</pre>{{end}}
@@ -141,7 +111,7 @@ button { border:1px solid GrayText; border-radius:.4rem; background:Canvas; colo
 {{if .PreviewAvailable}}<details><summary>Text preview</summary><pre>{{.Preview}}</pre></details>{{else}}<p class="muted">Content is not displayed. Review the source file separately if needed.</p>{{end}}</section>{{end}}{{end}}
 {{range .Blocks}}<h2>{{.Label}}</h2><pre>{{.Value}}</pre>{{end}}
 {{if .Details}}<details {{if .DetailsOpen}}open{{end}}><summary>Provider request details</summary><pre>{{.Details}}</pre></details>{{end}}
-{{if .Draft}}<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">
+{{if .Draft}}<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="revision" value="{{.Revision}}">
 <div class="actions"><button class="primary" name="action" value="execute">Approve and execute</button><button name="action" value="cancel">Cancel review</button></div></form>
 <p class="muted">Approval queues an execution on the selected Worker. Cancel leaves the draft unexecuted.</p>{{end}}
 {{if .RequestAction}}<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -164,7 +134,11 @@ button { border:1px solid GrayText; border-radius:.4rem; background:Canvas; colo
 
 func writeReview(w http.ResponseWriter, status int, page reviewPage) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'")
+	policy := "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; style-src 'unsafe-inline'"
+	if page.ScriptURL != "" {
+		policy += "; script-src 'self'; connect-src 'self'"
+	}
+	w.Header().Set("Content-Security-Policy", policy)
 	// Browser form POSTs can serialize Origin as "null" under no-referrer.
 	// Preserve the origin (but never the review URL path) for same-origin forms.
 	w.Header().Set("Referrer-Policy", "strict-origin")
@@ -177,31 +151,31 @@ func (h *HTTP) reviewError(w http.ResponseWriter, r *http.Request, err error) {
 	writeReview(w, status, reviewPage{Title: "Review could not be completed", Message: p.Message, BackURL: h.reviewPublicPath(r)})
 }
 
-func reviewLogin(w http.ResponseWriter, status int, message string) {
-	writeReview(w, status, reviewPage{Title: "Operator review", Message: message, Login: true})
+func (h *HTTP) reviewLogin(w http.ResponseWriter, status int, message string) {
+	base := h.operator.prefix + "/operator"
+	page := reviewPage{Title: "Operator review", Message: message, Login: true, PasskeyURL: base}
+	if h.operator.passkeys != nil {
+		page.ScriptURL = base + "/passkey.js"
+	}
+	writeReview(w, status, page)
 }
 
-func (h *HTTP) reviewPage(w http.ResponseWriter, r *http.Request, render func(http.ResponseWriter, *http.Request, string)) {
-	csrf := h.reviewCSRF(r)
-	if csrf == "" && h.role(r) == "admin" {
-		csrf = h.issueReview(w, r)
-	}
-	if csrf == "" {
-		reviewLogin(w, http.StatusOK, "")
+func (h *HTTP) reviewPage(w http.ResponseWriter, r *http.Request, render func(http.ResponseWriter, *http.Request, browserSession)) {
+	if !operatorGET(w, r) {
 		return
 	}
-	render(w, r, csrf)
+	session := h.operator.session(r, h.core.now())
+	if session.secret == "" {
+		h.reviewLogin(w, http.StatusOK, "")
+		return
+	}
+	render(w, r, session)
 }
 
-// Only an explicit authenticated review creates a session. All decision
-// submissions must carry both the scoped cookie and its separate CSRF value.
 func (h *HTTP) reviewSubmit(w http.ResponseWriter, r *http.Request, decide http.HandlerFunc) {
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, _ := url.Parse(h.cfg.PublicURL)
-		if origin != u.Scheme+"://"+u.Host {
-			h.reviewError(w, r, problem("forbidden", "origin mismatch"))
-			return
-		}
+	if !h.operator.sameOrigin(r) {
+		h.reviewError(w, r, problem("forbidden", "origin mismatch; use the configured public address"))
+		return
 	}
 	if err := r.ParseForm(); err != nil {
 		h.reviewError(w, r, problem("invalid", "invalid review form"))
@@ -209,20 +183,26 @@ func (h *HTTP) reviewSubmit(w http.ResponseWriter, r *http.Request, decide http.
 	}
 	if r.PostForm.Get("action") == "review" {
 		if !same(r.PostForm.Get("token"), h.cfg.AdminToken) {
-			reviewLogin(w, http.StatusUnauthorized, "The operator access token is not valid.")
+			h.reviewLogin(w, http.StatusUnauthorized, "The operator access token is not valid.")
 			return
 		}
-		h.issueReview(w, r)
+		h.operator.mu.Lock()
+		err := h.operator.issueSession(w, r, h.core.now(), true)
+		h.operator.mu.Unlock()
+		if err != nil {
+			h.reviewError(w, r, err)
+			return
+		}
 		http.Redirect(w, r, h.reviewPublicPath(r), http.StatusSeeOther)
 		return
 	}
-	csrf := h.reviewCSRF(r)
-	if csrf == "" {
-		reviewLogin(w, http.StatusUnauthorized, "Your review session expired. Enter your token to review again.")
+	session := h.operator.session(r, h.core.now())
+	if session.secret == "" {
+		h.reviewLogin(w, http.StatusUnauthorized, "Your review session expired. Sign in, then review and submit your decision again.")
 		return
 	}
-	if !same(r.PostForm.Get("csrf"), csrf) {
-		h.reviewError(w, r, problem("forbidden", "review verification failed"))
+	if !same(r.PostForm.Get("csrf"), session.csrf(r.URL.EscapedPath(), r.PostForm.Get("revision"))) {
+		h.reviewError(w, r, problem("forbidden", "review verification failed; reopen the review before submitting"))
 		return
 	}
 	decide(w, r)
@@ -272,13 +252,14 @@ func reviewAttachments(files []protocol.FileInput) []reviewAttachment {
 	return out
 }
 
-func (h *HTTP) renderReview(w http.ResponseWriter, r *http.Request, csrf string) {
+func (h *HTTP) renderReview(w http.ResponseWriter, r *http.Request, session browserSession) {
 	d, err := h.core.draft(r.Context(), r.PathValue("id"), false)
 	if err != nil {
 		h.reviewError(w, r, err)
 		return
 	}
-	page := reviewPage{Title: "Review execution", CSRF: csrf, Draft: true}
+	revision := d.revision()
+	page := reviewPage{Title: "Review execution", CSRF: session.csrf(r.URL.EscapedPath(), revision), Revision: revision, Draft: true, PasskeyURL: h.operator.prefix + "/operator"}
 	worker := ""
 	if x := d.Start; x != nil {
 		worker = x.WorkerID
@@ -322,7 +303,7 @@ func (h *HTTP) renderReview(w http.ResponseWriter, r *http.Request, csrf string)
 		}
 		page.Fields = append(page.Fields, field("Worker", label, ""))
 	}
-	page.Fields = append(page.Fields, field("Draft expires (UTC)", d.Expires.UTC().Format(time.RFC3339), ""))
+	page.Fields = append(page.Fields, field("Draft revision", revision, ""), field("Draft expires (UTC)", d.Expires.UTC().Format(time.RFC3339), ""))
 	if d.ExecutionID != "" {
 		page.Draft = false
 		page.Title = "Execution already submitted"
@@ -345,19 +326,17 @@ func (h *HTTP) decideDraft(w http.ResponseWriter, r *http.Request) {
 			h.reviewError(w, r, err)
 			return
 		}
-		h.finishReview(w, r)
 		if d.ExecutionID != "" {
 			writeReview(w, http.StatusOK, reviewPage{Title: "Execution already submitted", Success: true, Message: "Cancel review does not stop an existing execution. Use the interrupt operation if needed."})
 			return
 		}
 		writeReview(w, http.StatusOK, reviewPage{Title: "Review cancelled", Success: true, Message: "No execution was started. The draft remains available until it expires."})
 	case "execute":
-		d, err := h.core.draft(r.Context(), r.PathValue("id"), true)
+		d, err := h.core.reviewedDraft(r.Context(), r.PathValue("id"), r.PostForm.Get("revision"))
 		if err != nil {
 			h.reviewError(w, r, err)
 			return
 		}
-		h.finishReview(w, r)
 		writeReview(w, http.StatusOK, reviewPage{
 			Title: "Execution submitted", Success: true, Message: "The execution was queued. Check the Thread for progress and completion.",
 			Fields: []reviewField{field("Thread ID", d.ThreadID, ""), field("Execution ID", d.ExecutionID, "")},
@@ -387,7 +366,7 @@ func (h *HTTP) pendingReview(r *http.Request) (protocol.Thread, protocol.Questio
 	return protocol.Thread{}, protocol.Question{}, problem("not_found", "provider request no longer pending")
 }
 
-func (h *HTTP) renderRequest(w http.ResponseWriter, r *http.Request, csrf string) {
+func (h *HTTP) renderRequest(w http.ResponseWriter, r *http.Request, session browserSession) {
 	th, q, err := h.pendingReview(r)
 	if err != nil {
 		h.reviewError(w, r, err)
@@ -403,7 +382,7 @@ func (h *HTTP) renderRequest(w http.ResponseWriter, r *http.Request, csrf string
 		title = "Review provider approval"
 	}
 	writeReview(w, http.StatusOK, reviewPage{
-		Title: title, Message: form.Unavailable, CSRF: csrf, RequestAction: form.Unavailable == "",
+		Title: title, Message: form.Unavailable, CSRF: session.csrf(r.URL.EscapedPath(), ""), PasskeyURL: h.operator.prefix + "/operator", RequestAction: form.Unavailable == "",
 		Execution: q.ExecutionID, Turn: q.TurnID,
 		Details: pretty, DetailsOpen: summary.Open, Blocks: summary.Blocks, Hint: form.Hint, Choices: form.Choices, Questions: form.Questions, JSONFallback: form.JSONFallback, SecretFallback: form.SecretFallback,
 		Fields: append([]reviewField{field("Thread", th.Title, th.ID), field("Thread ID", th.ID, ""), field("Provider", th.Provider, ""), field("Request", q.Method, "")}, summary.Fields...),
@@ -424,7 +403,7 @@ func (h *HTTP) decideRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	x := protocol.Control{
 		ThreadID: th.ID, QuestionID: q.ID, ExecutionID: r.PostForm.Get("execution"),
-		TurnID: r.PostForm.Get("turn"), RequestID: h.reviewMAC("response", r.URL.EscapedPath(), h.reviewCSRF(r)), Answer: answer,
+		TurnID: r.PostForm.Get("turn"), RequestID: fingerprint([]string{"provider-review", r.PostForm.Get("csrf")}), Answer: answer,
 	}
 	kind := "answer"
 	if q.Kind == "approval" {
@@ -434,6 +413,5 @@ func (h *HTTP) decideRequest(w http.ResponseWriter, r *http.Request) {
 		h.reviewError(w, r, err)
 		return
 	}
-	h.finishReview(w, r)
 	writeReview(w, http.StatusOK, reviewPage{Title: "Response submitted", Success: true, Message: "Your response was queued for the Worker. Check the Thread for progress and completion."})
 }

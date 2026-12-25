@@ -988,10 +988,31 @@ func (c *Core) createDraft(ctx context.Context, d Draft) (Draft, error) {
 	return d, e
 }
 func (c *Core) draft(ctx context.Context, id string, execute bool) (Draft, error) {
+	return c.accessDraft(ctx, id, execute, "")
+}
+
+// The draft is immutable. Its approval revision covers the stored request and
+// deadline, excluding the thread and execution IDs assigned at submission.
+func (d Draft) revision() string {
+	d.ThreadID, d.ExecutionID = "", ""
+	return fingerprint(d)
+}
+
+func (c *Core) reviewedDraft(ctx context.Context, id, revision string) (Draft, error) {
+	if revision == "" {
+		return Draft{}, problem("conflict", "draft revision missing; reopen the review")
+	}
+	return c.accessDraft(ctx, id, true, revision)
+}
+
+func (c *Core) accessDraft(ctx context.Context, id string, execute bool, revision string) (Draft, error) {
 	var d Draft
 	e := c.db.Update(ctx, func(t *store.Tx) error {
 		if err := t.Get("drafts", id, &d); err != nil {
 			return err
+		}
+		if revision != "" && !same(revision, d.revision()) {
+			return problem("conflict", "draft revision changed; reopen the review")
 		}
 		if !execute || d.ExecutionID != "" {
 			return nil
