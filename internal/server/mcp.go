@@ -63,7 +63,7 @@ func (h *HTTP) mcp(draftOnly bool) http.Handler {
 	})
 	tool(s, "create_thread_draft", "Prepare inert start or resume draft for operator review; never executes", func(ctx context.Context, in draftArgs) (map[string]any, error) {
 		v, e := h.core.createDraft(ctx, Draft{Start: in.Start, Resume: in.Resume})
-		return map[string]any{"draft": v, "review_url": h.cfg.PublicURL + "/approve/" + v.ID}, e
+		return map[string]any{"draft": v, "review_url": h.operator.publicURL() + "/approve/" + v.ID}, e
 	})
 	tool(s, "read_thread_draft", "Read draft and execution linkage", func(ctx context.Context, in draftRead) (Draft, error) { return h.core.draft(ctx, in.ID, false) })
 	if !draftOnly {

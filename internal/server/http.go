@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ type HTTP struct {
 	core              *Core
 	cfg               HTTPConfig
 	log               *slog.Logger
+	operator          *operatorAuth
 	publicBodySlots   chan struct{}
 	authBodySlots     chan struct{}
 	draftBodySlots    chan struct{}
@@ -58,8 +60,16 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"))) {
 		return nil, errors.New("public URL must be HTTPS or loopback HTTP")
 	}
+	prefix := strings.TrimSuffix(u.Path, "/")
+	if prefix != "" && (path.Clean(prefix) != prefix || strings.Contains(prefix, "\\") || strings.HasPrefix(u.EscapedPath(), "//")) {
+		return nil, errors.New("public URL must have a canonical path prefix")
+	}
+	operator, err := newOperatorAuth(u)
+	if err != nil {
+		return nil, fmt.Errorf("configure operator passkeys: %w", err)
+	}
 	h := &HTTP{
-		core: c, cfg: cfg, log: log,
+		core: c, cfg: cfg, log: log, operator: operator,
 		publicBodySlots: make(chan struct{}, 16), authBodySlots: make(chan struct{}, 32), draftBodySlots: make(chan struct{}, 16),
 		authBodyTimeout: 15 * time.Second, publicBodyTimeout: 5 * time.Second,
 		responseSlots: map[string]chan struct{}{
@@ -99,6 +109,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("POST /approve/{id}", h.publicBody(4096, h.approvalSubmit))
 	mux.HandleFunc("GET /requests/{thread}/{question}", h.requestPage)
 	mux.HandleFunc("POST /requests/{thread}/{question}", h.publicBody(65536, h.requestSubmit))
+	h.registerOperator(mux)
 	mux.Handle("/mcp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch h.role(r) {
 		case "admin", "client":
@@ -394,7 +405,7 @@ func (h *HTTP) createDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, e := h.core.createDraft(r.Context(), x)
-	reply(w, map[string]any{"draft": v, "review_url": h.cfg.PublicURL + "/approve/" + v.ID}, e)
+	reply(w, map[string]any{"draft": v, "review_url": h.operator.publicURL() + "/approve/" + v.ID}, e)
 }
 func (h *HTTP) getDraft(w http.ResponseWriter, r *http.Request) {
 	v, e := h.core.draft(r.Context(), r.PathValue("id"), false)
@@ -510,6 +521,6 @@ func (h *HTTP) prepareThreadView(view *ThreadView, draftOnly bool) {
 	}
 	for i := range view.Thread.Questions {
 		q := &view.Thread.Questions[i]
-		q.ReviewURL = h.cfg.PublicURL + "/requests/" + url.PathEscape(view.Thread.ID) + "/" + url.PathEscape(q.ID)
+		q.ReviewURL = h.operator.publicURL() + "/requests/" + url.PathEscape(view.Thread.ID) + "/" + url.PathEscape(q.ID)
 	}
 }

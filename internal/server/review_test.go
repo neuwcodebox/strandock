@@ -20,6 +20,7 @@ import (
 )
 
 const reviewAdmin = "review-admin-token-0123456789012345"
+const reviewOrigin = "https://strandock.example.com"
 
 type reviewFixture struct {
 	t      *testing.T
@@ -75,12 +76,12 @@ func (f *reviewFixture) request(method, path string, form url.Values, cookie *ht
 
 func (f *reviewFixture) login(path string) (*http.Cookie, string) {
 	f.t.Helper()
-	r, _ := f.request("POST", path, url.Values{"action": {"review"}, "token": {reviewAdmin}}, nil, "https://strandock.example.com")
+	r, _ := f.request("POST", path, url.Values{"action": {"review"}, "token": {reviewAdmin}}, nil, reviewOrigin)
 	if r.StatusCode != 303 || r.Header.Get("Location") != path {
 		f.t.Fatalf("review login status %d location %s", r.StatusCode, r.Header.Get("Location"))
 	}
 	cs := r.Cookies()
-	if len(cs) != 1 || !cs[0].HttpOnly || !cs[0].Secure || cs[0].SameSite != http.SameSiteStrictMode || cs[0].Path != path || cs[0].MaxAge <= 0 || strings.Contains(cs[0].Value, reviewAdmin) {
+	if len(cs) != 1 || !cs[0].HttpOnly || !cs[0].Secure || cs[0].SameSite != http.SameSiteStrictMode || cs[0].Path != "/" || cs[0].MaxAge <= 0 || strings.Contains(cs[0].Value, reviewAdmin) {
 		f.t.Fatalf("review cookie did not enforce scope/security: %+v", cs)
 	}
 	r, body := f.request("GET", path, nil, cs[0], "")
@@ -133,18 +134,19 @@ func TestBrowserDraftReviewSessionAndExplicitExecution(t *testing.T) {
 	if r.Header.Get("Referrer-Policy") != "strict-origin" {
 		t.Fatal("review login must preserve the Origin header on browser form submissions without disclosing the review URL")
 	}
-	for _, origin := range []string{"null", "https://other.example"} {
+	for _, origin := range []string{"", "null", "https://other.example"} {
 		r, _ = f.request("POST", path, url.Values{"action": {"review"}, "token": {reviewAdmin}}, nil, origin)
 		if r.StatusCode != http.StatusForbidden || len(r.Cookies()) != 0 {
 			t.Fatalf("review login accepted invalid origin %q: %d", origin, r.StatusCode)
 		}
 	}
-	r, _ = f.request("POST", path, url.Values{"action": {"execute"}, "token": {reviewAdmin}}, nil, "")
+	r, _ = f.request("POST", path, url.Values{"action": {"execute"}, "token": {reviewAdmin}}, nil, reviewOrigin)
 	if r.StatusCode != 401 {
 		t.Fatal("token alone bypassed review")
 	}
 	cookie, body := f.login(path)
 	csrf := hidden(t, body, "csrf")
+	revision := hidden(t, body, "revision")
 	if !strings.Contains(body, "Development PC") || !strings.Contains(body, "Fix the test &lt;script&gt;") || strings.Contains(body, "<script>alert") || !strings.Contains(body, "input.txt") || !strings.Contains(body, "input &lt;script&gt;") || !strings.Contains(body, "Text preview") || !strings.Contains(body, fmt.Sprintf("%x", sha256.Sum256([]byte{0, 0xff}))) || !strings.Contains(body, "Content is not displayed.") {
 		t.Fatal("draft preview was incomplete or leaked unescaped/embedded content")
 	}
@@ -158,13 +160,13 @@ func TestBrowserDraftReviewSessionAndExplicitExecution(t *testing.T) {
 	if r.StatusCode != 200 || strings.Contains(body, "Fix the test") {
 		t.Fatal("tampered session accepted")
 	}
-	for _, attempt := range []struct{ token, origin string }{{"", ""}, {"wrong-csrf", ""}, {csrf, "null"}, {csrf, "https://other.example"}} {
-		r, _ = f.request("POST", path, url.Values{"action": {"execute"}, "csrf": {attempt.token}}, cookie, attempt.origin)
+	for _, attempt := range []struct{ token, origin string }{{"", reviewOrigin}, {"wrong-csrf", reviewOrigin}, {csrf, ""}, {csrf, "null"}, {csrf, "https://other.example"}} {
+		r, _ = f.request("POST", path, url.Values{"action": {"execute"}, "csrf": {attempt.token}, "revision": {revision}}, cookie, attempt.origin)
 		if r.StatusCode != 403 {
 			t.Fatalf("unverified submit returned %d", r.StatusCode)
 		}
 	}
-	r, body = f.request("POST", path, url.Values{"action": {"cancel"}, "csrf": {csrf}}, cookie, "")
+	r, body = f.request("POST", path, url.Values{"action": {"cancel"}, "csrf": {csrf}, "revision": {revision}}, cookie, reviewOrigin)
 	if r.StatusCode != 200 || !strings.Contains(body, "No execution was started.") {
 		t.Fatalf("cancel did not return clear outcome: %d %s", r.StatusCode, body)
 	}
@@ -180,13 +182,13 @@ func TestBrowserDraftReviewSessionAndExplicitExecution(t *testing.T) {
 	cookie, body = f.login(path)
 	csrf = hidden(t, body, "csrf")
 	f.now.Add(int64(reviewTTL + time.Second))
-	r, _ = f.request("POST", path, url.Values{"action": {"execute"}, "csrf": {csrf}}, cookie, "")
+	r, _ = f.request("POST", path, url.Values{"action": {"execute"}, "csrf": {csrf}, "revision": {revision}}, cookie, reviewOrigin)
 	if r.StatusCode != 401 {
 		t.Fatal("expired review accepted")
 	}
 	f.poll(w, "codex")
 	cookie, body = f.login(path)
-	r, body = f.request("POST", path, url.Values{"action": {"execute"}, "csrf": {hidden(t, body, "csrf")}}, cookie, "https://strandock.example.com")
+	r, body = f.request("POST", path, url.Values{"action": {"execute"}, "csrf": {hidden(t, body, "csrf")}, "revision": {revision}}, cookie, reviewOrigin)
 	if r.StatusCode != 200 || !strings.Contains(body, "Execution submitted") || !strings.Contains(body, "execution was queued") {
 		t.Fatalf("draft execution: %d %s", r.StatusCode, body)
 	}
@@ -276,7 +278,7 @@ func TestBrowserProviderReviewQueuesActualProviderResponses(t *testing.T) {
 			}
 			// A stale turn identity must not be silently replaced with the new turn.
 			form.Set("turn", "stale")
-			r, _ := f.request("POST", path, form, cookie, "")
+			r, _ := f.request("POST", path, form, cookie, reviewOrigin)
 			if r.StatusCode != 409 {
 				t.Fatalf("stale provider turn response was not refused: %d", r.StatusCode)
 			}
@@ -285,13 +287,13 @@ func TestBrowserProviderReviewQueuesActualProviderResponses(t *testing.T) {
 			if tc.name == "elicitation" || tc.name == "complex-claude" {
 				valid := form.Get("answer")
 				form.Set("answer", "{}")
-				r, _ = f.request("POST", path, form, cookie, "")
+				r, _ = f.request("POST", path, form, cookie, reviewOrigin)
 				if r.StatusCode != 400 {
 					t.Fatalf("invalid fallback was not rejected: %d", r.StatusCode)
 				}
 				form.Set("answer", valid)
 			}
-			r, body = f.request("POST", path, form, cookie, "")
+			r, body = f.request("POST", path, form, cookie, reviewOrigin)
 			if r.StatusCode != 200 || !strings.Contains(body, "Response submitted") {
 				t.Fatalf("submit provider response: %d %s", r.StatusCode, body)
 			}
@@ -300,7 +302,7 @@ func TestBrowserProviderReviewQueuesActualProviderResponses(t *testing.T) {
 			}
 			// Even if the original form is retried, a review session has a
 			// stable request ID and therefore cannot enqueue duplicate controls.
-			r, _ = f.request("POST", path, form, cookie, "")
+			r, _ = f.request("POST", path, form, cookie, reviewOrigin)
 			if r.StatusCode != 200 {
 				t.Fatalf("idempotent retry status %d", r.StatusCode)
 			}
@@ -340,7 +342,7 @@ func TestBrowserReviewBehindHTTPPathPrefix(t *testing.T) {
 	f := &reviewFixture{t: t, c: c, ctx: ctx, srv: srv, client: &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	path := "/remote/approve/" + draft.ID
 	cookie, body := f.login(path)
-	if cookie.Path != path || !strings.Contains(body, "Review path prefix") {
+	if cookie.Path != "/" || !strings.Contains(body, "Review path prefix") {
 		t.Fatal("reverse proxy review route not preserved")
 	}
 }

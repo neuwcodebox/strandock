@@ -25,6 +25,14 @@ jobs:
         run: test -z "$(gofmt -l cmd internal)"
       - run: go vet ./...
       - run: go test ./...
+      - name: Test operator reviews with Chromium
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          STRANDOCK_TEST_CHROMIUM: "1"
+        run: |
+          python -m pip install playwright==1.66.1
+          python -m playwright install --with-deps chromium
+          go test ./internal/server -run '^TestOperatorPasskeyChromium$' -count=1 -v
       - name: Test release installation
         run: python scripts/test_installers.py
   cross-build:
