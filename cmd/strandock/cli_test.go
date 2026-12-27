@@ -62,7 +62,7 @@ func TestCLIHelpIncludesCommandsAndExamples(t *testing.T) {
 		{"", []string{"server", "worker", "admin", "thread", "release", "version"}},
 		{"worker", []string{"register", "doctor", "configure worker", "configure provider", "service install", "service restart", "service status", "service uninstall", "pin", "start", "run"}},
 		{"admin", []string{"code", "mcp-code", "revoke", "hook", "deliveries", "approve"}},
-		{"thread", []string{"workers", "list", "start", "read", "resume", "steer", "interrupt", "answer", "request-file", "read-file"}},
+		{"thread", []string{"workers", "list", "start", "read", "wait", "resume", "steer", "interrupt", "answer", "request-file", "read-file"}},
 		{"release", []string{"keygen", "public-key", "manifest"}},
 	}
 	for _, g := range groups {
@@ -84,7 +84,7 @@ func TestCLIHelpIncludesCommandsAndExamples(t *testing.T) {
 		"worker configure provider", "worker service install", "worker service restart", "worker service status",
 		"worker service uninstall", "worker pin", "worker start", "worker run",
 		"admin code", "admin mcp-code", "admin revoke", "admin hook", "admin deliveries", "admin approve",
-		"thread workers", "thread list", "thread start", "thread read", "thread resume",
+		"thread workers", "thread list", "thread start", "thread read", "thread wait", "thread resume",
 		"thread steer", "thread interrupt", "thread answer", "thread request-file", "thread read-file",
 		"release keygen", "release public-key", "release manifest", "version",
 	} {
@@ -402,5 +402,32 @@ func TestWorkerServiceRestartRequestsGracefulRestart(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, config.RestartRequest)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCLIWaitPinsExecutionAndReturnsOnlyFinalResult(t *testing.T) {
+	calls := 0
+	withAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/threads/thread1/wait" {
+			t.Errorf("wrong path: %s", r.URL.Path)
+			w.WriteHeader(404)
+			return
+		}
+		calls++
+		if calls == 1 {
+			if r.URL.Query().Get("execution_id") != "" {
+				t.Error("unexpected initial execution ID")
+			}
+			io.WriteString(w, `{"thread":{"id":"thread1","execution_id":"exec1","state":"running"},"execution":{"id":"exec1","state":"running"},"waiting":true}`)
+			return
+		}
+		if r.URL.Query().Get("execution_id") != "exec1" {
+			t.Error("wait lost execution ID")
+		}
+		io.WriteString(w, `{"thread":{"id":"thread1","execution_id":"exec2","state":"running"},"execution":{"id":"exec1","state":"completed","result":"done"},"waiting":false}`)
+	})
+	out, _, err := captureRun(t, "thread", "wait", "--id", "thread1", "--json")
+	if err != nil || calls != 2 || !json.Valid([]byte(out)) || !strings.Contains(out, `"result":"done"`) {
+		t.Fatalf("wait: %s %v calls=%d", out, err, calls)
 	}
 }

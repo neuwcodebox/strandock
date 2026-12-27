@@ -40,6 +40,7 @@ type HTTP struct {
 	publicBodyTimeout time.Duration
 	responseSlots     map[string]chan struct{}
 	releaseSlots      chan struct{}
+	waitSlots         chan struct{}
 	responseTimeout   time.Duration
 	releaseTimeout    time.Duration
 	downloadMu        sync.Mutex
@@ -76,7 +77,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 			"": make(chan struct{}, 16), "admin": make(chan struct{}, 8),
 			"client": make(chan struct{}, 16), "draft": make(chan struct{}, 8),
 		},
-		releaseSlots: make(chan struct{}, 16), responseTimeout: 45 * time.Second, releaseTimeout: 2 * time.Minute,
+		releaseSlots: make(chan struct{}, 16), waitSlots: make(chan struct{}, 4), responseTimeout: 45 * time.Second, releaseTimeout: 2 * time.Minute,
 		downloadActive: map[string]int{}, workerSessions: newWorkerSessionLimiter(128, 2),
 	}
 	direct, draft := h.mcp(false), h.mcp(true)
@@ -95,6 +96,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("GET /v1/threads", h.only("read", h.threads))
 	mux.HandleFunc("POST /v1/threads", h.only("execute", h.start))
 	mux.HandleFunc("GET /v1/threads/{id}", h.only("read", h.read))
+	mux.HandleFunc("GET /v1/threads/{id}/wait", h.only("read", h.wait))
 	mux.HandleFunc("POST /v1/threads/{id}/resume", h.only("execute", h.resume))
 	mux.HandleFunc("POST /v1/threads/{id}/steer", h.only("execute", h.control("steer")))
 	mux.HandleFunc("POST /v1/threads/{id}/interrupt", h.only("execute", h.control("interrupt")))

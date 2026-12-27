@@ -596,6 +596,10 @@ func (c *Core) read(ctx context.Context, id, execution string, after int64, limi
 	return c.readWithDeliveries(ctx, id, execution, after, limit, "")
 }
 func (c *Core) readWithDeliveries(ctx context.Context, id, execution string, after int64, limit int, deliveryAfter string) (ThreadView, error) {
+	return c.readView(ctx, id, execution, after, limit, deliveryAfter, true, true)
+}
+
+func (c *Core) readView(ctx context.Context, id, execution string, after int64, limit int, deliveryAfter string, includeEvents, includeDeliveries bool) (ThreadView, error) {
 	var view ThreadView
 	if len(deliveryAfter) > 128 || len(id) > 128 || len(execution) > 128 {
 		return view, problem("invalid", "thread read filter exceeds size limit")
@@ -617,24 +621,39 @@ func (c *Core) readWithDeliveries(ctx context.Context, id, execution string, aft
 		if t.Get("workers", view.Thread.WorkerID, &w) == nil {
 			view.ProgressHistoryTruncated = w.Info.ProgressHistoryTruncated
 		}
-		const deliveryLimit = 200
-		deliveries, e := store.DeliverySummaries[DeliveryStatus](t, exID, deliveryAfter, deliveryLimit+1)
-		if e != nil {
-			return e
+		if includeDeliveries {
+			const deliveryLimit = 200
+			deliveries, e := store.DeliverySummaries[DeliveryStatus](t, exID, deliveryAfter, deliveryLimit+1)
+			if e != nil {
+				return e
+			}
+			if len(deliveries) > deliveryLimit {
+				view.DeliveryNextCursor = deliveries[deliveryLimit-1].ID
+				deliveries = deliveries[:deliveryLimit]
+			}
+			view.Deliveries = deliveries
 		}
-		if len(deliveries) > deliveryLimit {
-			view.DeliveryNextCursor = deliveries[deliveryLimit-1].ID
-			deliveries = deliveries[:deliveryLimit]
-		}
-		view.Deliveries = deliveries
-		events, e := t.ExecutionEvents(id, execution, after, limit)
-		if e != nil {
-			return e
-		}
-		view.Events = events
 		view.NextCursor = after
-		if len(events) > 0 {
-			view.NextCursor = events[len(events)-1].Cursor
+		if includeEvents {
+			events, e := t.ExecutionEvents(id, execution, after, limit)
+			if e != nil {
+				return e
+			}
+			view.Events = events
+			if len(events) > 0 {
+				view.NextCursor = events[len(events)-1].Cursor
+			}
+		} else {
+			// The selected execution owns its result. Avoid repeating it or
+			// showing stale questions from a different execution.
+			view.Thread.Result = ""
+			view.Thread.NativeID = ""
+			if exID != view.Thread.ExecutionID {
+				view.Thread.Questions = nil
+				view.Thread.Reason = ""
+			} else if view.Thread.Reason == ex.Reason {
+				view.Thread.Reason = ""
+			}
 		}
 		return nil
 	})

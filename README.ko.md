@@ -80,11 +80,11 @@ strandock worker service status
 ```sh
 strandock thread workers
 strandock thread start --worker WORKER_ID --provider codex --prompt "이 서버의 상태를 점검해 줘"
-strandock thread read --id THREAD_ID
+strandock thread wait --id THREAD_ID
 strandock thread resume --id THREAD_ID --prompt "발견한 문제의 원인을 조사해 줘"
 ```
 
-반환된 스레드 ID로 처음 선택한 워커에서 이어서 작업하고, 실행 ID로 개별 요청을 추적합니다. 비활성 스레드의 파일은 `strandock thread request-file --id THREAD_ID --file result.txt`로 요청하고 준비되면 `strandock thread read-file --id ARTIFACT_ID --output result.txt`로 받습니다. 옵션은 `--help`, 자동화에는 `--json`을 사용합니다. 턴이 끝난 뒤 백그라운드 작업이 남아 있으면 상태를 확인하고 종료한 다음 같은 스레드에서 새 실행을 시작합니다.
+반환된 스레드 ID로 처음 선택한 워커에서 이어서 작업하고, 실행 ID로 개별 요청을 추적합니다. 대기는 실행이 끝나거나 사용자 조치가 필요하면 반환되며, 대기만 취소해도 실제 작업은 계속됩니다. 진행과 이벤트 이력은 `thread read`로 조회합니다. 비활성 스레드의 파일은 `strandock thread request-file --id THREAD_ID --file result.txt`로 요청하고 준비되면 `strandock thread read-file --id ARTIFACT_ID --output result.txt`로 받습니다. 옵션은 `--help`, 자동화에는 `--json`을 사용합니다. 턴이 끝난 뒤 백그라운드 작업이 남아 있으면 상태를 확인하고 종료한 다음 같은 스레드에서 새 실행을 시작합니다.
 
 ## 운영
 
