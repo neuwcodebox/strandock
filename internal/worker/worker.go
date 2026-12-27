@@ -72,6 +72,7 @@ type Worker struct {
 	live               map[string]*running
 	providers          []protocol.Provider
 	storageBytes       int64
+	storageReserved    int64
 	storageReason      string
 	queueReason        string
 	queueLimits        map[string]queueBudget
@@ -85,6 +86,9 @@ func New(cfg config.Worker, db *store.DB, engines map[string]provider.Engine, ve
 func (w *Worker) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer func() { cancel(); w.wg.Wait() }()
+	if e := os.RemoveAll(w.spoolDirectory()); e != nil {
+		return e
+	}
 	if e := os.MkdirAll(w.cfg.WorkspaceRoot, 0700); e != nil {
 		return e
 	}
@@ -343,7 +347,7 @@ func (w *Worker) connect(ctx context.Context) error {
 }
 func (w *Worker) poll(ctx context.Context) (protocol.Poll, error) {
 	w.mu.Lock()
-	info := protocol.Worker{ShortThreadIDs: true, ID: w.cfg.ID, Name: w.cfg.Name, Description: w.cfg.Description, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: w.version, Slots: w.cfg.Slots, Running: len(w.live), Providers: append([]protocol.Provider{}, w.providers...)}
+	info := protocol.Worker{ShortThreadIDs: true, FileTransfer: true, ID: w.cfg.ID, Name: w.cfg.Name, Description: w.cfg.Description, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: w.version, Slots: w.cfg.Slots, Running: len(w.live), Providers: append([]protocol.Provider{}, w.providers...)}
 	info.Draining = w.update != nil || w.restarting
 	info.StorageBytes = w.storageBytes
 	info.Reason = strings.Trim(strings.Join([]string{w.storageReason, w.queueReason}, "; "), "; ")
@@ -767,7 +771,11 @@ func (w *Worker) run(ctx context.Context, x *running) {
 		// A matching queued Thread cannot have launched native work yet:
 		// the durable starting state is written only after attachment staging.
 		replay := cmd.Kind == "start" && loc.Thread.NativeID == "" && loc.Thread.ExecutionID == cmd.ExecutionID && loc.Thread.State == "queued"
-		if e := w.stageAttachments(cmd.Thread.ID, cmd.Files, replay); e != nil {
+		if e := w.stageAttachments(ctx, cmd, replay); e != nil {
+			if ctx.Err() != nil && !x.shuttingDown() {
+				fail("thread.execution.interrupted", "attachment preparation interrupted")
+				return
+			}
 			fail("thread.execution.blocked", e.Error())
 			return
 		}

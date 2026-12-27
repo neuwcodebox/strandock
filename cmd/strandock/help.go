@@ -83,7 +83,7 @@ Commands:
   steer         Add instructions to the active turn
   interrupt     Interrupt an execution or a turn
   answer        Answer a pending provider question
-  request-file  Request a file from a completed, inactive thread
+  request-file  Request a file or ZIP folder from an inactive thread
   read-file     Read or save a requested file
 
 Authentication: STRANDOCK_TOKEN. Server address: STRANDOCK_SERVER or --server.

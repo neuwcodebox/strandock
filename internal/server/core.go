@@ -28,12 +28,13 @@ func problem(code, msg string) error { return &Problem{code, msg} }
 
 type Core struct {
 	db     *store.DB
+	binary *binaryStore
 	now    func() time.Time
 	limits resourceLimits
 }
 
 func NewCore(db *store.DB) *Core {
-	return &Core{db: db, now: func() time.Time { return time.Now().UTC() }, limits: defaultResourceLimits()}
+	return &Core{db: db, binary: newBinaryStore(db), now: func() time.Time { return time.Now().UTC() }, limits: defaultResourceLimits()}
 }
 
 type registrationCode struct {
@@ -214,6 +215,9 @@ func (c *Core) checkRequest(t *store.Tx, id, fp string) (StartResult, bool, erro
 	return StartResult{prior.ThreadID, prior.ExecutionID, ex.State}, true, nil
 }
 func (c *Core) startTx(t *store.Tx, x protocol.Start) (StartResult, error) {
+	return c.startTxForDraft(t, x, "")
+}
+func (c *Core) startTxForDraft(t *store.Tx, x protocol.Start, draftID string) (StartResult, error) {
 	// Revalidate stored drafts at execution time as well as direct requests.
 	if err := validateStart(x); err != nil {
 		return StartResult{}, err
@@ -278,6 +282,14 @@ func (c *Core) startTx(t *store.Tx, x protocol.Start) (StartResult, error) {
 	}
 	th := protocol.Thread{ID: id, WorkerID: x.WorkerID, Provider: x.Provider, Persistent: x.Persistent, Title: title, Model: x.Model, Effort: x.Effort, State: "queued", ExecutionID: exec, CreatedAt: now, UpdatedAt: now}
 	ctl := protocol.Control{}
+	for _, f := range x.Files {
+		if f.BlobID != "" && !w.Info.FileTransfer {
+			return StartResult{}, problem("unsupported", "worker must be updated for streamed attachments")
+		}
+	}
+	if e := bindAttachments(t, x.Files, x.WorkerID, exec, draftID); e != nil {
+		return StartResult{}, e
+	}
 	return c.queue(t, th, x.RequestID, fp, x.Prompt, "start", ctl, x.Notify, x.OfflineUntil, x.Files)
 }
 func validateModel(p protocol.Provider, model, effort string) error {
@@ -495,7 +507,15 @@ func (c *Core) Control(ctx context.Context, kind string, x protocol.Control, own
 			if w.Info.EventStorageBlocked {
 				return problem("capacity", "worker retained-event storage quota exceeded")
 			}
-			if !safeRelative(x.FilePath) || protocol.Active(th.State) || th.Background || !th.FilesAvailable {
+			if x.ArtifactMode != "" {
+				if x.ArtifactMode != "download" && x.ArtifactMode != "archive" || !protocol.ValidTransferID(x.RequestID) {
+					return problem("invalid", "invalid streamed artifact mode or request ID")
+				}
+				if !w.Info.FileTransfer {
+					return problem("unsupported", "worker must be updated for streamed artifacts")
+				}
+			}
+			if !(safeRelative(x.FilePath) || x.ArtifactMode == "archive" && x.FilePath == ".") || protocol.Active(th.State) || th.Background || !th.FilesAvailable {
 				return problem("invalid", "artifact requires an existing inactive thread and safe relative file path")
 			}
 		case "answer", "approve":
@@ -768,6 +788,9 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 				}
 				continue
 			}
+			if !p.Worker.FileTransfer && requiresFileTransfer(cmd) {
+				continue
+			}
 			if (p.Worker.Draining || w.Info.EventStorageBlocked) && (cmd.Kind == "start" || cmd.Kind == "resume" || cmd.Kind == "artifact") {
 				continue
 			}
@@ -829,7 +852,7 @@ func (c *Core) expireCommand(t *store.Tx, cmd protocol.Command) error {
 
 // Sweep expires work that has never left the server, even when a worker never connects.
 func (c *Core) Sweep(ctx context.Context) error {
-	return c.db.Update(ctx, func(t *store.Tx) error {
+	err := c.db.Update(ctx, func(t *store.Tx) error {
 		if _, err := reclaimDrafts(t, c.now()); err != nil {
 			return err
 		}
@@ -855,6 +878,10 @@ func (c *Core) Sweep(ctx context.Context) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return c.reclaimBinary(ctx)
 }
 
 func (c *Core) applyEvent(t *store.Tx, e protocol.Event) error {
@@ -1026,6 +1053,11 @@ func (c *Core) createDraft(ctx context.Context, d Draft) (Draft, error) {
 			return err
 		}
 		d.ID = id
+		if d.Start != nil {
+			if err := bindAttachments(t, d.Start.Files, d.Start.WorkerID, "", d.ID); err != nil {
+				return err
+			}
+		}
 		return c.storeDraft(t, d)
 	})
 	return d, e
@@ -1066,7 +1098,7 @@ func (c *Core) accessDraft(ctx context.Context, id string, execute bool, revisio
 		var ret StartResult
 		var err error
 		if d.Start != nil {
-			ret, err = c.startTx(t, *d.Start)
+			ret, err = c.startTxForDraft(t, *d.Start, d.ID)
 		} else {
 			ret, err = c.resumeTx(t, *d.Resume)
 		}

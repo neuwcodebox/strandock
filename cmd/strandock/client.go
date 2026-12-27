@@ -26,6 +26,8 @@ type clientOptions struct {
 	filePath, output, requestID, offlineUntil, scope       string
 	status, query, after, deliveryAfter, deliveryThread    string
 	limit                                                  int
+	attachments                                            []string
+	archive, inline                                        bool
 	persistent, allowMissing, raw                          bool
 }
 
@@ -77,6 +79,19 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 	if token == "" {
 		return errors.New("set STRANDOCK_TOKEN; administrative commands accept STRANDOCK_ADMIN_TOKEN")
 	}
+	if op == "thread start" && len(o.attachments) > 0 {
+		uploads, err := prepareUploads(ctx, o.attachments, o.requestID)
+		if err != nil {
+			return err
+		}
+		files, err := uploadFiles(ctx, o.base, token, uploads)
+		if err != nil {
+			return err
+		}
+		start := req.body.(protocol.Start)
+		start.Files = files
+		req.body = start
+	}
 	var rawOut io.Writer
 	if o.raw && op != "thread read-file" {
 		rawOut = os.Stdout
@@ -93,6 +108,9 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 		return err
 	}
 	if op == "thread read-file" {
+		if handled, err := readStreamedArtifact(ctx, o.base, token, o.id, body, o.raw, o.output); handled {
+			return err
+		}
 		return renderArtifact(os.Stdout, body, o.raw, o.output)
 	}
 	if o.raw {
@@ -164,6 +182,7 @@ func clientFlags(op string) (*flag.FlagSet, *clientOptions, string, string) {
 		f.StringVar(&o.provider, "provider", "codex", "provider name")
 		runOptions()
 		f.StringVar(&o.offlineUntil, "offline-until", "", "RFC3339 deadline for an explicitly queued offline start")
+		f.Func("attach", "attach a local file (repeatable; PATH or WORKSPACE_PATH=LOCAL_PATH)", func(v string) error { o.attachments = append(o.attachments, v); return nil })
 		summary, example = "Queue a new thread on a worker and return thread and execution IDs.", "thread start --worker WORKER_ID --provider codex --prompt 'Run tests' --effort high"
 	case "thread resume":
 		id("thread")
@@ -200,7 +219,9 @@ func clientFlags(op string) (*flag.FlagSet, *clientOptions, string, string) {
 		id("thread")
 		request()
 		f.StringVar(&o.filePath, "file", "", "safe relative workspace path (required)")
-		summary, example = "Request a file (up to 1 MiB) from an inactive thread and get its artifact ID.", "thread request-file --id THREAD_ID --file result.txt"
+		f.BoolVar(&o.archive, "archive", false, "archive the selected workspace directory as ZIP")
+		f.BoolVar(&o.inline, "inline", false, "request a legacy inline file (1 MiB max)")
+		summary, example = "Request a binary file or ZIP folder from an inactive thread and get its artifact ID.", "thread request-file --id THREAD_ID --file result.txt"
 	case "thread read-file":
 		id("artifact")
 		f.StringVar(&o.output, "output", "", "save exact file contents to a new local file (never overwrite)")
@@ -371,6 +392,15 @@ func (o *clientOptions) request(op string, persistent *bool) (clientRequest, err
 			return clientRequest{}, err
 		}
 		control.FilePath = o.filePath
+		if o.archive && o.inline {
+			return clientRequest{}, errors.New("--archive and --inline are mutually exclusive")
+		}
+		if !o.inline {
+			control.ArtifactMode = "download"
+		}
+		if o.archive {
+			control.ArtifactMode = "archive"
+		}
 		return post(threadPath+"/artifact", control), nil
 	case "thread read-file":
 		if o.raw && o.output != "" {
