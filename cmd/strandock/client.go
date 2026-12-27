@@ -55,7 +55,7 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 		o.base = env("STRANDOCK_SERVER", "http://127.0.0.1:8080")
 	}
 	if o.requestID == "" {
-		o.requestID = protocol.ID()
+		o.requestID = protocol.ShortID()
 	}
 	var persistent *bool
 	f.Visit(func(f *flag.Flag) {

@@ -3,8 +3,10 @@ package protocol
 
 import (
 	"crypto/rand"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -25,6 +27,31 @@ func ID() string {
 	return hex.EncodeToString(b[:])
 }
 
+// ShortID identifies public objects without encoding their type or time.
+// Eight random bytes fit in 13 lowercase URL-safe characters. Lowercase
+// avoids case collisions on Windows workspace paths. Authentication uses ID.
+func ShortID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b[:]))
+}
+
+// ValidThreadID accepts both current and previously deployed workspace names.
+func ValidThreadID(id string) bool {
+	if len(id) == 32 {
+		b, err := hex.DecodeString(id)
+		return err == nil && len(b) == 16
+	}
+	if len(id) != 13 || id != strings.ToLower(id) {
+		return false
+	}
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
+	b, err := enc.DecodeString(strings.ToUpper(id))
+	return err == nil && len(b) == 8 && strings.ToLower(enc.EncodeToString(b)) == id
+}
+
 type Provider struct {
 	Name          string   `json:"name"`
 	Version       string   `json:"version,omitempty"`
@@ -42,6 +69,7 @@ type Model struct {
 	Efforts    []string `json:"efforts,omitempty"`
 }
 type Worker struct {
+	ShortThreadIDs           bool       `json:"short_thread_ids,omitempty"`
 	ID                       string     `json:"id"`
 	Name                     string     `json:"name"`
 	Description              string     `json:"description"`
