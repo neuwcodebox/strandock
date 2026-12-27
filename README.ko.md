@@ -84,14 +84,16 @@ strandock thread wait --id THREAD_ID
 strandock thread resume --id THREAD_ID --prompt "발견한 문제의 원인을 조사해 줘"
 ```
 
-반환된 스레드 ID로 처음 선택한 워커에서 이어서 작업하고, 실행 ID로 개별 요청을 추적합니다. 대기는 실행이 끝나거나 사용자 조치가 필요하면 반환되며, 대기만 취소해도 실제 작업은 계속됩니다. 진행과 이벤트 이력은 `thread read`로 조회합니다. 비활성 스레드의 파일은 `strandock thread request-file --id THREAD_ID --file result.txt`로 요청하고 준비되면 `strandock thread read-file --id ARTIFACT_ID --output result.txt`로 받습니다. 옵션은 `--help`, 자동화에는 `--json`을 사용합니다. 턴이 끝난 뒤 백그라운드 작업이 남아 있으면 상태를 확인하고 종료한 다음 같은 스레드에서 새 실행을 시작합니다.
+반환된 스레드 ID로 처음 선택한 워커에서 이어서 작업하고, 실행 ID로 개별 요청을 추적합니다. 대기는 실행이 끝나거나 사용자 조치가 필요하면 반환되며, 대기만 취소해도 실제 작업은 계속됩니다. 진행과 이벤트 이력은 `thread read`로 조회합니다.
+
+시작할 때 로컬 파일은 `--attach PATH` (또는 `--attach WORKSPACE_PATH=LOCAL_PATH`)를 반복해 첨부합니다. 비활성 스레드의 파일은 `strandock thread request-file --id THREAD_ID --file result.txt`로 요청하고 준비되면 `strandock thread read-file --id ARTIFACT_ID --output result.txt`로 받습니다. 디렉터리는 `--archive`, 작업 공간 전체는 `--file . --archive`로 ZIP 파일을 요청합니다. MCP 산출물 조회는 운영자 인증이 필요한 다운로드 링크를 반환합니다. 대용량 입력은 CLI 또는 HTTP 바이너리 업로드 API로 전송합니다. 프록시 호환을 위해 업로드 요청은 최대 16 MiB씩 나누고, MCP 요청에서는 업로드 ID를 참조합니다. 옵션은 `--help`, 자동화에는 `--json`을 사용합니다. 턴이 끝난 뒤 백그라운드 작업이 남아 있으면 상태를 확인하고 종료한 다음 같은 스레드에서 새 실행을 시작합니다.
 
 ## 운영
 
 - **접근 권한.** 에이전트는 워커 사용자 계정의 권한으로 실행됩니다. 스스로 작업을 시작해도 되는 클라이언트에만 직접 실행 권한을 부여하고, 운영자의 명시적 승인이 필요하면 초안 전용 권한을 사용합니다. 검토 링크는 초안이나 에이전트 요청을 식별합니다. 운영자는 관리자 토큰으로 `/operator`에서 패스키를 등록해 로그인하거나, 토큰으로 개별 요청을 검토하고 접근을 복구할 수 있습니다.
 - **알림.** CLI 환경에 `STRANDOCK_WEBHOOK_SECRET`을 설정하고 `strandock admin hook --id default --url https://receiver.example/hook`으로 서명된 웹훅을 등록합니다. 스레드를 조회하면 결과와 알림 전달 상태를 확인할 수 있습니다.
 - **업데이트.** `STRANDOCK_VERSION`을 지정하고 `docker compose pull && docker compose up -d`를 실행합니다. 워커는 릴리스 서명을 확인하고 안전한 시점에 갱신합니다. 용량과 보존 설정은 `strandock worker configure worker`로 변경하고, 재시작이 필요하면 `strandock worker service restart`를 사용합니다.
-- **저장과 백업.** 기본값은 동시 실행 32개, 작업 공간 20 GiB, 비활성 파일 보존 30일입니다. 서버를 중지한 상태에서 볼륨을 백업하고 워커 설정, 로컬 상태, 작업 공간과 에이전트 세션도 보존합니다. 스레드는 처음 선택한 워커에 남습니다.
+- **저장과 백업.** 기본값은 동시 실행 32개, 작업 공간 20 GiB, 비활성 파일 보존 30일입니다. 업로드된 입력은 24시간 또는 활성 작업이 필요한 동안, 회수한 산출물은 30일간 보존합니다. 서버를 중지한 상태에서 볼륨을 백업하고 워커 설정, 로컬 상태, 작업 공간과 에이전트 세션도 보존합니다. 스레드는 처음 선택한 워커에 남습니다.
 
 ## 문서
 

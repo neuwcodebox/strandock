@@ -28,7 +28,10 @@ var searchFunctionErr = sqlite.RegisterDeterministicScalarFunction("strandock_lo
 	return nil, nil
 })
 
-type DB struct{ db *sql.DB }
+type DB struct {
+	db   *sql.DB
+	path string
+}
 type Tx struct{ tx *sql.Tx }
 
 func Open(path string) (*DB, error) {
@@ -61,9 +64,10 @@ func Open(path string) (*DB, error) {
 		return nil, err
 	}
 	_ = os.Chmod(path, 0600)
-	return &DB{db}, nil
+	return &DB{db: db, path: path}, nil
 }
-func (d *DB) Close() error { return d.db.Close() }
+func (d *DB) Directory() string { return filepath.Dir(d.path) }
+func (d *DB) Close() error      { return d.db.Close() }
 func (d *DB) Update(ctx context.Context, f func(*Tx) error) error {
 	tx, err := d.db.BeginTx(ctx, nil)
 	if err != nil {

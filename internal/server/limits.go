@@ -72,6 +72,20 @@ func (c *Core) acceptWorkerEvents(t *store.Tx, id string, events []protocol.Even
 			}
 		}
 		if event.Type == "thread.artifact_ready" || event.Type == "thread.artifact_failed" {
+			// A previously dispatched artifact command can survive worker
+			// rollback. Reject a legacy inline response as a clear terminal
+			// request failure, without wedging that older worker's event queue.
+			if event.Type == "thread.artifact_ready" && !w.Info.FileTransfer {
+				var response artifactResponse
+				if json.Unmarshal(event.Data, &response) == nil && !response.Streamed {
+					var req artifactRequest
+					if err := t.Get("artifact_requests", response.ID, &req); err == nil && req.Mode != "" &&
+						req.WorkerID == event.WorkerID && req.ThreadID == event.ThreadID && req.ExecutionID == event.ExecutionID && req.CommandID == response.CommandID {
+						event.Type = "thread.artifact_failed"
+						event.Data, _ = json.Marshal(artifactResponse{ID: response.ID, CommandID: response.CommandID, Reason: "worker no longer supports binary transfer; retry after updating"})
+					}
+				}
+			}
 			_, response, err := artifactEventContext(t, event)
 			if errors.Is(err, store.ErrNotFound) {
 				reply.EventAcks = append(reply.EventAcks, event.ID)

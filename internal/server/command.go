@@ -70,6 +70,7 @@ func relevantControl(kind string, x protocol.Control) protocol.Control {
 	switch kind {
 	case "artifact":
 		ctl.FilePath = x.FilePath
+		ctl.ArtifactMode = x.ArtifactMode
 	case "answer", "approve":
 		ctl.QuestionID = x.QuestionID
 		ctl.Answer = x.Answer
@@ -79,6 +80,20 @@ func relevantControl(kind string, x protocol.Control) protocol.Control {
 		ctl.Scope = x.Scope
 	}
 	return ctl
+}
+
+// The capability is checked again at dispatch, not just at admission:
+// a worker may have restarted with an older binary while a command waited.
+func requiresFileTransfer(cmd protocol.Command) bool {
+	if cmd.Kind == "artifact" && cmd.Control.ArtifactMode != "" {
+		return true
+	}
+	for _, f := range cmd.Files {
+		if f.BlobID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // A legacy oversized command may not be deliverable. Isolate its failure rather
@@ -99,7 +114,7 @@ func (c *Core) rejectOversizedCommand(t *store.Tx, cmd protocol.Command) error {
 		// Backfill an issued legacy command instead of trusting an unsolicited worker event.
 		var existing artifactRequest
 		if err := t.Get("artifact_requests", cmd.Control.RequestID, &existing); errors.Is(err, store.ErrNotFound) {
-			if err = t.Put("artifact_requests", cmd.Control.RequestID, artifactRequest{ID: cmd.Control.RequestID, CommandID: cmd.ID, WorkerID: cmd.Thread.WorkerID, ThreadID: cmd.Thread.ID, ExecutionID: cmd.ExecutionID, Path: cmd.Control.FilePath, CreatedAt: c.now()}); err != nil {
+			if err = t.Put("artifact_requests", cmd.Control.RequestID, artifactRequest{ID: cmd.Control.RequestID, CommandID: cmd.ID, WorkerID: cmd.Thread.WorkerID, ThreadID: cmd.Thread.ID, ExecutionID: cmd.ExecutionID, Path: cmd.Control.FilePath, Mode: cmd.Control.ArtifactMode, CreatedAt: c.now()}); err != nil {
 				return err
 			}
 		} else if err != nil {
@@ -120,6 +135,7 @@ type artifactRequest struct {
 	ThreadID    string
 	ExecutionID string
 	Path        string
+	Mode        string
 	CreatedAt   time.Time
 }
 type controlRecord struct {
@@ -131,11 +147,15 @@ type controlRecord struct {
 	CreatedAt   time.Time
 }
 type artifactResponse struct {
-	ID        string `json:"id"`
-	CommandID string `json:"command_id"`
-	Name      string `json:"name"`
-	Data      []byte `json:"data"`
-	Reason    string `json:"reason"`
+	ID          string `json:"id"`
+	CommandID   string `json:"command_id"`
+	Name        string `json:"name"`
+	Data        []byte `json:"data"`
+	Reason      string `json:"reason"`
+	Streamed    bool   `json:"streamed,omitempty"`
+	Size        int64  `json:"size,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	DownloadURL string `json:"download_url,omitempty"`
 }
 
 const requestRetention = 30 * 24 * time.Hour
@@ -177,7 +197,7 @@ func (c *Core) createArtifactRequest(t *store.Tx, cmd protocol.Command) error {
 	if err := c.checkArtifactCapacity(t, cmd.Thread.WorkerID, 1); err != nil {
 		return err
 	}
-	req := artifactRequest{ID: cmd.Control.RequestID, CommandID: cmd.ID, WorkerID: cmd.Thread.WorkerID, ThreadID: cmd.Thread.ID, ExecutionID: cmd.ExecutionID, Path: cmd.Control.FilePath, CreatedAt: c.now()}
+	req := artifactRequest{ID: cmd.Control.RequestID, CommandID: cmd.ID, WorkerID: cmd.Thread.WorkerID, ThreadID: cmd.Thread.ID, ExecutionID: cmd.ExecutionID, Path: cmd.Control.FilePath, Mode: cmd.Control.ArtifactMode, CreatedAt: c.now()}
 	return t.Put("artifact_requests", req.ID, req)
 }
 
@@ -232,8 +252,21 @@ func artifactEventContext(t *store.Tx, e protocol.Event) (artifactRequest, artif
 	if req.CommandID != response.CommandID || req.WorkerID != e.WorkerID || req.ThreadID != e.ThreadID || req.ExecutionID != e.ExecutionID {
 		return req, response, problem("invalid", "artifact response does not match issued command")
 	}
-	if e.Type == "thread.artifact_ready" && (strings.ReplaceAll(response.Name, "\\", "/") != req.Path || len(response.Data) > 1<<20) {
-		return req, response, problem("invalid", "artifact name or size does not match issued command")
+	if e.Type == "thread.artifact_ready" {
+		if strings.ReplaceAll(response.Name, "\\", "/") != binaryFileName(req.Path, req.Mode) || response.Streamed != (req.Mode != "") {
+			return req, response, problem("invalid", "artifact name or mode does not match issued command")
+		}
+		if response.Streamed {
+			var blob binaryRecord
+			if err := t.Get("binary", "artifact:"+req.ID, &blob); err != nil {
+				return req, response, err
+			}
+			if blob.WorkerID != req.WorkerID || blob.CommandID != req.CommandID || blob.Size != response.Size || blob.SHA256 != response.SHA256 || response.Data != nil {
+				return req, response, problem("invalid", "artifact binary metadata does not match verified upload")
+			}
+		} else if len(response.Data) > 1<<20 {
+			return req, response, problem("invalid", "inline artifact exceeds size limit")
+		}
 	}
 	if e.Type == "thread.artifact_failed" && (response.Reason == "" || len(response.Reason) > 4096) {
 		return req, response, problem("invalid", "invalid artifact failure")

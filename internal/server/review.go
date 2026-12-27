@@ -42,6 +42,8 @@ type reviewPage struct {
 	Revision, PasskeyURL, ScriptURL                      string
 	Passkeys                                             []operatorPasskey
 	BackURL                                              string
+	Download                                             bool
+	DownloadURL                                          string
 }
 
 var reviewTemplate = template.Must(template.New("review").Parse(`<!doctype html>
@@ -98,11 +100,11 @@ button { border:1px solid GrayText; border-radius:.4rem; background:Canvas; colo
 </section><script src="{{.ScriptURL}}" defer></script>
 {{end}}
 {{if .Login}}
-<p>Sign in to view this request. Approval or a response requires a separate action.</p>
+<p>{{if .Download}}Sign in to download this file.{{else}}Sign in to view this request. Approval or a response requires a separate action.{{end}}</p>
 <details {{if not .ScriptURL}}open{{end}}><summary>Review with the operator access token</summary>
 <form method="post"><label for="token">Operator access token</label>
 <input id="token" name="token" type="password" autocomplete="off" required>
-<div class="actions"><button name="action" value="review">Review request</button></div></form></details>
+<div class="actions"><button name="action" value="review">{{if .Download}}Sign in{{else}}Review request{{end}}</button></div></form></details>
 {{end}}
 {{if .Fields}}<dl>{{range .Fields}}<dt>{{.Label}}</dt><dd>{{.Value}}</dd>{{end}}</dl>{{end}}
 {{if .Prompt}}<h2>Instructions</h2><pre>{{.Prompt}}</pre>{{end}}
@@ -129,6 +131,7 @@ button { border:1px solid GrayText; border-radius:.4rem; background:Canvas; colo
 <label for="answer">Provider response</label>{{if .SecretFallback}}<input id="answer" name="answer" type="password" autocomplete="off" placeholder="{{.Hint}}"><p class="muted">This response is masked here but is sent to the provider and stored with the request.</p>{{else}}<textarea id="answer" name="answer" placeholder="{{.Hint}}"></textarea>{{end}}
 <button name="action" value="json">Submit JSON response</button></details>{{end}}
 </form><p class="muted">The response applies to this pending request only.</p>{{end}}
+{{if .DownloadURL}}<p><a href="{{.DownloadURL}}">Download file</a></p>{{end}}
 {{if .BackURL}}<p><a href="{{.BackURL}}">Return to review</a></p>{{end}}
 </main></body></html>`))
 
@@ -231,6 +234,10 @@ func reviewAttachments(files []protocol.FileInput) []reviewAttachment {
 	remaining := 16 << 10
 	out := make([]reviewAttachment, 0, len(files))
 	for _, f := range files {
+		if f.BlobID != "" {
+			out = append(out, reviewAttachment{Path: f.Path, Size: fmt.Sprintf("%d bytes", f.Size), Hash: f.SHA256})
+			continue
+		}
 		hash := sha256.Sum256(f.Data)
 		item := reviewAttachment{Path: f.Path, Size: fmt.Sprintf("%d bytes", len(f.Data)), Hash: hex.EncodeToString(hash[:])}
 		if len(f.Data) <= singlePreview && len(f.Data) <= remaining && utf8.Valid(f.Data) {

@@ -84,14 +84,16 @@ strandock thread wait --id THREAD_ID
 strandock thread resume --id THREAD_ID --prompt "Investigate any problems you found"
 ```
 
-Use the returned Thread ID to resume on the original worker and the Execution ID to track a particular request. Waiting stops when the execution finishes or requires attention; cancelling the wait does not stop the execution. Use `thread read` to inspect progress and event history. To retrieve a file from an inactive thread, run `strandock thread request-file --id THREAD_ID --file result.txt`, then `strandock thread read-file --id ARTIFACT_ID --output result.txt` when it is ready. Use `--help` for options and `--json` for automation. If a turn leaves background work running, check its status and end it before starting another execution on that thread.
+Use the returned Thread ID to resume on the original worker and the Execution ID to track a particular request. Waiting stops when the execution finishes or requires attention; cancelling the wait does not stop the execution. Use `thread read` to inspect progress and event history.
+
+To attach local files on start, repeat `--attach PATH` (or `--attach WORKSPACE_PATH=LOCAL_PATH`). To retrieve a file from an inactive thread, run `strandock thread request-file --id THREAD_ID --file result.txt`, then `strandock thread read-file --id ARTIFACT_ID --output result.txt` when it is ready. Add `--archive` to retrieve a directory as ZIP. Use `--file . --archive` for the entire workspace. MCP artifact results include an operator-authenticated download link. Large inputs use the CLI or HTTP binary upload API, with uploads split into requests of at most 16 MiB for reverse-proxy compatibility; MCP requests reference uploaded file IDs rather than carrying the bytes. Use `--help` for options and `--json` for automation. If a turn leaves background work running, check its status and end it before starting another execution on that thread.
 
 ## Operations
 
 - **Access.** Agents run with the worker user's permissions. Give clients direct-execution credentials only when they may start work on their own, and use draft-only access when an operator must explicitly approve it. Review links identify the draft or provider request. Operators can sign in with a passkey registered under `/operator` using the administrator token, or use that token for a single review or recovery.
 - **Notifications.** With `STRANDOCK_WEBHOOK_SECRET` set in the CLI environment, use `strandock admin hook --id default --url https://receiver.example/hook` to register a signed webhook. Read the thread to retrieve results and check delivery status.
 - **Updates.** Set `STRANDOCK_VERSION` and run `docker compose pull && docker compose up -d`. Workers check signed releases and install an update at a safe point. Use `strandock worker configure worker` to change capacity and retention, and `strandock worker service restart` when a restart is needed.
-- **Storage and backups.** Defaults are 32 concurrent executions, 20 GiB of workspace storage, and 30 days of inactive file retention. Back up the server volume while stopped and keep worker configuration, local state, workspaces, and native provider sessions. Threads stay on their original worker.
+- **Storage and backups.** Defaults are 32 concurrent executions, 20 GiB of workspace storage, and 30 days of inactive file retention. Uploaded input files are retained for 24 hours or while needed by pending work; retrieved artifacts are retained for 30 days. Back up the server volume while stopped and keep worker configuration, local state, workspaces, and native provider sessions. Threads stay on their original worker.
 
 ## Documentation
 

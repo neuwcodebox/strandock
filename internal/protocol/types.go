@@ -71,6 +71,7 @@ type Model struct {
 type Worker struct {
 	ShortThreadIDs           bool       `json:"short_thread_ids,omitempty"`
 	ID                       string     `json:"id"`
+	FileTransfer             bool       `json:"file_transfer,omitempty"`
 	Name                     string     `json:"name"`
 	Description              string     `json:"description"`
 	OS                       string     `json:"os"`
@@ -88,8 +89,11 @@ type Worker struct {
 	Reason                   string     `json:"reason,omitempty"`
 }
 type FileInput struct {
-	Path string `json:"path"`
-	Data []byte `json:"data"`
+	Path   string `json:"path"`
+	Data   []byte `json:"data"`
+	BlobID string `json:"blob_id,omitempty"`
+	Size   int64  `json:"size,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
 }
 type Start struct {
 	Persistent   bool        `json:"persistent,omitempty"`
@@ -106,6 +110,7 @@ type Start struct {
 type Control struct {
 	Persistent        *bool           `json:"persistent,omitempty"`
 	FilePath          string          `json:"file_path,omitempty"`
+	ArtifactMode      string          `json:"artifact_mode,omitempty"`
 	ThreadID          string          `json:"thread_id"`
 	RequestID         string          `json:"request_id"`
 	ExecutionID       string          `json:"execution_id,omitempty"`

@@ -42,6 +42,7 @@ type HTTP struct {
 	responseSlots     map[string]chan struct{}
 	releaseSlots      chan struct{}
 	waitSlots         chan struct{}
+	transferSlots     chan struct{}
 	responseTimeout   time.Duration
 	releaseTimeout    time.Duration
 	downloadMu        sync.Mutex
@@ -78,7 +79,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 			"": make(chan struct{}, 16), "admin": make(chan struct{}, 8),
 			"client": make(chan struct{}, 16), "draft": make(chan struct{}, 8),
 		},
-		releaseSlots: make(chan struct{}, 16), waitSlots: make(chan struct{}, 4), responseTimeout: 45 * time.Second, releaseTimeout: 2 * time.Minute,
+		releaseSlots: make(chan struct{}, 16), waitSlots: make(chan struct{}, 4), transferSlots: make(chan struct{}, 8), responseTimeout: 45 * time.Second, releaseTimeout: 2 * time.Minute,
 		downloadActive: map[string]int{}, workerSessions: newWorkerSessionLimiter(128, 2),
 	}
 	direct, draft := h.mcp(false), h.mcp(true)
@@ -103,6 +104,12 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 	mux.HandleFunc("POST /v1/threads/{id}/answer", h.only("execute", h.control("answer")))
 	mux.HandleFunc("POST /v1/threads/{id}/artifact", h.only("execute", h.control("artifact")))
 	mux.HandleFunc("GET /v1/artifacts/{id}", h.only("execute", h.artifact))
+	mux.HandleFunc("GET /v1/artifacts/{id}/content", h.only("execute", h.artifactContent))
+	mux.HandleFunc("PUT /v1/uploads/{id}", h.putUpload)
+	mux.HandleFunc("GET /v1/worker/uploads/{id}", h.workerUpload)
+	mux.HandleFunc("PUT /v1/worker/artifacts/{id}", h.putArtifact)
+	mux.HandleFunc("GET /download/{id}", h.artifactPage)
+	mux.HandleFunc("POST /download/{id}", h.publicBody(4096, h.artifactLogin))
 	mux.HandleFunc("POST /v1/threads/{id}/approve", h.only("admin", h.control("approve")))
 	mux.HandleFunc("POST /v1/drafts", h.only("read", h.createDraft))
 	mux.HandleFunc("GET /v1/drafts/{id}", h.only("read", h.getDraft))
@@ -147,6 +154,10 @@ func (h *HTTP) serveResponse(w http.ResponseWriter, r *http.Request, next http.H
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/worker/connect" {
 		// The WebSocket loop has its own per-poll read/write deadline.
 		next.ServeHTTP(w, r)
+		return
+	}
+	if binaryRoute(r) {
+		h.transferResponse(w, r, next)
 		return
 	}
 	slots, timeout := h.responseSlots[h.role(r)], h.responseTimeout
@@ -533,7 +544,11 @@ func (h *HTTP) releaseFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *HTTP) artifact(w http.ResponseWriter, r *http.Request) {
-	v, e := h.core.artifact(r.Context(), r.PathValue("id"))
+	v, data, e := h.artifactMetadata(r, r.PathValue("id"))
+	if e == nil && v.Type == "thread.artifact_ready" && (data.Streamed || r.URL.Query().Get("metadata") == "1") {
+		data.Data = nil
+		v.Data, _ = json.Marshal(data)
+	}
 	reply(w, v, e)
 }
 

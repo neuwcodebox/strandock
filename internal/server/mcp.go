@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"reflect"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -22,6 +23,10 @@ type threadListArgs struct {
 type draftArgs struct {
 	Start  *protocol.Start   `json:"start,omitempty"`
 	Resume *protocol.Control `json:"resume,omitempty"`
+}
+type artifactRead struct {
+	ID     string `json:"id"`
+	Inline bool   `json:"inline,omitempty"`
 }
 type draftRead struct {
 	ID string `json:"id"`
@@ -114,11 +119,30 @@ func (h *HTTP) mcp(draftOnly bool) http.Handler {
 		return d, err
 	})
 	if !draftOnly {
-		tool(s, "request_artifact", "Request retrieval of a relative regular file from an inactive thread (1 MiB max)", func(ctx context.Context, in protocol.Control) (map[string]string, error) {
+		tool(s, "request_artifact", "Request a file (artifact_mode=download) or ZIP folder (artifact_mode=archive) from an inactive thread. Inline files remain limited to 1 MiB; streamed transfers support 2 GiB.", func(ctx context.Context, in protocol.Control) (map[string]string, error) {
 			e := h.core.Control(ctx, "artifact", in, false)
 			return map[string]string{"artifact_id": in.RequestID}, e
 		})
-		tool(s, "read_artifact", "Read a completed artifact response", func(ctx context.Context, in draftRead) (protocol.Event, error) { return h.core.artifact(ctx, in.ID) })
+		tool(s, "read_artifact", "Read artifact metadata and operator-authenticated download link; set inline=true for legacy small inline file content", func(ctx context.Context, in artifactRead) (protocol.Event, error) {
+			v, e := h.core.artifact(ctx, in.ID)
+			if e != nil || v.Type != "thread.artifact_ready" {
+				return v, e
+			}
+			var data artifactResponse
+			if err := json.Unmarshal(v.Data, &data); err != nil {
+				return v, err
+			}
+			data.DownloadURL = h.operator.publicURL() + "/download/" + url.PathEscape(in.ID)
+			if !data.Streamed {
+				data.Size = int64(len(data.Data))
+				data.SHA256 = digest(string(data.Data))
+			}
+			if !in.Inline {
+				data.Data = nil
+			}
+			v.Data, e = json.Marshal(data)
+			return v, e
+		})
 
 		tool(s, "answer_question", "Answer a non-approval pending question", func(ctx context.Context, in protocol.Control) (map[string]bool, error) {
 			e := h.core.Control(ctx, "answer", in, false)
