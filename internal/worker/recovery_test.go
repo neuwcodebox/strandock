@@ -787,3 +787,160 @@ func TestConditionalCancellationReconcilesTurnBeforeStopOrContinuation(t *testin
 		})
 	}
 }
+
+type prelaunchShutdownEngine struct {
+	entered                chan struct{}
+	recovered              chan provider.Run
+	previous, launchIntent bool
+}
+
+func (e prelaunchShutdownEngine) Probe(context.Context) protocol.Provider {
+	return protocol.Provider{Name: "codex", Ready: true}
+}
+func (e prelaunchShutdownEngine) Open(context.Context) (provider.Session, error) {
+	return prelaunchShutdownSession{e}, nil
+}
+
+type prelaunchShutdownSession struct{ engine prelaunchShutdownEngine }
+
+func (s prelaunchShutdownSession) Close() error                                    { return nil }
+func (s prelaunchShutdownSession) Control(context.Context, protocol.Command) error { return nil }
+func (s prelaunchShutdownSession) InterruptExecution(_ context.Context, _ protocol.Command, accept func() error) error {
+	return accept()
+}
+func (s prelaunchShutdownSession) Run(ctx context.Context, r provider.Run, emit provider.Emit) error {
+	if r.Recovery {
+		s.engine.recovered <- r
+		if r.BeforeLaunch == nil {
+			return errors.New("missing durable launch callback")
+		}
+		// A native adapter has now confirmed prelaunch in its authoritative
+		// history. The Worker provides the persisted facts, not a replay decision.
+		if err := r.BeforeLaunch(); err != nil {
+			return err
+		}
+		if err := emit("thread.execution.started", "", map[string]string{"native_id": "native"}); err != nil {
+			return err
+		}
+		return emit("thread.execution.completed", "new-turn", map[string]string{"result": "recovered prelaunch"})
+	}
+	if !r.LaunchNotAttempted || r.BeforeLaunch == nil {
+		return errors.New("fresh execution missing launch boundary")
+	}
+	if s.engine.previous || s.engine.launchIntent {
+		if err := emit("thread.execution.started", "", map[string]string{"native_id": "native"}); err != nil {
+			return err
+		}
+	}
+	if s.engine.launchIntent {
+		if err := r.BeforeLaunch(); err != nil {
+			return err
+		}
+	}
+	close(s.engine.entered)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestWorkerRestartPreservesPrelaunchBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		previous, launchIntent bool
+	}{
+		{name: "before-native-thread-created"},
+		{name: "resume-before-native-dispatch", previous: true},
+		{name: "resume-after-launch-intent", previous: true, launchIntent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			cfg := config.Defaults(root)
+			cfg.ID = "worker"
+			if err := os.MkdirAll(cfg.WorkspaceRoot, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, "worker.sqlite")
+			db, err := store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			firstCtx, shutdown := context.WithCancel(ctx)
+			defer shutdown()
+			engine := prelaunchShutdownEngine{entered: make(chan struct{}), recovered: make(chan provider.Run, 1), previous: tc.previous, launchIntent: tc.launchIntent}
+			engines := map[string]provider.Engine{"codex": engine}
+			w := New(cfg, db, engines, "test", slog.Default())
+			th := protocol.Thread{ID: protocol.ID(), WorkerID: cfg.ID, ExecutionID: "new-exec", Provider: "codex", State: "queued"}
+			cmd := protocol.Command{ID: "cmd", ExecutionID: th.ExecutionID, Thread: th, Kind: "start", Prompt: "original request", Files: []protocol.FileInput{{Path: "input.txt", Data: []byte("original")}}}
+			if tc.previous {
+				old := th
+				old.ExecutionID = "old-exec"
+				old.NativeID = "native"
+				old.TurnID = "old-turn"
+				old.State = "completed"
+				old.FilesAvailable = true
+				dir := filepath.Join(cfg.WorkspaceRoot, th.ID)
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Update(ctx, func(t *store.Tx) error { return t.Put("local_threads", th.ID, localThread{Thread: old, Path: dir}) }); err != nil {
+					t.Fatal(err)
+				}
+				cmd.Kind = "resume"
+				cmd.Files = nil
+			}
+			if err := w.accept(ctx, protocol.Reply{Commands: []protocol.Command{cmd}}); err != nil {
+				t.Fatal(err)
+			}
+			w.schedule(firstCtx)
+			select {
+			case <-engine.entered:
+			case <-ctx.Done():
+				t.Fatal("prelaunch boundary did not execute")
+			}
+			shutdown()
+			w.wg.Wait()
+			var rec record
+			if err := db.Update(ctx, func(tx *store.Tx) error { return tx.Get("commands", cmd.ID, &rec) }); err != nil {
+				t.Fatal(err)
+			}
+			if rec.State != "running" || rec.LaunchPending == tc.launchIntent || tc.previous && (rec.PreviousTurnID != "old-turn") {
+				t.Fatalf("wrong durable launch boundary: %+v", rec)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w = New(cfg, db, engines, "test", slog.Default())
+			if err := w.reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			w.schedule(ctx)
+			w.wg.Wait()
+			select {
+			case r := <-engine.recovered:
+				if r.LaunchNotAttempted == tc.launchIntent || r.Prompt != "original request" || tc.previous && r.PreviousTurnID != "old-turn" {
+					t.Fatalf("lost recovery facts: %+v", r)
+				}
+			default:
+				t.Fatal("recovery never ran")
+			}
+			var loc localThread
+			if err := db.Update(ctx, func(tx *store.Tx) error { return tx.Get("local_threads", th.ID, &loc) }); err != nil {
+				t.Fatal(err)
+			}
+			if loc.Thread.State != "completed" {
+				t.Fatalf("prelaunch recovery did not complete: %+v", loc)
+			}
+			if !tc.previous {
+				if b, err := os.ReadFile(filepath.Join(loc.Path, "input.txt")); err != nil || string(b) != "original" {
+					t.Fatalf("prelaunch staging lost: %q %v", b, err)
+				}
+			}
+		})
+	}
+}

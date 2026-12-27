@@ -70,6 +70,8 @@ func reserveQueue(limits, usage map[string]queueBudget, r record) bool {
 func (r *record) compact() {
 	r.State = "done"
 	r.CancelOnly = false
+	r.LaunchPending = false
+	r.PreviousTurnID = ""
 	r.Command.Prompt = ""
 	r.Command.Files = nil
 	r.Command.Control = protocol.Control{}

@@ -197,6 +197,7 @@ func (s *session) activeChildren() []string {
 
 type recoveredItem struct {
 	ID       string                     `json:"id"`
+	ClientID string                     `json:"clientId"`
 	Type     string                     `json:"type"`
 	Text     string                     `json:"text"`
 	Phase    string                     `json:"phase"`
@@ -205,9 +206,12 @@ type recoveredItem struct {
 	Agents   map[string]json.RawMessage `json:"agentsStates"`
 }
 type recoveredTurn struct {
-	ID     string          `json:"id"`
-	Status string          `json:"status"`
-	Items  []recoveredItem `json:"items"`
+	ID         string          `json:"id"`
+	RootTurnID string          `json:"rootTurnId"`
+	ItemsView  string          `json:"itemsView"`
+	Status     string          `json:"status"`
+	Error      json.RawMessage `json:"error"`
+	Items      []recoveredItem `json:"items"`
 }
 
 type recoveredThread struct {
@@ -235,6 +239,78 @@ func (s *session) restoreOwnedItems(turn recoveredTurn) {
 		}
 	}
 }
+
+// Codex's turn/start clientUserMessageId is persisted on the userMessage
+// item as clientId. It identifies a Turn even when its start response was lost.
+func (t recoveredTurn) hasExecutionInput(execution string) bool {
+	if execution == "" {
+		return false
+	}
+	for _, item := range t.Items {
+		if item.Type == "userMessage" && (item.ClientID == execution || strings.HasPrefix(item.ClientID, execution+":")) {
+			return true
+		}
+	}
+	return false
+}
+
+func recoveredTurnOwned(turns []recoveredTurn, latest *recoveredTurn, th protocol.Thread) bool {
+	if latest == nil || latest.ID == "" {
+		return false
+	}
+	if latest.ID == th.TurnID || latest.hasExecutionInput(th.ExecutionID) {
+		return true
+	}
+	if latest.RootTurnID == "" {
+		return false
+	}
+	// Automatic continuation Turns may use the root of the authorized
+	// execution's chain rather than repeating its client message ID.
+	for _, turn := range turns {
+		if turn.ID == th.TurnID || turn.hasExecutionInput(th.ExecutionID) {
+			root := turn.RootTurnID
+			if root == "" {
+				root = turn.ID
+			}
+			if latest.RootTurnID == root {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Older App Servers omitted client message and root identities. Only an
+// immediate successor of this execution's already journaled Turn can be
+// observed under that legacy contract, and no explicit foreign client/chain
+// identity or partially loaded item list may contradict the association.
+func legacyActiveTurnOwned(turns []recoveredTurn, latest *recoveredTurn, th protocol.Thread) bool {
+	if th.TurnID == "" || latest == nil || latest.ID == "" || len(turns) < 2 || turns[len(turns)-2].ID != th.TurnID || latest.RootTurnID != "" || latest.ItemsView != "" && latest.ItemsView != "full" {
+		return false
+	}
+	for _, item := range latest.Items {
+		if item.Type == "userMessage" && item.ClientID != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func prelaunchConfirmed(live recoveredThread, latest *recoveredTurn, r provider.Run) bool {
+	if live.Thread.Status.Type != "idle" {
+		return false
+	}
+	if r.LaunchNotAttempted && (r.PreviousTurnID == "" || latest != nil && latest.ID == r.PreviousTurnID) {
+		// The Worker persisted the pre-dispatch boundary. An idle, previous
+		// native Turn cannot contain this request's side effects.
+		return true
+	}
+	// includeTurns=true must supply the native turn list. An explicitly empty
+	// list on an idle thread with no prior/current Turn to lose proves the
+	// session never executed a Turn; omitted history is not empty history.
+	return latest == nil && live.Thread.Turns != nil && r.Thread.TurnID == "" && r.PreviousTurnID == ""
+}
+
 func (t recoveredTurn) finalText() string {
 	result := ""
 	for _, item := range t.Items {
@@ -247,7 +323,10 @@ func (t recoveredTurn) finalText() string {
 
 type rawThread struct {
 	Thread struct {
-		ID string `json:"id"`
+		ID     string `json:"id"`
+		Status struct {
+			Type string `json:"type"`
+		} `json:"status"`
 	} `json:"thread"`
 	Model  string `json:"model"`
 	Effort string `json:"reasoningEffort"`
@@ -311,6 +390,11 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	if r.Thread.NativeID != "" && th.Thread.ID != r.Thread.NativeID {
 		return errors.New("provider resumed a different native thread")
 	}
+	if !r.Recovery && r.Thread.NativeID != "" && th.Thread.Status.Type == "active" {
+		// turn/start can add input to a native Turn that is already active.
+		// A new Strandock execution must not silently become that Turn's input.
+		return errors.New("native thread already has an active Turn; inspect its existing work before resuming")
+	}
 	s.mu.Lock()
 	s.nativeID = th.Thread.ID
 	s.mu.Unlock()
@@ -334,6 +418,10 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 			if i == len(live.Thread.Turns)-1 {
 				latest = t
 			}
+		}
+		owned := recoveredTurnOwned(live.Thread.Turns, latest, r.Thread)
+		if !owned && live.Thread.Status.Type == "active" && !r.LaunchNotAttempted {
+			owned = legacyActiveTurnOwned(live.Thread.Turns, latest, r.Thread)
 		}
 		if r.CancelOnly && r.CancelTurnID != "" && (latest == nil || latest.ID != r.CancelTurnID) {
 			if r.RejectCancellation == nil {
@@ -360,11 +448,14 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 				s.cancelExecution()
 			}
 			// This mode is recovered from a durable stop marker. It must
-			// never issue turn/start or wait for a model-generated report.
-			if live.Thread.Status.Type == "active" && latest == nil {
-				return fmt.Errorf("%w: active native turn could not be identified", provider.ErrCancellationUnconfirmed)
+			// never issue turn/start or interrupt work of another execution.
+			if !owned {
+				if r.LaunchNotAttempted || prelaunchConfirmed(live, latest, r) {
+					return emit("thread.execution.interrupted", "", map[string]string{"reason": "execution interrupted before native launch"})
+				}
+				return fmt.Errorf("%w: native Turn could not be attributed to this execution", provider.ErrCancellationUnconfirmed)
 			}
-			if latest != nil && (live.Thread.Status.Type == "active" || latest.ID == r.Thread.TurnID) {
+			if latest != nil {
 				s.restoreOwnedItems(*latest)
 				s.setObservedTurn(latest.ID)
 				if latest.ID != r.Thread.TurnID {
@@ -376,12 +467,10 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 			return s.finishRecoveredCancellation(ctx, th.Thread.ID, emit)
 		}
 		if live.Thread.Status.Type == "active" {
-			if latest == nil {
-				return errors.New("active native turn cannot be identified safely")
+			if !owned {
+				return errors.New("active native Turn cannot be attributed to this execution; inspect existing work before resuming")
 			}
-			if latest.ID == r.Thread.TurnID {
-				s.restoreOwnedItems(*latest)
-			}
+			s.restoreOwnedItems(*latest)
 			s.setObservedTurn(latest.ID)
 			if latest.ID != r.Thread.TurnID {
 				// A native start may have succeeded just before the Worker
@@ -394,21 +483,37 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 			if err := s.applyRecoveredCancellation(ctx); err != nil {
 				return err
 			}
-			return s.observe(ctx, th.Thread.ID, emit, latest)
+			return s.observe(ctx, th.Thread.ID, r.Thread.ExecutionID, emit, latest)
 		}
-		// A persisted completed Turn may still own a background job. Recover
-		// its recorded result rather than launching the original request again.
-		if latest != nil && latest.ID == r.Thread.TurnID && latest.Status == "completed" && latest.finalText() != "" {
+		// The start response can be lost even when the native Turn already
+		// finished. Recover the recorded outcome (including an interrupted or
+		// failed Turn) and its background ownership without replaying the input.
+		if owned &&
+			(latest.Status == "completed" || latest.Status == "failed" || latest.Status == "interrupted") {
+			s.restoreOwnedItems(*latest)
 			s.setObservedTurn(latest.ID)
+			if latest.ID != r.Thread.TurnID {
+				if err := emit("turn.started", latest.ID, map[string]string{"native_id": th.Thread.ID}); err != nil {
+					return err
+				}
+			}
 			if err := s.applyRecoveredCancellation(ctx); err != nil {
 				return err
 			}
-			return s.observe(ctx, th.Thread.ID, emit, latest)
+			return s.observe(ctx, th.Thread.ID, r.Thread.ExecutionID, emit, latest)
+		}
+		if owned || !prelaunchConfirmed(live, latest, r) {
+			// Even a fully loaded prior Turn does not establish that an
+			// attempted new request never had an external effect before the
+			// native transport failed. Do not infer absence from missing history.
+			if latest != nil && r.PreviousTurnID != "" && latest.ID == r.PreviousTurnID {
+				return errors.New("native history ends at the previous execution but dispatch of this request was not ruled out; inspect existing work before resuming")
+			}
+			return errors.New("native execution outcome could not be attributed safely; inspect existing work before resuming")
 		}
 		if strings.TrimSpace(r.Prompt) == "" {
-			return errors.New("original recovery request unavailable; native continuation not authorized")
+			return errors.New("original request unavailable for prelaunch recovery")
 		}
-		r.Prompt = "Recover the previous authorized task. Inspect the existing workspace and existing external effects before doing anything; NEVER repeat a potentially committed side effect if its state is uncertain. Continue safe remaining work, or report a genuine blocker. Original request:\n" + r.Prompt
 	}
 	prompt := r.Prompt + "\n\nComplete the requested outcome and verify it when possible. Resolve routine decisions within the user's scope; ask only for truly necessary information or permission. Report what was done, evidence and any remaining blocker. Do not claim completion of unfinished work. The final report must include status, summary (return the requested actual answer here), evidence (what was actually verified), and retained_background (true only when the user requested a continuing service and you verified readiness)."
 	turnParams := map[string]any{"threadId": th.Thread.ID, "cwd": r.Dir, "input": []map[string]string{{"type": "text", "text": prompt}}, "clientUserMessageId": r.Thread.ExecutionID}
@@ -428,6 +533,12 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	if s.wasCancelled() {
 		s.launchMu.Unlock()
 		return emit("thread.execution.interrupted", "", map[string]string{"reason": "execution interrupted before turn start"})
+	}
+	if r.BeforeLaunch != nil {
+		if err := r.BeforeLaunch(); err != nil {
+			s.launchMu.Unlock()
+			return fmt.Errorf("persist native launch intent: %w", err)
+		}
 	}
 	call, cancel := context.WithTimeout(ctx, 60*time.Second)
 	err = s.rpc.call(call, "turn/start", turnParams, &tr)
@@ -458,7 +569,7 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 			return err
 		}
 	}
-	return s.observe(ctx, th.Thread.ID, emit, nil)
+	return s.observe(ctx, th.Thread.ID, r.Thread.ExecutionID, emit, nil)
 }
 
 type notice struct {
@@ -513,13 +624,16 @@ func lateCommandFailure(id, kind, status string, exitCode *int) string {
 	return bounded(reason)
 }
 
-func (s *session) observe(ctx context.Context, thread string, emit provider.Emit, initial *recoveredTurn) error {
+func (s *session) observe(ctx context.Context, thread, execution string, emit provider.Emit, initial *recoveredTurn) error {
 	var result, terminal, goal string
 	_, announcedTurn := s.native()
 	var terminalAt time.Time
 	if initial != nil && (initial.Status == "completed" || initial.Status == "failed" || initial.Status == "interrupted") {
 		terminal = initial.Status
 		result = initial.finalText()
+		if terminal == "failed" && len(initial.Error) > 0 && string(initial.Error) != "null" {
+			result = string(initial.Error)
+		}
 		terminalAt = time.Now()
 	}
 	var lastIncomplete string
@@ -571,7 +685,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 		return nil
 	}
 	nativeBackgroundObserved := false
-	var retryAt time.Time
+	var usage usageRecovery
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
@@ -709,39 +823,21 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				continue
 			}
 			if !s.wasCancelled() && goal == "usageLimited" {
-				if retryAt.IsZero() {
-					var limits struct {
-						RateLimits struct {
-							Primary *struct {
-								ResetsAt *int64 `json:"resetsAt"`
-							} `json:"primary"`
-						} `json:"rateLimits"`
-					}
-					qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					err := s.rpc.call(qctx, "account/rateLimits/read", map[string]string{"threadId": thread}, &limits)
-					cancel()
-					if err == nil && limits.RateLimits.Primary != nil && limits.RateLimits.Primary.ResetsAt != nil {
-						retryAt = time.Unix(*limits.RateLimits.Primary.ResetsAt, 0)
-						if retryAt.After(time.Now()) {
-							_ = emit("thread.execution.retry_wait", active, map[string]string{"reason": "provider usage limit; waiting for reset", "retry_at": retryAt.UTC().Format(time.RFC3339)})
-						}
-					}
+				waiting, err := s.recoverUsage(ctx, thread, active, &usage, emit)
+				if err != nil {
+					return err
 				}
-				if retryAt.After(time.Now()) {
+				if waiting {
 					continue
 				}
-				if !retryAt.IsZero() {
-					qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					err := s.rpc.call(qctx, "thread/goal/set", map[string]any{"threadId": thread, "status": "active", "origin": "automatic"}, nil)
-					cancel()
-					if err == nil {
-						goal = "active"
-						retryAt = time.Time{}
-						continue
-					}
-				}
+			} else {
+				usage = usageRecovery{}
 			}
 			goalBlocked := !s.wasCancelled() && (goal == "usageLimited" || goal == "budgetLimited" || goal == "paused" || goal == "blocked")
+			goalBlockReason := "provider goal " + goal
+			if usage.block != "" {
+				goalBlockReason = usage.block
+			}
 			for _, id := range s.activeChildren() {
 				var state struct {
 					Thread struct {
@@ -806,7 +902,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 						backgroundReported = true
 					}
 					if goalBlocked && !finishedReported {
-						if err := emit("thread.execution.blocked", active, map[string]string{"reason": "provider goal " + goal, "result": bounded(result)}); err != nil {
+						if err := emit("thread.execution.blocked", active, map[string]string{"reason": goalBlockReason, "result": bounded(result)}); err != nil {
 							return err
 						}
 						finishedReported = true
@@ -871,7 +967,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 			kind, summary, reason := "", result, ""
 			switch {
 			case goalBlocked:
-				kind, reason = "thread.execution.blocked", "provider goal "+goal
+				kind, reason = "thread.execution.blocked", goalBlockReason
 			case terminal == "interrupted" || s.wasCancelled():
 				kind = "thread.execution.interrupted"
 			case terminal != "completed":
@@ -926,7 +1022,7 @@ func (s *session) observe(ctx context.Context, thread string, emit provider.Emit
 				return emit("thread.execution.interrupted", active, map[string]string{"reason": "execution interrupted before continuation"})
 			}
 			qctx, cancel = context.WithTimeout(ctx, 60*time.Second)
-			err := s.rpc.call(qctx, "turn/start", map[string]any{"threadId": thread, "input": []map[string]string{{"type": "text", "text": msg}}, "outputSchema": completionSchema()}, &next)
+			err := s.rpc.call(qctx, "turn/start", map[string]any{"threadId": thread, "input": []map[string]string{{"type": "text", "text": msg}}, "outputSchema": completionSchema(), "clientUserMessageId": execution + ":" + protocol.ID()}, &next)
 			cancel()
 			if err == nil && next.Turn.ID != "" {
 				s.setTurn(next.Turn.ID)
@@ -1220,7 +1316,10 @@ func (s *session) InterruptExecution(ctx context.Context, cmd protocol.Command, 
 	}
 	s.cancelExecution()
 	s.launchMu.Unlock()
-	if native == "" {
+	if native == "" || turn == "" {
+		// Setup/recovery has not established a Turn belonging to the
+		// execution. Keep the accepted stop and let Run verify ownership
+		// before touching any native goal, Turn or background process.
 		return nil
 	}
 	return s.interruptNative(ctx, native, turn, true)

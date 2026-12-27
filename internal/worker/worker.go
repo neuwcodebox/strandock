@@ -32,6 +32,10 @@ type record struct {
 	State      string
 	NeedsAck   bool
 	CancelOnly bool
+	// A positive marker proves the original native Turn has not been sent.
+	// Missing/false is deliberately uncertain for journals from older Workers.
+	LaunchPending  bool   `json:",omitempty"`
+	PreviousTurnID string `json:",omitempty"`
 }
 type localThread struct {
 	Thread protocol.Thread
@@ -205,6 +209,25 @@ func (w *Worker) reconcile(ctx context.Context) error {
 						if e != nil {
 							return e
 						}
+					}
+				}
+				if r.State == "done" && !cancelled && r.LaunchPending && found && loc.Thread.ExecutionID == r.Command.ExecutionID && loc.Thread.NativeID == "" && protocol.Active(loc.Thread.State) && loc.Thread.FilesAvailable && w.ownedRecoveryPath(loc) && loc.Thread.State != "queued" {
+					// The durable start-state write follows attachment staging. The
+					// provider setup may have died before saving a native ID, but
+					// no model Turn was dispatched. Reuse the prepared workspace.
+					r.State = "pending"
+					r.Command.Kind = "resume"
+					r.Command.Recovery = true
+					r.Command.Thread = loc.Thread
+					r.Command.Files = nil
+					r.Command.ExpiresAt = nil
+					loc.Thread.State = "recovering"
+					loc.Thread.UpdatedAt = time.Now().UTC()
+					if err := t.Put("local_threads", loc.Thread.ID, loc); err != nil {
+						return err
+					}
+					if _, err := t.Append(protocol.NewEvent(w.cfg.ID, loc.Thread.ID, r.Command.ExecutionID, "", "thread.execution.recovering", map[string]string{"reason": "worker restarting before native Turn dispatch"})); err != nil {
+						return err
 					}
 				}
 				if r.State == "done" && !cancelled && !r.Command.Recovery && (!found || loc.Thread.ExecutionID != r.Command.ExecutionID || loc.Thread.State == "queued" && loc.Thread.NativeID == "") {
@@ -565,6 +588,9 @@ func (w *Worker) claimRecord(ctx context.Context, id string) (record, bool) {
 			return nil
 		}
 		r.State = "running"
+		if r.Command.Thread.Provider == "codex" && !r.Command.Recovery && (r.Command.Kind == "start" || r.Command.Kind == "resume") {
+			r.LaunchPending = true
+		}
 		if e := t.Put("commands", id, r); e != nil {
 			return e
 		}
@@ -640,6 +666,19 @@ func (w *Worker) emit(cmd protocol.Command, kind, turn string, data any) error {
 			case "thread.execution.started", "turn.started":
 				if terminal {
 					break
+				}
+				if kind == "turn.started" {
+					// Provider-observed work is also definitive evidence of launch,
+					// including a Turn recovered from a legacy journal.
+					var rec record
+					if err := t.Get("commands", cmd.ID, &rec); err != nil && !errors.Is(err, store.ErrNotFound) {
+						return err
+					} else if err == nil && rec.LaunchPending {
+						rec.LaunchPending = false
+						if err := t.Put("commands", cmd.ID, rec); err != nil {
+							return err
+						}
+					}
 				}
 				loc.Thread.State = "running"
 				if turn != "" {
@@ -782,6 +821,16 @@ func (w *Worker) run(ctx context.Context, x *running) {
 	th.Effort = cmd.Thread.Effort
 	th.Persistent = cmd.Thread.Persistent
 	if err = w.db.Update(ctx, func(t *store.Tx) error {
+		if cmd.Thread.Provider == "codex" && !cmd.Recovery && loc.Thread.ExecutionID != cmd.ExecutionID {
+			var rec record
+			if err := t.Get("commands", cmd.ID, &rec); err != nil {
+				return err
+			}
+			rec.PreviousTurnID = loc.Thread.TurnID
+			if err := t.Put("commands", cmd.ID, rec); err != nil {
+				return err
+			}
+		}
 		loc.Thread = th
 		if !x.cancelOnly || protocol.Active(loc.Thread.State) || loc.Thread.State == "queued" {
 			loc.Thread.State = "starting"
@@ -842,6 +891,39 @@ func (w *Worker) runProvider(ctx context.Context, x *running, eng provider.Engin
 			}
 			if err == nil {
 				run := r
+				if cmd.Thread.Provider == "codex" {
+					err = w.db.Update(ctx, func(t *store.Tx) error {
+						var rec record
+						if e := t.Get("commands", cmd.ID, &rec); e != nil {
+							return e
+						}
+						run.LaunchNotAttempted, run.PreviousTurnID = rec.LaunchPending, rec.PreviousTurnID
+						return nil
+					})
+					run.BeforeLaunch = func() error {
+						return w.db.Update(ctx, func(t *store.Tx) error {
+							cancelled, _, err := readCancellation(t, cmd.ExecutionID)
+							if err != nil {
+								return err
+							}
+							if cancelled {
+								return context.Canceled
+							}
+							var rec record
+							if err := t.Get("commands", cmd.ID, &rec); err != nil {
+								return err
+							}
+							if rec.State != "running" || rec.Command.ExecutionID != cmd.ExecutionID {
+								return errors.New("native launch journal changed")
+							}
+							if !rec.LaunchPending {
+								return nil
+							}
+							rec.LaunchPending = false
+							return t.Put("commands", cmd.ID, rec)
+						})
+					}
+				}
 				if run.CancelOnly {
 					run.Prompt = ""
 					if expected := run.CancelTurnID; expected != "" {
@@ -875,7 +957,9 @@ func (w *Worker) runProvider(ctx context.Context, x *running, eng provider.Engin
 						}
 					}
 				}
-				err = s.Run(ctx, run, emit)
+				if err == nil {
+					err = s.Run(ctx, run, emit)
+				}
 			}
 			w.mu.Lock()
 			x.session = nil
@@ -889,7 +973,7 @@ func (w *Worker) runProvider(ctx context.Context, x *running, eng provider.Engin
 			return
 		}
 		var loc localThread
-		var cancelled, rejected bool
+		var cancelled, rejected, launchPending bool
 		var expected string
 		stateErr := w.db.Update(context.Background(), func(t *store.Tx) error {
 			var e error
@@ -914,6 +998,13 @@ func (w *Worker) runProvider(ctx context.Context, x *running, eng provider.Engin
 					}
 				}
 			}
+			if cmd.Thread.Provider == "codex" {
+				var rec record
+				if e := t.Get("commands", cmd.ID, &rec); e != nil {
+					return e
+				}
+				launchPending = rec.LaunchPending
+			}
 			return t.Get("local_threads", cmd.Thread.ID, &loc)
 		})
 		if x.shuttingDown() {
@@ -934,7 +1025,7 @@ func (w *Worker) runProvider(ctx context.Context, x *running, eng provider.Engin
 			// The provider will observe its existing active Turn.
 			err = provider.ErrSessionLost
 		}
-		canRecover := stateErr == nil && loc.Thread.ExecutionID == cmd.ExecutionID && loc.Thread.NativeID != "" && loc.Thread.FilesAvailable && w.ownedRecoveryPath(loc)
+		canRecover := stateErr == nil && loc.Thread.ExecutionID == cmd.ExecutionID && (loc.Thread.NativeID != "" || launchPending && !cancelled && !r.CancelOnly) && loc.Thread.FilesAvailable && w.ownedRecoveryPath(loc)
 		if r.CancelOnly || cancelled && stateErr == nil && loc.Thread.ExecutionID == cmd.ExecutionID && loc.Thread.NativeID != "" {
 			if attempt >= maxRecoveries || !canRecover || ctx.Err() != nil || (r.CancelOnly && !errors.Is(err, provider.ErrSessionLost)) {
 				_ = emit("thread.control_failed", "", map[string]string{"reason": "native cancellation could not be verified: " + err.Error()})
