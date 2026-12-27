@@ -3,7 +3,6 @@ package worker
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -169,7 +168,7 @@ func writeAndSync(f *os.File, data []byte) (retErr error) {
 // Open an owned thread directory through the configured root, never through a
 // path that the local provider could replace with an external symlink.
 func openOwnedWorkspace(rootPath, id string) (*os.Root, error) {
-	if decoded, err := hex.DecodeString(id); err != nil || len(decoded) != 16 {
+	if !protocol.ValidThreadID(id) {
 		return nil, errors.New("invalid thread ID")
 	}
 	root, err := os.OpenRoot(rootPath)

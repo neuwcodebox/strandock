@@ -87,6 +87,22 @@ type ListResult struct {
 func digest(s string) string   { b := sha256.Sum256([]byte(s)); return hex.EncodeToString(b[:]) }
 func fingerprint(v any) string { b, _ := json.Marshal(v); return digest(string(b)) }
 func same(a, b string) bool    { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
+// Allocate within the same transaction which creates the object. An existing
+// identifier is never overwritten, even in the unlikely event of a collision.
+func allocateID(t *store.Tx, kind string, generate func() string) (string, error) {
+	for {
+		id := generate()
+		var prior json.RawMessage
+		err := t.Get(kind, id, &prior)
+		if errors.Is(err, store.ErrNotFound) {
+			return id, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+}
 func (c *Core) issueCode(ctx context.Context) (string, error) {
 	code := protocol.ID()
 	err := c.db.Update(ctx, func(t *store.Tx) error {
@@ -104,12 +120,17 @@ func (c *Core) Register(ctx context.Context, r protocol.Registration) (protocol.
 	if len(r.Name) > 80 || len(r.Description) > 1000 || strings.TrimSpace(r.Name) == "" || strings.TrimSpace(r.Description) == "" {
 		return protocol.Credentials{}, problem("invalid", "name and description required")
 	}
-	cred := protocol.Credentials{ID: protocol.ID(), Token: protocol.ID() + protocol.ID()}
+	cred := protocol.Credentials{Token: protocol.ID() + protocol.ID()}
 	err := c.db.Update(ctx, func(t *store.Tx) error {
 		var code registrationCode
 		if e := t.Get("codes", digest(r.Code), &code); e != nil || code.Used || !c.now().Before(code.Expires) {
 			return problem("unauthorized", "registration code invalid or expired")
 		}
+		id, e := allocateID(t, "workers", protocol.ShortID)
+		if e != nil {
+			return e
+		}
+		cred.ID = id
 		code.Used = true
 		if e := t.Put("codes", digest(r.Code), code); e != nil {
 			return e
@@ -237,8 +258,20 @@ func (c *Core) startTx(t *store.Tx, x protocol.Start) (StartResult, error) {
 		}
 	}
 	now := c.now()
-	id := protocol.ID()
-	exec := protocol.ID()
+	// During rolling upgrades, old workers still require 32-hex workspace
+	// names. Generate compact thread IDs only after a worker advertises support.
+	generateThreadID := protocol.ID
+	if w.Info.ShortThreadIDs {
+		generateThreadID = protocol.ShortID
+	}
+	id, err := allocateID(t, "threads", generateThreadID)
+	if err != nil {
+		return StartResult{}, err
+	}
+	exec, err := allocateID(t, "executions", protocol.ShortID)
+	if err != nil {
+		return StartResult{}, err
+	}
 	title := strings.TrimSpace(strings.Split(x.Prompt, "\n")[0])
 	if utf8.RuneCountInString(title) > 100 {
 		title = string([]rune(title)[:100])
@@ -390,7 +423,11 @@ func (c *Core) resumeTx(t *store.Tx, x protocol.Control) (StartResult, error) {
 			}
 		}
 	}
-	th.ExecutionID = protocol.ID()
+	id, err := allocateID(t, "executions", protocol.ShortID)
+	if err != nil {
+		return StartResult{}, err
+	}
+	th.ExecutionID = id
 	th.TurnID = ""
 	th.State = "queued"
 	th.Questions = nil
@@ -980,11 +1017,17 @@ func (c *Core) createDraft(ctx context.Context, d Draft) (Draft, error) {
 	if d.Resume != nil && (d.Resume.ThreadID == "" || d.Resume.RequestID == "" || len(d.Resume.RequestID) > 128 || len(d.Resume.Prompt) > 1<<20 || strings.TrimSpace(d.Resume.Prompt) == "") {
 		return Draft{}, problem("invalid", "resume fields required")
 	}
-	d.ID = protocol.ID()
 	d.Expires = c.now().Add(24 * time.Hour)
 	d.ThreadID = ""
 	d.ExecutionID = ""
-	e := c.db.Update(ctx, func(t *store.Tx) error { return c.storeDraft(t, d) })
+	e := c.db.Update(ctx, func(t *store.Tx) error {
+		id, err := allocateID(t, "drafts", protocol.ShortID)
+		if err != nil {
+			return err
+		}
+		d.ID = id
+		return c.storeDraft(t, d)
+	})
 	return d, e
 }
 func (c *Core) draft(ctx context.Context, id string, execute bool) (Draft, error) {

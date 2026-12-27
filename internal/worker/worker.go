@@ -343,7 +343,7 @@ func (w *Worker) connect(ctx context.Context) error {
 }
 func (w *Worker) poll(ctx context.Context) (protocol.Poll, error) {
 	w.mu.Lock()
-	info := protocol.Worker{ID: w.cfg.ID, Name: w.cfg.Name, Description: w.cfg.Description, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: w.version, Slots: w.cfg.Slots, Running: len(w.live), Providers: append([]protocol.Provider{}, w.providers...)}
+	info := protocol.Worker{ShortThreadIDs: true, ID: w.cfg.ID, Name: w.cfg.Name, Description: w.cfg.Description, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: w.version, Slots: w.cfg.Slots, Running: len(w.live), Providers: append([]protocol.Provider{}, w.providers...)}
 	info.Draining = w.update != nil || w.restarting
 	info.StorageBytes = w.storageBytes
 	info.Reason = strings.Trim(strings.Join([]string{w.storageReason, w.queueReason}, "; "), "; ")
@@ -1054,7 +1054,7 @@ func (w *Worker) space(ctx context.Context, cmd protocol.Command) (localThread, 
 		if !errors.Is(e, store.ErrNotFound) {
 			return e
 		}
-		if len(cmd.Thread.ID) != 32 || strings.ContainsAny(cmd.Thread.ID, "/\\.") {
+		if !protocol.ValidThreadID(cmd.Thread.ID) {
 			return errors.New("invalid thread id")
 		}
 		path := filepath.Join(w.cfg.WorkspaceRoot, cmd.Thread.ID)

@@ -213,8 +213,8 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads", x, &ret); status != 200 {
 		t.Fatal(status)
 	}
-	if ret.ThreadID == "" {
-		t.Fatal("empty thread")
+	if len(ret.ThreadID) != 13 || len(ret.ExecutionID) != 13 {
+		t.Fatalf("expected compact thread and execution IDs: %+v", ret)
 	}
 	var view server.ThreadView
 	get := func() bool {
