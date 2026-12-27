@@ -58,14 +58,21 @@ type Draft struct {
 	ThreadID    string            `json:"thread_id,omitempty"`
 	ExecutionID string            `json:"execution_id,omitempty"`
 }
+type NotificationSummary struct {
+	Delivered int `json:"delivered"`
+	Pending   int `json:"pending"`
+	Retrying  int `json:"retrying"`
+}
+
 type ThreadView struct {
-	Thread                   protocol.Thread     `json:"thread"`
-	Execution                *protocol.Execution `json:"execution,omitempty"`
-	Events                   []protocol.Event    `json:"events"`
-	NextCursor               int64               `json:"next_cursor"`
-	Deliveries               []DeliveryStatus    `json:"notification_deliveries,omitempty"`
-	DeliveryNextCursor       string              `json:"notification_next_cursor,omitempty"`
-	ProgressHistoryTruncated bool                `json:"progress_history_truncated,omitempty"`
+	Notifications            *NotificationSummary `json:"notification_summary,omitempty"`
+	Thread                   protocol.Thread      `json:"thread"`
+	Execution                *protocol.Execution  `json:"execution,omitempty"`
+	Events                   []protocol.Event     `json:"events"`
+	NextCursor               int64                `json:"next_cursor"`
+	Deliveries               []DeliveryStatus     `json:"notification_deliveries,omitempty"`
+	DeliveryNextCursor       string               `json:"notification_next_cursor,omitempty"`
+	ProgressHistoryTruncated bool                 `json:"progress_history_truncated,omitempty"`
 }
 type StartResult struct {
 	ThreadID    string `json:"thread_id"`
@@ -632,6 +639,12 @@ func (c *Core) readView(ctx context.Context, id, execution string, after int64, 
 				deliveries = deliveries[:deliveryLimit]
 			}
 			view.Deliveries = deliveries
+		} else if ex.Notify != "" {
+			delivered, pending, retrying, err := t.DeliveryCounts(exID)
+			if err != nil {
+				return err
+			}
+			view.Notifications = &NotificationSummary{Delivered: delivered, Pending: pending, Retrying: retrying}
 		}
 		view.NextCursor = after
 		if includeEvents {

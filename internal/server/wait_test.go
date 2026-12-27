@@ -91,3 +91,39 @@ func TestHTTPWaitRequiresAuthentication(t *testing.T) {
 		t.Fatalf("unauthenticated wait: %d", res.StatusCode)
 	}
 }
+
+func TestCompactReadRetainsNotificationRetrySummary(t *testing.T) {
+	c, ctx := newLimitedCore(t)
+	w := registeredWorker(t, c, ctx, "test")
+	if _, err := c.Poll(ctx, w.ID, w.Token, protocol.Poll{Protocol: protocol.Version, Worker: protocol.Worker{ID: w.ID, Slots: 32, Providers: []protocol.Provider{{Name: "codex", Ready: true}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.saveHook(ctx, Hook{ID: "default", URL: "https://example.invalid/hook", Secret: "test-secretxxxxxxxxxxxxxxxxxxxxxxxxxxx"}); err != nil {
+		t.Fatal(err)
+	}
+	ret, err := c.Start(ctx, protocol.Start{WorkerID: w.ID, Provider: "codex", Prompt: "test", RequestID: "request"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.db.Update(ctx, func(tx *store.Tx) error {
+		for i, d := range []Delivery{{ID: "delivered", Delivered: true, Attempts: 1}, {ID: "pending"}, {ID: "retry", Attempts: 2, Error: "webhook delivery failed"}} {
+			d.Event = protocol.NewEvent(w.ID, ret.ThreadID, ret.ExecutionID, "", "thread.execution.completed", nil)
+			d.Next = c.now()
+			if err := tx.Put("outbox", d.ID, d); err != nil {
+				t.Fatalf("fixture %d: %v", i, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := c.readView(ctx, ret.ThreadID, ret.ExecutionID, 0, 0, "", false, false)
+	if err != nil || v.Notifications == nil || v.Notifications.Delivered != 1 || v.Notifications.Pending != 2 || v.Notifications.Retrying != 1 || len(v.Deliveries) != 0 {
+		t.Fatalf("compact notifications: %+v %v", v, err)
+	}
+	v, err = c.readWithDeliveries(ctx, ret.ThreadID, ret.ExecutionID, 0, 0, "")
+	if err != nil || len(v.Deliveries) != 3 {
+		t.Fatalf("full notifications: %+v %v", v, err)
+	}
+}

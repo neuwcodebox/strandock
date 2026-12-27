@@ -143,6 +143,17 @@ func DeliverySummaries[T any](t *Tx, execution, after string, limit int) ([]T, e
 	return collect[T](rows)
 }
 
+// DeliveryCounts returns a small notification summary without decoding
+// or returning individual webhook attempts or event payloads.
+func (t *Tx) DeliveryCounts(execution string) (delivered, pending, retrying int, err error) {
+	err = t.tx.QueryRow(`SELECT
+        count(CASE WHEN json_extract(CAST(data AS TEXT),'$.delivered')=1 THEN 1 END),
+        count(CASE WHEN json_extract(CAST(data AS TEXT),'$.delivered')=0 THEN 1 END),
+        count(CASE WHEN json_extract(CAST(data AS TEXT),'$.delivered')=0 AND json_extract(CAST(data AS TEXT),'$.attempts')>0 THEN 1 END)
+        FROM objects WHERE kind='outbox' AND json_extract(CAST(data AS TEXT),'$.event.execution_id')=?`, execution).Scan(&delivered, &pending, &retrying)
+	return
+}
+
 // DueDeliveries reads only the next bounded notification batch.
 func DueDeliveries[T any](t *Tx, now time.Time, limit int) ([]T, error) {
 	rows, err := t.tx.Query(`SELECT data FROM objects

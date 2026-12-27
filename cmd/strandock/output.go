@@ -184,6 +184,9 @@ func printThread(out io.Writer, v server.ThreadView) {
 			}
 		}
 	}
+	if v.Notifications != nil {
+		fmt.Fprintf(out, "\nNotifications: %d delivered, %d pending (%d retrying)\n", v.Notifications.Delivered, v.Notifications.Pending, v.Notifications.Retrying)
+	}
 	if len(v.Events) > 0 {
 		fmt.Fprintln(out, "\nEvents:")
 		for _, event := range v.Events {
