@@ -313,7 +313,8 @@ func (o *clientOptions) request(op string, persistent *bool) (clientRequest, err
 	switch op {
 	case "thread wait":
 		add("execution_id", o.execution)
-		return get(threadPath + "/wait"), nil
+		add("wait_seconds", "25")
+		return get(threadPath), nil
 	case "thread read":
 		add("execution_id", o.execution)
 		if o.after != "" {

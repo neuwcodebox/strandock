@@ -29,23 +29,23 @@ func TestWaitReturnsSnapshotWithoutCancellingExecution(t *testing.T) {
 	// A busy observer may return a snapshot immediately, but may not
 	// interrupt or drop the queued operation.
 	h.waitSlots <- struct{}{}
-	r, err := h.waitThread(ctx, waitArgs{ThreadID: ret.ThreadID}, false)
+	r, err := h.waitThread(ctx, readArgs{ThreadID: ret.ThreadID}, false)
 	<-h.waitSlots
 	if err != nil || !r.Waiting || r.Execution.ID != ret.ExecutionID || r.Execution.State != "queued" {
 		t.Fatalf("busy wait: %+v %v", r, err)
 	}
 	zero := 0
-	r, err = h.waitThread(ctx, waitArgs{ThreadID: ret.ThreadID, WaitSeconds: &zero}, false)
+	r, err = h.waitThread(ctx, readArgs{ThreadID: ret.ThreadID, WaitSeconds: &zero}, false)
 	if err != nil || !r.Waiting {
 		t.Fatalf("immediate status: %+v %v", r, err)
 	}
 	// A disconnected client does not cancel the underlying execution.
 	waitCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err = h.waitThread(waitCtx, waitArgs{ThreadID: ret.ThreadID}, false); err == nil {
+	if _, err = h.waitThread(waitCtx, readArgs{ThreadID: ret.ThreadID}, false); err == nil {
 		t.Fatal("cancelled wait succeeded")
 	}
-	r, err = h.waitThread(ctx, waitArgs{ThreadID: ret.ThreadID, WaitSeconds: &zero}, false)
+	r, err = h.waitThread(ctx, readArgs{ThreadID: ret.ThreadID, WaitSeconds: &zero}, false)
 	if err != nil || !r.Waiting || r.Execution.State != "queued" {
 		t.Fatal("wait cancelled execution")
 	}
@@ -63,7 +63,7 @@ func TestWaitReturnsSnapshotWithoutCancellingExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err = h.waitThread(ctx, waitArgs{ThreadID: ret.ThreadID, WaitSeconds: &zero}, false)
+	r, err = h.waitThread(ctx, readArgs{ThreadID: ret.ThreadID, WaitSeconds: &zero}, false)
 	if err != nil || r.Waiting || r.Thread.Reason != "background status unknown" {
 		t.Fatalf("missing background failure: %+v %v", r, err)
 	}
@@ -82,7 +82,7 @@ func TestHTTPWaitRequiresAuthentication(t *testing.T) {
 	}
 	srv := httptest.NewServer(h)
 	defer srv.Close()
-	res, err := http.Get(srv.URL + "/v1/threads/unknown/wait?wait_seconds=0")
+	res, err := http.Get(srv.URL + "/v1/threads/unknown?wait_seconds=0")
 	if err != nil {
 		t.Fatal(err)
 	}

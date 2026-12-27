@@ -64,7 +64,15 @@ type NotificationSummary struct {
 	Retrying  int `json:"retrying"`
 }
 
+type MessagePreview struct {
+	Cursor    int64     `json:"cursor"`
+	At        time.Time `json:"at"`
+	Text      string    `json:"text"`
+	Truncated bool      `json:"truncated,omitempty"`
+}
+
 type ThreadView struct {
+	LatestMessage            *MessagePreview      `json:"latest_message,omitempty"`
 	Notifications            *NotificationSummary `json:"notification_summary,omitempty"`
 	Thread                   protocol.Thread      `json:"thread"`
 	Execution                *protocol.Execution  `json:"execution,omitempty"`
@@ -671,6 +679,37 @@ func (c *Core) readView(ctx context.Context, id, execution string, after int64, 
 		return nil
 	})
 	return view, err
+}
+
+// Read the latest completed assistant message once for an active execution's
+// compact response. Deltas and terminal transcripts remain in event history.
+func (c *Core) addLatestMessage(ctx context.Context, view *ThreadView) error {
+	if view.Execution == nil || !protocol.Active(view.Execution.State) {
+		return nil
+	}
+	return c.db.Update(ctx, func(t *store.Tx) error {
+		event, err := t.LatestCompletedMessage(view.Thread.ID, view.Execution.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var payload struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(event.Data, &payload); err != nil || payload.Text == "" {
+			return nil
+		}
+		const previewRunes = 1024
+		runes := []rune(payload.Text)
+		truncated := len(runes) > previewRunes
+		if truncated {
+			runes = runes[:previewRunes]
+		}
+		view.LatestMessage = &MessagePreview{Cursor: event.Cursor, At: event.At, Text: string(runes), Truncated: truncated}
+		return nil
+	})
 }
 func (c *Core) threads(ctx context.Context, x ListFilter) (ListResult, error) {
 	out := ListResult{Threads: []protocol.Thread{}}

@@ -63,6 +63,9 @@ func (f *fakeSession) Run(ctx context.Context, r provider.Run, emit provider.Emi
 	}
 	path := filepath.Join(r.Dir, "result.txt")
 	if strings.Contains(r.Prompt, "question") {
+		if err := emit("message.completed", "turn-"+r.Thread.ExecutionID, map[string]string{"text": "Ready to continue the test"}); err != nil {
+			return err
+		}
 		q := protocol.Question{ID: "question1", Kind: "question", TurnID: "turn-" + r.Thread.ExecutionID, Method: "test", Params: json.RawMessage(`{"question":"Continue?"}`)}
 		if e := emit("thread.input_required", q.TurnID, map[string]any{"question": q}); e != nil {
 			return e
@@ -213,10 +216,11 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 		}
 		return raw
 	}
-	var workerSummary, workerDetails []protocol.Worker
-	compactWorkers := decodeTool("list_workers", map[string]any{}, &workerSummary)
-	detailedWorkers := decodeTool("list_workers", map[string]any{"worker_id": cfg.ID, "include_models": true}, &workerDetails)
-	if len(workerSummary) != 1 || len(workerSummary[0].Providers[0].Models) != 0 ||
+	var workerSummary, workerDetails, workerStatus []protocol.Worker
+	decodeTool("list_workers", map[string]any{}, &workerSummary)
+	compactWorkers := decodeTool("list_workers", map[string]any{"models": "none"}, &workerStatus)
+	detailedWorkers := decodeTool("list_workers", map[string]any{"worker_id": cfg.ID, "models": "all"}, &workerDetails)
+	if len(workerSummary) != 1 || len(workerSummary[0].Providers[0].Models) != 1 || len(workerStatus) != 1 || len(workerStatus[0].Providers[0].Models) != 0 ||
 		workerSummary[0].Providers[0].DefaultModel != "example" || len(workerDetails) != 1 ||
 		len(workerDetails[0].Providers[0].Models) != 1 || len(compactWorkers) >= len(detailedWorkers) {
 		t.Fatal("worker catalog projection incorrect")
@@ -242,9 +246,9 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 		return call(t, ctx, srv.URL, clientToken, "GET", "/v1/threads/"+ret.ThreadID, nil, &view) == 200
 	}
 	var waited server.WaitResult
-	decodeTool("wait_thread", map[string]any{"thread_id": ret.ThreadID, "execution_id": ret.ExecutionID}, &waited)
+	decodeTool("read_thread", map[string]any{"wait_seconds": 25, "thread_id": ret.ThreadID, "execution_id": ret.ExecutionID}, &waited)
 	if waited.Waiting || waited.Execution.State != "waiting_input" || len(waited.Thread.Questions) != 1 ||
-		len(waited.Events) != 0 || waited.Thread.Questions[0].ReviewURL == "" {
+		len(waited.Events) != 0 || waited.Thread.Questions[0].ReviewURL == "" || waited.LatestMessage == nil || waited.LatestMessage.Text != "Ready to continue the test" {
 		t.Fatalf("pending question not surfaced by wait: %+v", waited)
 	}
 	if !get() || view.Thread.State != "waiting_input" {
@@ -303,8 +307,8 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	// question remains real until its resolution event is committed.
 	until(t, ctx, func() bool { return get() && view.Thread.State != "waiting_input" })
 	waited = server.WaitResult{}
-	decodeTool("wait_thread", map[string]any{"thread_id": ret.ThreadID, "execution_id": ret.ExecutionID}, &waited)
-	if waited.Waiting || waited.Execution.Result != "verified file written" || waited.Thread.Result != "" || len(waited.Events) != 0 {
+	decodeTool("read_thread", map[string]any{"wait_seconds": 25, "thread_id": ret.ThreadID, "execution_id": ret.ExecutionID}, &waited)
+	if waited.Waiting || waited.Execution.Result != "verified file written" || waited.Thread.Result != "" || len(waited.Events) != 0 || waited.LatestMessage != nil {
 		t.Fatalf("unexpected result: %+v", waited)
 	}
 	var compact, detailed server.ThreadView
@@ -325,12 +329,12 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 		t.Fatal(status)
 	}
 	waited = server.WaitResult{}
-	decodeTool("wait_thread", map[string]any{"thread_id": ret.ThreadID, "execution_id": oldExecution}, &waited)
+	decodeTool("read_thread", map[string]any{"wait_seconds": 25, "thread_id": ret.ThreadID, "execution_id": oldExecution}, &waited)
 	if waited.Waiting || waited.Execution.ID != oldExecution || waited.Execution.State != "completed" {
 		t.Fatal("wait switched execution")
 	}
 	waited = server.WaitResult{}
-	decodeTool("wait_thread", map[string]any{"thread_id": ret.ThreadID, "execution_id": ret.ExecutionID}, &waited)
+	decodeTool("read_thread", map[string]any{"wait_seconds": 25, "thread_id": ret.ThreadID, "execution_id": ret.ExecutionID}, &waited)
 	if waited.Waiting || waited.Execution.ID != ret.ExecutionID || waited.Execution.State != "completed" {
 		t.Fatal("resume wait failed")
 	}

@@ -200,6 +200,27 @@ func (t *Tx) Append(e protocol.Event) (bool, error) {
 func (t *Tx) Events(thread string, after int64, limit int) ([]protocol.Event, error) {
 	return t.ExecutionEvents(thread, "", after, limit)
 }
+
+// LatestCompletedMessage finds user-facing progress without reading the
+// streaming delta history or unrelated artifact payloads.
+func (t *Tx) LatestCompletedMessage(thread, execution string) (protocol.Event, error) {
+	var e protocol.Event
+	var data []byte
+	var cursor int64
+	err := t.tx.QueryRow(`SELECT cursor,data FROM events WHERE thread_id=?
+        AND json_extract(CAST(data AS TEXT),'$.execution_id')=?
+        AND json_extract(CAST(data AS TEXT),'$.type')='message.completed'
+        ORDER BY cursor DESC LIMIT 1`, thread, execution).Scan(&cursor, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return e, ErrNotFound
+	}
+	if err != nil {
+		return e, err
+	}
+	err = json.Unmarshal(data, &e)
+	e.Cursor = cursor
+	return e, err
+}
 func (t *Tx) ExecutionEvents(thread, execution string, after int64, limit int) ([]protocol.Event, error) {
 	if limit < 1 || limit > 500 {
 		limit = 100

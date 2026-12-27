@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/neuwcodebox/strandock/internal/protocol"
@@ -11,10 +9,64 @@ import (
 
 const maxWaitSeconds = 25
 
-type waitArgs struct {
-	ThreadID    string `json:"thread_id"`
-	ExecutionID string `json:"execution_id,omitempty"`
-	WaitSeconds *int   `json:"wait_seconds,omitempty"`
+type readArgs struct {
+	ThreadID          string `json:"thread_id"`
+	ExecutionID       string `json:"execution_id,omitempty"`
+	After             *int64 `json:"after,omitempty"`
+	Limit             *int   `json:"limit,omitempty"`
+	DeliveryAfter     string `json:"delivery_after,omitempty"`
+	IncludeEvents     bool   `json:"include_events,omitempty"`
+	IncludeDeliveries bool   `json:"include_deliveries,omitempty"`
+	WaitSeconds       *int   `json:"wait_seconds,omitempty"`
+}
+
+type readResult struct {
+	ThreadView
+	Waiting *bool `json:"waiting,omitempty"`
+}
+
+func (h *HTTP) readThread(ctx context.Context, in readArgs, draftOnly bool) (readResult, error) {
+	events := in.IncludeEvents || in.After != nil || in.Limit != nil
+	deliveries := in.IncludeDeliveries || in.DeliveryAfter != ""
+	var after int64
+	var limit int
+	if in.After != nil {
+		after = *in.After
+	}
+	if in.Limit != nil {
+		limit = *in.Limit
+	}
+	var observed *bool
+	if in.WaitSeconds != nil {
+		result, err := h.waitThread(ctx, in, draftOnly)
+		if err != nil {
+			return readResult{}, err
+		}
+		if !events && !deliveries {
+			if err := h.core.addLatestMessage(ctx, &result.ThreadView); err != nil {
+				return readResult{}, err
+			}
+			return readResult{ThreadView: result.ThreadView, Waiting: &result.Waiting}, nil
+		}
+		// Detailed output must describe the same execution selected before
+		// waiting, even if another client resumes the thread meanwhile.
+		in.ExecutionID = result.Execution.ID
+		observed = &result.Waiting
+	}
+	v, err := h.core.readView(ctx, in.ThreadID, in.ExecutionID, after, limit, in.DeliveryAfter, events, deliveries)
+	if err != nil {
+		return readResult{}, err
+	}
+	if observed != nil {
+		*observed = waiting(v)
+	}
+	if !events {
+		if err := h.core.addLatestMessage(ctx, &v); err != nil {
+			return readResult{}, err
+		}
+	}
+	h.prepareThreadView(&v, draftOnly)
+	return readResult{ThreadView: v, Waiting: observed}, nil
 }
 
 type WaitResult struct {
@@ -33,7 +85,7 @@ func waiting(v ThreadView) bool {
 		!(v.Thread.ExecutionID == v.Execution.ID && (len(v.Thread.Questions) > 0 || v.Thread.Reason != "" && v.Thread.Reason != v.Execution.Reason))
 }
 
-func (h *HTTP) waitThread(ctx context.Context, in waitArgs, draftOnly bool) (WaitResult, error) {
+func (h *HTTP) waitThread(ctx context.Context, in readArgs, draftOnly bool) (WaitResult, error) {
 	seconds := maxWaitSeconds
 	if in.WaitSeconds != nil {
 		seconds = *in.WaitSeconds
@@ -89,19 +141,4 @@ func (h *HTTP) waitThread(ctx context.Context, in waitArgs, draftOnly bool) (Wai
 	}
 	h.prepareThreadView(&result.ThreadView, draftOnly)
 	return result, nil
-}
-
-func (h *HTTP) wait(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	in := waitArgs{ThreadID: r.PathValue("id"), ExecutionID: q.Get("execution_id")}
-	if q.Has("wait_seconds") {
-		seconds, err := strconv.Atoi(q.Get("wait_seconds"))
-		if err != nil {
-			reply(w, nil, problem("invalid", "invalid wait_seconds"))
-			return
-		}
-		in.WaitSeconds = &seconds
-	}
-	result, err := h.waitThread(r.Context(), in, h.role(r) == "draft")
-	reply(w, result, err)
 }

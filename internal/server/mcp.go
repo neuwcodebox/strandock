@@ -12,21 +12,12 @@ import (
 )
 
 type workerArgs struct {
-	WorkerID      string `json:"worker_id,omitempty"`
-	IncludeModels bool   `json:"include_models,omitempty"`
+	WorkerID string `json:"worker_id,omitempty"`
+	Models   string `json:"models,omitempty"`
 }
 type threadListArgs struct {
 	ListFilter
 	IncludeDetails bool `json:"include_details,omitempty"`
-}
-type readArgs struct {
-	ThreadID          string `json:"thread_id"`
-	ExecutionID       string `json:"execution_id,omitempty"`
-	After             *int64 `json:"after,omitempty"`
-	Limit             *int   `json:"limit,omitempty"`
-	DeliveryAfter     string `json:"delivery_after,omitempty"`
-	IncludeEvents     bool   `json:"include_events,omitempty"`
-	IncludeDeliveries bool   `json:"include_deliveries,omitempty"`
 }
 type draftArgs struct {
 	Start  *protocol.Start   `json:"start,omitempty"`
@@ -57,7 +48,7 @@ func tool[In, Out any](s *mcp.Server, name, desc string, fn func(context.Context
 	}
 	var annotations *mcp.ToolAnnotations
 	switch name {
-	case "list_workers", "list_threads", "read_thread", "wait_thread", "read_thread_draft", "read_artifact":
+	case "list_workers", "list_threads", "read_thread", "read_thread_draft", "read_artifact":
 		annotations = &mcp.ToolAnnotations{ReadOnlyHint: true}
 	}
 	mcp.AddTool(s, &mcp.Tool{Name: name, Description: desc, InputSchema: input, OutputSchema: output, Annotations: annotations}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
@@ -67,7 +58,12 @@ func tool[In, Out any](s *mcp.Server, name, desc string, fn func(context.Context
 }
 func (h *HTTP) mcp(draftOnly bool) http.Handler {
 	s := mcp.NewServer(&mcp.Implementation{Name: "strandock", Version: "0.1.0"}, nil)
-	tool(s, "list_workers", "List workers, availability and provider defaults; set include_models for the model catalog, optionally select worker_id.", func(ctx context.Context, in workerArgs) ([]protocol.Worker, error) {
+	tool(s, "list_workers", "List registered workers and available providers, latest models by series, and reasoning options. Set models=all for older versions or models=none for status only; optionally select worker_id.", func(ctx context.Context, in workerArgs) ([]protocol.Worker, error) {
+		switch in.Models {
+		case "", "latest", "all", "none":
+		default:
+			return nil, problem("invalid", "models must be latest, all or none")
+		}
 		workers, err := h.core.workers(ctx)
 		if err != nil {
 			return nil, err
@@ -77,9 +73,12 @@ func (h *HTTP) mcp(draftOnly bool) http.Handler {
 			if in.WorkerID != "" && worker.ID != in.WorkerID {
 				continue
 			}
-			if !in.IncludeModels {
-				for i := range worker.Providers {
+			for i := range worker.Providers {
+				switch in.Models {
+				case "none":
 					worker.Providers[i].Models = nil
+				case "", "latest":
+					worker.Providers[i].Models = latestModels(worker.Providers[i])
 				}
 			}
 			out = append(out, worker)
@@ -97,23 +96,8 @@ func (h *HTTP) mcp(draftOnly bool) http.Handler {
 		}
 		return result, err
 	})
-	tool(s, "read_thread", "Get thread status, selected execution outcome and pending requests. Set include_events or a cursor/limit for history; include_deliveries for notification attempts.", func(ctx context.Context, in readArgs) (ThreadView, error) {
-		events := in.IncludeEvents || in.After != nil || in.Limit != nil
-		deliveries := in.IncludeDeliveries || in.DeliveryAfter != ""
-		var after int64
-		var limit int
-		if in.After != nil {
-			after = *in.After
-		}
-		if in.Limit != nil {
-			limit = *in.Limit
-		}
-		v, e := h.core.readView(ctx, in.ThreadID, in.ExecutionID, after, limit, in.DeliveryAfter, events, deliveries)
-		h.prepareThreadView(&v, draftOnly)
-		return v, e
-	})
-	tool(s, "wait_thread", "Wait for the selected execution to finish or require attention, up to 25 seconds. Returns a compact snapshot; ending the wait never interrupts work.", func(ctx context.Context, in waitArgs) (WaitResult, error) {
-		return h.waitThread(ctx, in, draftOnly)
+	tool(s, "read_thread", "Get thread status, selected execution outcome and pending requests. Set wait_seconds (0–25) to wait for an outcome or attention; include_events or cursor/limit for history, include_deliveries for notification attempts.", func(ctx context.Context, in readArgs) (readResult, error) {
+		return h.readThread(ctx, in, draftOnly)
 	})
 	tool(s, "create_thread_draft", "Prepare inert start or resume draft for operator review; never executes", func(ctx context.Context, in draftArgs) (map[string]any, error) {
 		v, e := h.core.createDraft(ctx, Draft{Start: in.Start, Resume: in.Resume})

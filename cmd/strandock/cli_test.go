@@ -408,7 +408,7 @@ func TestWorkerServiceRestartRequestsGracefulRestart(t *testing.T) {
 func TestCLIWaitPinsExecutionAndReturnsOnlyFinalResult(t *testing.T) {
 	calls := 0
 	withAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/threads/thread1/wait" {
+		if r.URL.Path != "/v1/threads/thread1" || r.URL.Query().Get("wait_seconds") != "25" {
 			t.Errorf("wrong path: %s", r.URL.Path)
 			w.WriteHeader(404)
 			return
