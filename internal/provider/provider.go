@@ -21,6 +21,11 @@ type Run struct {
 	Recovery     bool
 	CancelOnly   bool
 	CancelTurnID string
+	// Worker journal proof that the original Turn was not dispatched. A
+	// false value is uncertain, not confirmation that it was dispatched.
+	LaunchNotAttempted bool
+	PreviousTurnID     string
+	BeforeLaunch       func() error
 	// AcceptCancellation commits a conditional recovered stop after the
 	// native adapter verifies its original Turn precondition.
 	AcceptCancellation func() error
