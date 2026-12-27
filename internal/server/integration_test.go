@@ -63,6 +63,9 @@ func (f *fakeSession) Run(ctx context.Context, r provider.Run, emit provider.Emi
 	}
 	path := filepath.Join(r.Dir, "result.txt")
 	if strings.Contains(r.Prompt, "question") {
+		if err := emit("message.completed", "turn-"+r.Thread.ExecutionID, map[string]string{"text": "Ready to continue the test"}); err != nil {
+			return err
+		}
 		q := protocol.Question{ID: "question1", Kind: "question", TurnID: "turn-" + r.Thread.ExecutionID, Method: "test", Params: json.RawMessage(`{"question":"Continue?"}`)}
 		if e := emit("thread.input_required", q.TurnID, map[string]any{"question": q}); e != nil {
 			return e
@@ -201,6 +204,28 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 		t.Fatal("oversized MCP thread search accepted")
 	}
 
+	decodeTool := func(name string, args map[string]any, out any) []byte {
+		t.Helper()
+		result, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil || result.IsError {
+			t.Fatalf("%s: %+v %v", name, result, err)
+		}
+		raw, err := json.Marshal(result.StructuredContent)
+		if err != nil || json.Unmarshal(raw, out) != nil {
+			t.Fatalf("%s invalid output: %s", name, raw)
+		}
+		return raw
+	}
+	var workerSummary, workerDetails, workerStatus []protocol.Worker
+	decodeTool("list_workers", map[string]any{}, &workerSummary)
+	compactWorkers := decodeTool("list_workers", map[string]any{"models": "none"}, &workerStatus)
+	detailedWorkers := decodeTool("list_workers", map[string]any{"worker_id": cfg.ID, "models": "all"}, &workerDetails)
+	if len(workerSummary) != 1 || len(workerSummary[0].Providers[0].Models) != 1 || len(workerStatus) != 1 || len(workerStatus[0].Providers[0].Models) != 0 ||
+		workerSummary[0].Providers[0].DefaultModel != "example" || len(workerDetails) != 1 ||
+		len(workerDetails[0].Providers[0].Models) != 1 || len(compactWorkers) >= len(detailedWorkers) {
+		t.Fatal("worker catalog projection incorrect")
+	}
+
 	arg := map[string]any{"worker_id": cfg.ID, "provider": "codex", "prompt": "question please", "request_id": "first", "files": []protocol.FileInput{{Path: "input.txt", Data: []byte("fixture input")}}}
 	result, e := sess.CallTool(ctx, &mcp.CallToolParams{Name: "start_thread", Arguments: arg})
 	if e != nil || result.IsError {
@@ -220,7 +245,15 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	get := func() bool {
 		return call(t, ctx, srv.URL, clientToken, "GET", "/v1/threads/"+ret.ThreadID, nil, &view) == 200
 	}
-	until(t, ctx, func() bool { return get() && view.Thread.State == "waiting_input" && len(view.Thread.Questions) == 1 })
+	var waited server.WaitResult
+	decodeTool("read_thread", map[string]any{"wait_seconds": 25, "thread_id": ret.ThreadID, "execution_id": ret.ExecutionID}, &waited)
+	if waited.Waiting || waited.Execution.State != "waiting_input" || len(waited.Thread.Questions) != 1 ||
+		len(waited.Events) != 0 || waited.Thread.Questions[0].ReviewURL == "" || waited.LatestMessage == nil || waited.LatestMessage.Text != "Ready to continue the test" {
+		t.Fatalf("pending question not surfaced by wait: %+v", waited)
+	}
+	if !get() || view.Thread.State != "waiting_input" {
+		t.Fatal("wait changed execution")
+	}
 	pending, e := sess.CallTool(ctx, &mcp.CallToolParams{Name: "read_thread", Arguments: map[string]any{"thread_id": ret.ThreadID}})
 	if e != nil || pending.IsError {
 		t.Fatalf("MCP read pending question: %v", e)
@@ -240,6 +273,12 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	}
 	if d.Draft.ExecutionID != "" {
 		t.Fatal("draft executed")
+	}
+	var draftSummary, draftFull server.Draft
+	decodeTool("read_thread_draft", map[string]any{"id": d.Draft.ID}, &draftSummary)
+	decodeTool("read_thread_draft", map[string]any{"id": d.Draft.ID, "include_details": true}, &draftFull)
+	if draftSummary.ID != d.Draft.ID || draftSummary.Start != nil || draftFull.Start == nil || draftFull.Start.Prompt != "parallel" {
+		t.Fatal("draft projection incorrect")
 	}
 	if status := call(t, ctx, srv.URL, draftToken, "POST", "/v1/drafts/"+d.Draft.ID+"/execute", nil, nil); status != 403 {
 		t.Fatal(status)
@@ -264,13 +303,41 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	if e != nil || control.IsError {
 		t.Fatalf("MCP answer failed: %v", e)
 	}
-	until(t, ctx, func() bool { return get() && view.Thread.State == "completed" })
+	// Acceptance of the answer is not provider acknowledgement. The pending
+	// question remains real until its resolution event is committed.
+	until(t, ctx, func() bool { return get() && view.Thread.State != "waiting_input" })
+	waited = server.WaitResult{}
+	decodeTool("read_thread", map[string]any{"wait_seconds": 25, "thread_id": ret.ThreadID, "execution_id": ret.ExecutionID}, &waited)
+	if waited.Waiting || waited.Execution.Result != "verified file written" || waited.Thread.Result != "" || len(waited.Events) != 0 || waited.LatestMessage != nil {
+		t.Fatalf("unexpected result: %+v", waited)
+	}
+	var compact, detailed server.ThreadView
+	compactBytes := decodeTool("read_thread", map[string]any{"thread_id": ret.ThreadID}, &compact)
+	detailedBytes := decodeTool("read_thread", map[string]any{"thread_id": ret.ThreadID, "after": 0}, &detailed)
+	if compact.Execution.Result != "verified file written" || compact.Thread.Result != "" || len(compact.Events) != 0 ||
+		len(detailed.Events) == 0 || detailed.Thread.NativeID == "" || len(compactBytes) >= len(detailedBytes) {
+		t.Fatal("thread result projection incorrect")
+	}
+	var list, fullList server.ListResult
+	decodeTool("list_threads", map[string]any{"query": "question"}, &list)
+	decodeTool("list_threads", map[string]any{"query": "question", "include_details": true}, &fullList)
+	if len(list.Threads) != 1 || list.Threads[0].Result != "" || len(fullList.Threads) != 1 || fullList.Threads[0].Result == "" {
+		t.Fatal("thread list projection incorrect")
+	}
+	oldExecution := ret.ExecutionID
 	if status := call(t, ctx, srv.URL, clientToken, "POST", "/v1/threads/"+ret.ThreadID+"/resume", protocol.Control{Prompt: "resume", RequestID: "resume1"}, &ret); status != 200 {
 		t.Fatal(status)
 	}
-	until(t, ctx, func() bool {
-		return get() && view.Thread.State == "completed" && view.Thread.ExecutionID == ret.ExecutionID
-	})
+	waited = server.WaitResult{}
+	decodeTool("read_thread", map[string]any{"wait_seconds": 25, "thread_id": ret.ThreadID, "execution_id": oldExecution}, &waited)
+	if waited.Waiting || waited.Execution.ID != oldExecution || waited.Execution.State != "completed" {
+		t.Fatal("wait switched execution")
+	}
+	waited = server.WaitResult{}
+	decodeTool("read_thread", map[string]any{"wait_seconds": 25, "thread_id": ret.ThreadID, "execution_id": ret.ExecutionID}, &waited)
+	if waited.Waiting || waited.Execution.ID != ret.ExecutionID || waited.Execution.State != "completed" {
+		t.Fatal("resume wait failed")
+	}
 	b, e := os.ReadFile(filepath.Join(cfg.WorkspaceRoot, ret.ThreadID, "result.txt"))
 	if e != nil || string(b) != "question please\nresume\n" {
 		t.Fatalf("thread state not preserved: %q %v", b, e)
@@ -340,7 +407,7 @@ func TestRemoteThreadLifecycle(t *testing.T) {
 	if e == nil && !denied.IsError {
 		t.Fatal("draft retrieved artifact via MCP")
 	}
-	dr, e := ds.CallTool(ctx, &mcp.CallToolParams{Name: "read_thread", Arguments: map[string]any{"thread_id": ret.ThreadID}})
+	dr, e := ds.CallTool(ctx, &mcp.CallToolParams{Name: "read_thread", Arguments: map[string]any{"thread_id": ret.ThreadID, "include_events": true}})
 	if e != nil || dr.IsError {
 		t.Fatalf("draft read_thread failed: %v", e)
 	}

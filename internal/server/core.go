@@ -59,14 +59,29 @@ type Draft struct {
 	ThreadID    string            `json:"thread_id,omitempty"`
 	ExecutionID string            `json:"execution_id,omitempty"`
 }
+type NotificationSummary struct {
+	Delivered int `json:"delivered"`
+	Pending   int `json:"pending"`
+	Retrying  int `json:"retrying"`
+}
+
+type MessagePreview struct {
+	Cursor    int64     `json:"cursor"`
+	At        time.Time `json:"at"`
+	Text      string    `json:"text"`
+	Truncated bool      `json:"truncated,omitempty"`
+}
+
 type ThreadView struct {
-	Thread                   protocol.Thread     `json:"thread"`
-	Execution                *protocol.Execution `json:"execution,omitempty"`
-	Events                   []protocol.Event    `json:"events"`
-	NextCursor               int64               `json:"next_cursor"`
-	Deliveries               []DeliveryStatus    `json:"notification_deliveries,omitempty"`
-	DeliveryNextCursor       string              `json:"notification_next_cursor,omitempty"`
-	ProgressHistoryTruncated bool                `json:"progress_history_truncated,omitempty"`
+	LatestMessage            *MessagePreview      `json:"latest_message,omitempty"`
+	Notifications            *NotificationSummary `json:"notification_summary,omitempty"`
+	Thread                   protocol.Thread      `json:"thread"`
+	Execution                *protocol.Execution  `json:"execution,omitempty"`
+	Events                   []protocol.Event     `json:"events"`
+	NextCursor               int64                `json:"next_cursor"`
+	Deliveries               []DeliveryStatus     `json:"notification_deliveries,omitempty"`
+	DeliveryNextCursor       string               `json:"notification_next_cursor,omitempty"`
+	ProgressHistoryTruncated bool                 `json:"progress_history_truncated,omitempty"`
 }
 type StartResult struct {
 	ThreadID    string `json:"thread_id"`
@@ -616,6 +631,10 @@ func (c *Core) read(ctx context.Context, id, execution string, after int64, limi
 	return c.readWithDeliveries(ctx, id, execution, after, limit, "")
 }
 func (c *Core) readWithDeliveries(ctx context.Context, id, execution string, after int64, limit int, deliveryAfter string) (ThreadView, error) {
+	return c.readView(ctx, id, execution, after, limit, deliveryAfter, true, true)
+}
+
+func (c *Core) readView(ctx context.Context, id, execution string, after int64, limit int, deliveryAfter string, includeEvents, includeDeliveries bool) (ThreadView, error) {
 	var view ThreadView
 	if len(deliveryAfter) > 128 || len(id) > 128 || len(execution) > 128 {
 		return view, problem("invalid", "thread read filter exceeds size limit")
@@ -637,28 +656,80 @@ func (c *Core) readWithDeliveries(ctx context.Context, id, execution string, aft
 		if t.Get("workers", view.Thread.WorkerID, &w) == nil {
 			view.ProgressHistoryTruncated = w.Info.ProgressHistoryTruncated
 		}
-		const deliveryLimit = 200
-		deliveries, e := store.DeliverySummaries[DeliveryStatus](t, exID, deliveryAfter, deliveryLimit+1)
-		if e != nil {
-			return e
+		if includeDeliveries {
+			const deliveryLimit = 200
+			deliveries, e := store.DeliverySummaries[DeliveryStatus](t, exID, deliveryAfter, deliveryLimit+1)
+			if e != nil {
+				return e
+			}
+			if len(deliveries) > deliveryLimit {
+				view.DeliveryNextCursor = deliveries[deliveryLimit-1].ID
+				deliveries = deliveries[:deliveryLimit]
+			}
+			view.Deliveries = deliveries
+		} else if ex.Notify != "" {
+			delivered, pending, retrying, err := t.DeliveryCounts(exID)
+			if err != nil {
+				return err
+			}
+			view.Notifications = &NotificationSummary{Delivered: delivered, Pending: pending, Retrying: retrying}
 		}
-		if len(deliveries) > deliveryLimit {
-			view.DeliveryNextCursor = deliveries[deliveryLimit-1].ID
-			deliveries = deliveries[:deliveryLimit]
-		}
-		view.Deliveries = deliveries
-		events, e := t.ExecutionEvents(id, execution, after, limit)
-		if e != nil {
-			return e
-		}
-		view.Events = events
 		view.NextCursor = after
-		if len(events) > 0 {
-			view.NextCursor = events[len(events)-1].Cursor
+		if includeEvents {
+			events, e := t.ExecutionEvents(id, execution, after, limit)
+			if e != nil {
+				return e
+			}
+			view.Events = events
+			if len(events) > 0 {
+				view.NextCursor = events[len(events)-1].Cursor
+			}
+		} else {
+			// The selected execution owns its result. Avoid repeating it or
+			// showing stale questions from a different execution.
+			view.Thread.Result = ""
+			view.Thread.NativeID = ""
+			if exID != view.Thread.ExecutionID {
+				view.Thread.Questions = nil
+				view.Thread.Reason = ""
+			} else if view.Thread.Reason == ex.Reason {
+				view.Thread.Reason = ""
+			}
 		}
 		return nil
 	})
 	return view, err
+}
+
+// Read the latest completed assistant message once for an active execution's
+// compact response. Deltas and terminal transcripts remain in event history.
+func (c *Core) addLatestMessage(ctx context.Context, view *ThreadView) error {
+	if view.Execution == nil || !protocol.Active(view.Execution.State) {
+		return nil
+	}
+	return c.db.Update(ctx, func(t *store.Tx) error {
+		event, err := t.LatestCompletedMessage(view.Thread.ID, view.Execution.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var payload struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(event.Data, &payload); err != nil || payload.Text == "" {
+			return nil
+		}
+		const previewRunes = 1024
+		runes := []rune(payload.Text)
+		truncated := len(runes) > previewRunes
+		if truncated {
+			runes = runes[:previewRunes]
+		}
+		view.LatestMessage = &MessagePreview{Cursor: event.Cursor, At: event.At, Text: string(runes), Truncated: truncated}
+		return nil
+	})
 }
 func (c *Core) threads(ctx context.Context, x ListFilter) (ListResult, error) {
 	out := ListResult{Threads: []protocol.Thread{}}

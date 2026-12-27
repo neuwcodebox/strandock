@@ -39,7 +39,7 @@
 
 #### 자동 검증의 범위
 
-- **프로토콜과 장애 경계.** 공식 MCP/HTTP와 SQLite를 사용하는 loopback 테스트, Codex JSON-RPC subprocess fixture에서 재연결·응답·중복 요청, 대기 만료, 실행 제어, 파일 경계, 저장 압박과 긴급 제어를 확인한다. 최초 항목과 제약은 [검증 기록](history/2026-12-25-P1-provider-validation.md)에 보존한다.
+- **프로토콜과 장애 경계.** 공식 MCP/HTTP와 SQLite를 사용하는 loopback 테스트, Codex JSON-RPC subprocess fixture에서 재연결·응답·중복 요청, 대기 만료, 실행 제어, 파일 경계, 저장 압박과 긴급 제어를 확인한다. 연결 단절 뒤 서버 재기동 중 로컬 실행을 마치고 명령·완료 ACK 유실과 서명 웹훅 재전송을 중복 없이 복구하는 시나리오, Native 시작 전후의 워커 재시작, 시작 응답 유실 뒤 완료·중단 결과 복구, 소유권과 미전송 여부 확인 및 사용량 조회 실패·허용 회복도 검증한다. 최초 항목과 제약은 [검증 기록](history/2026-12-25-P1-provider-validation.md)에 보존한다.
 - **인증과 브라우저.** OAuth discovery·동적 등록·일회용 코드·PKCE·갱신·취소·리소스 격리와 callback CSP를 테스트한다. HTTPS 역방향 프록시와 Chromium 가상 인증기로 공개 오리진, 링크 복귀, 세션 재사용·만료·복구, CSRF·리비전·중복 초안 승인, CLI 권한 분리 및 Provider 응답을 확인한다. 같은 세션에서 네이티브 요청 ID가 후속 실행에 재사용돼도 이전 폼은 거부되고 새 응답과 재시도는 한 번만 전달된다. 실제 휴대전화·Windows Hello는 아래 대상 장치 검증에 포함한다. [OAuth 검증](https://github.com/neuwcodebox/strandock/pull/8) · [callback 검증](https://github.com/neuwcodebox/strandock/pull/9) · [브라우저 계약](https://github.com/neuwcodebox/strandock/pull/13)
 - **릴리스와 CI.** CI는 Windows/Linux 테스트·설치 검증, 3개 대상 교차 빌드, Claude 브리지, 컨테이너 readiness의 7개 작업을 실행한다. 아래 실행 기록은 모두 성공했다. 브라우저 가상 인증기 검증은 PR #13의 Linux 테스트 작업에 포함된다.
 

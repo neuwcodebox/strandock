@@ -95,12 +95,46 @@ func (h *HTTP) putArtifact(w http.ResponseWriter, r *http.Request) {
 func (h *HTTP) receiveBinary(w http.ResponseWriter, r *http.Request, blob binaryRecord, validate func(*store.Tx) error) {
 	r.Close = true
 	w.Header().Set("Connection", "close")
+	var chunk *chunkRange
+	if value := r.Header.Get("Content-Range"); value != "" {
+		parsed, err := parseChunkRange(value, r.ContentLength)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		chunk = &parsed
+		blob.Size = parsed.total
+	}
 	if !protocol.ValidBlob(blob.Size, blob.SHA256) || !protocol.ValidTransferID(blob.ID) {
-		reply(w, nil, problem("invalid", "valid file ID, Content-Length and X-Content-SHA256 required"))
+		reply(w, nil, problem("invalid", "valid file ID, total size and X-Content-SHA256 required"))
 		return
 	}
-	body := transferReader{http.NewResponseController(w), r.Body}
-	value, err := h.core.putBinary(r.Context(), blob, body, validate)
+	controller := http.NewResponseController(w)
+	// The ordinary response deadline must not expire while a healthy
+	// upload is still reading its request body (or checking its final hash).
+	// Read progress is bounded independently; renew the write deadline
+	// when there is actually a response to send.
+	if err := controller.SetWriteDeadline(time.Time{}); err != nil {
+		reply(w, nil, problem("unavailable", "binary body deadline unavailable"))
+		return
+	}
+	body := transferReader{controller, r.Body}
+	var value any
+	var err error
+	if chunk != nil {
+		value, err = h.core.putBinaryChunk(r.Context(), blob, *chunk, body, validate)
+	} else {
+		value, err = h.core.putBinary(r.Context(), blob, body, validate)
+	}
+	if e := controller.SetWriteDeadline(time.Now().Add(transferIdle)); e != nil {
+		reply(w, nil, problem("unavailable", "binary response deadline unavailable"))
+		return
+	}
+	var offsetErr *uploadOffsetError
+	if errors.As(err, &offsetErr) {
+		jsonOut(w, http.StatusConflict, offsetErr.progress)
+		return
+	}
 	reply(w, value, err)
 }
 

@@ -18,7 +18,7 @@ import (
 
 func Client() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = 2 * time.Minute
+	transport.ResponseHeaderTimeout = transferIdleTimeout
 	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
@@ -74,10 +74,17 @@ func failure(resp *http.Response) (bool, error) {
 	var p struct {
 		Code string `json:"code"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&p)
+	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&p)
 	status := resp.StatusCode
+	// A 409's structured code distinguishes a permanent conflict from
+	// interrupted storage I/O. A silent/truncated error body is not itself
+	// proof of a permanent conflict; replay the immutable request.
+	var syntax *json.SyntaxError
+	var wrongType *json.UnmarshalTypeError
+	interruptedConflict := status == http.StatusConflict && decodeErr != nil && resp.ContentLength != 0 &&
+		!errors.As(decodeErr, &syntax) && !errors.As(decodeErr, &wrongType)
 	return status == http.StatusTooManyRequests || status >= 500 && status != http.StatusInsufficientStorage ||
-			status == http.StatusConflict && p.Code == "unavailable",
+			status == http.StatusConflict && p.Code == "unavailable" || interruptedConflict,
 		fmt.Errorf("binary transfer failed: HTTP %d", status)
 }
 
@@ -88,6 +95,9 @@ func permanentNetworkError(err error) bool {
 }
 
 func waitRetry(ctx context.Context, attempt int, firstRetry func()) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if attempt == 0 && firstRetry != nil {
 		firstRetry()
 	}
@@ -104,8 +114,14 @@ func waitRetry(ctx context.Context, attempt int, firstRetry func()) error {
 // Upload uses the same immutable ID and checksum for every retry. A server
 // may commit before the response reaches the client; replay is idempotent.
 func Upload(ctx context.Context, cl *http.Client, source io.ReadSeeker, meta protocol.BlobMetadata, newRequest func(io.Reader) (*http.Request, error), firstRetry func()) error {
+	return uploadWithIdle(ctx, cl, source, meta, newRequest, firstRetry, transferIdleTimeout)
+}
+func uploadWithIdle(ctx context.Context, cl *http.Client, source io.ReadSeeker, meta protocol.BlobMetadata, newRequest func(io.Reader) (*http.Request, error), firstRetry func(), idle time.Duration) error {
 	if !protocol.ValidBlob(meta.Size, meta.SHA256) {
 		return errors.New("invalid binary metadata")
+	}
+	if meta.Size > protocol.MaxTransferChunkBytes {
+		return uploadChunks(ctx, cl, source, meta, newRequest, firstRetry, idle)
 	}
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -124,7 +140,7 @@ func Upload(ctx context.Context, cl *http.Client, source io.ReadSeeker, meta pro
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("X-Content-SHA256", meta.SHA256)
-		resp, err := cl.Do(req)
+		resp, err := doWithProgress(ctx, cl, req, idle)
 		if err == nil {
 			if resp.StatusCode == http.StatusOK {
 				var got protocol.BlobMetadata
@@ -136,7 +152,11 @@ func Upload(ctx context.Context, cl *http.Client, source io.ReadSeeker, meta pro
 					}
 					return errors.New("uploaded binary metadata mismatch")
 				}
-				if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				var syntax *json.SyntaxError
+				var wrongType *json.UnmarshalTypeError
+				// Truncated responses and transport cancellation are safe
+				// to retry; a complete malformed JSON response is not.
+				if errors.As(err, &syntax) || errors.As(err, &wrongType) {
 					return errors.New("invalid upload response metadata")
 				}
 			} else {
@@ -158,6 +178,9 @@ func Upload(ctx context.Context, cl *http.Client, source io.ReadSeeker, meta pro
 // resuming by exact byte offset. The caller publishes the destination only
 // after this function returns success.
 func Download(ctx context.Context, cl *http.Client, dst io.Writer, meta protocol.BlobMetadata, newRequest func() (*http.Request, error), firstRetry func()) error {
+	return downloadWithIdle(ctx, cl, dst, meta, newRequest, firstRetry, transferIdleTimeout)
+}
+func downloadWithIdle(ctx context.Context, cl *http.Client, dst io.Writer, meta protocol.BlobMetadata, newRequest func() (*http.Request, error), firstRetry func(), idle time.Duration) error {
 	if !protocol.ValidBlob(meta.Size, meta.SHA256) {
 		return errors.New("invalid binary metadata")
 	}
@@ -174,7 +197,7 @@ func Download(ctx context.Context, cl *http.Client, dst io.Writer, meta protocol
 		if offset > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 		}
-		resp, err := cl.Do(req)
+		resp, err := doWithProgress(ctx, cl, req, idle)
 		if err == nil {
 			if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
 				if resp.Header.Get("X-Content-SHA256") != meta.SHA256 ||

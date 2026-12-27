@@ -168,6 +168,9 @@ func printThread(out io.Writer, v server.ThreadView) {
 	if reason != "" {
 		fmt.Fprintf(out, "\nReason: %s\n", terminalText(reason))
 	}
+	if th.Reason != "" && th.Reason != reason && (v.Execution == nil || v.Execution.ID == th.ExecutionID) {
+		fmt.Fprintf(out, "\nThread attention: %s\n", terminalText(th.Reason))
+	}
 	if len(th.Questions) > 0 {
 		fmt.Fprintln(out, "\nPending requests (current execution):")
 		for _, q := range th.Questions {
@@ -180,6 +183,9 @@ func printThread(out io.Writer, v server.ThreadView) {
 				fmt.Fprintf(out, "    Review: %s\n", oneLine(q.ReviewURL))
 			}
 		}
+	}
+	if v.Notifications != nil {
+		fmt.Fprintf(out, "\nNotifications: %d delivered, %d pending (%d retrying)\n", v.Notifications.Delivered, v.Notifications.Pending, v.Notifications.Retrying)
 	}
 	if len(v.Events) > 0 {
 		fmt.Fprintln(out, "\nEvents:")

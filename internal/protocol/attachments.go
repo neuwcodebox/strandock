@@ -13,6 +13,7 @@ const (
 	MaxAttachmentPathBytes        = 1024
 	MaxAttachmentFileBytes        = 1 << 20
 	MaxAttachmentBytes            = 2 << 20
+	MaxTransferChunkBytes         = 16 << 20
 	MaxTransferBytes              = 2 << 30
 	MaxTransferredAttachmentBytes = 4 << 30
 	AttachmentStageDir            = ".strandock-attachment-stage"
@@ -110,4 +111,14 @@ func ValidTransferID(id string) bool {
 		}
 	}
 	return true
+}
+
+// UploadProgress acknowledges only bytes durably committed to an immutable
+// binary upload. OffsetMismatch tells a client to resume at Offset after
+// the server discarded an expired partial or received an out-of-order chunk.
+type UploadProgress struct {
+	BlobMetadata
+	Offset         int64 `json:"offset"`
+	Complete       bool  `json:"complete"`
+	OffsetMismatch bool  `json:"offset_mismatch,omitempty"`
 }

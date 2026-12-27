@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,7 @@ type HTTP struct {
 	publicBodyTimeout time.Duration
 	responseSlots     map[string]chan struct{}
 	releaseSlots      chan struct{}
+	waitSlots         chan struct{}
 	transferSlots     chan struct{}
 	responseTimeout   time.Duration
 	releaseTimeout    time.Duration
@@ -77,7 +79,7 @@ func NewHTTP(c *Core, cfg HTTPConfig, log *slog.Logger) (http.Handler, error) {
 			"": make(chan struct{}, 16), "admin": make(chan struct{}, 8),
 			"client": make(chan struct{}, 16), "draft": make(chan struct{}, 8),
 		},
-		releaseSlots: make(chan struct{}, 16), transferSlots: make(chan struct{}, 8), responseTimeout: 45 * time.Second, releaseTimeout: 2 * time.Minute,
+		releaseSlots: make(chan struct{}, 16), waitSlots: make(chan struct{}, 4), transferSlots: make(chan struct{}, 8), responseTimeout: 45 * time.Second, releaseTimeout: 2 * time.Minute,
 		downloadActive: map[string]int{}, workerSessions: newWorkerSessionLimiter(128, 2),
 	}
 	direct, draft := h.mcp(false), h.mcp(true)
@@ -383,6 +385,33 @@ func (h *HTTP) start(w http.ResponseWriter, r *http.Request) {
 }
 func (h *HTTP) read(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if q.Has("wait_seconds") {
+		seconds, err := strconv.Atoi(q.Get("wait_seconds"))
+		if err != nil {
+			reply(w, nil, problem("invalid", "invalid wait_seconds"))
+			return
+		}
+		in := readArgs{ThreadID: r.PathValue("id"), ExecutionID: q.Get("execution_id"), WaitSeconds: &seconds, DeliveryAfter: q.Get("delivery_after")}
+		if q.Has("after") {
+			value, err := strconv.ParseInt(q.Get("after"), 10, 64)
+			if err != nil {
+				reply(w, nil, problem("invalid", "invalid after cursor"))
+				return
+			}
+			in.After = &value
+		}
+		if q.Has("limit") {
+			value, err := strconv.Atoi(q.Get("limit"))
+			if err != nil {
+				reply(w, nil, problem("invalid", "invalid limit"))
+				return
+			}
+			in.Limit = &value
+		}
+		result, err := h.readThread(r.Context(), in, h.role(r) == "draft")
+		reply(w, result, err)
+		return
+	}
 	var after int64
 	var limit int
 	fmt.Sscan(q.Get("after"), &after)

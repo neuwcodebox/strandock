@@ -61,8 +61,7 @@ func (c *Core) putBinary(ctx context.Context, r binaryRecord, body io.Reader, va
 		return protocol.BlobMetadata{}, problem("rate_limit", "file transfer already in progress")
 	}
 	var prior binaryRecord
-	var used int64
-	var count int
+	var usage binaryUsage
 	found := false
 	err := c.db.Update(ctx, func(t *store.Tx) error {
 		if err := validate(t); err != nil {
@@ -70,25 +69,22 @@ func (c *Core) putBinary(ctx context.Context, r binaryRecord, body io.Reader, va
 		}
 		if err := t.Get("binary", key, &prior); err == nil {
 			found = true
-			if prior.BlobMetadata != r.BlobMetadata || prior.WorkerID != r.WorkerID || prior.CommandID != r.CommandID {
-				// An input upload may already have been assigned to a worker.
-				if r.Kind != "input" || prior.BlobMetadata != r.BlobMetadata {
-					return problem("conflict", "file ID already used with different content")
-				}
+			if !matchingBinary(prior, r) {
+				return problem("conflict", "file ID already used with different content")
 			}
 			return nil
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
-		rows, err := store.List[binaryRecord](t, "binary")
-		if err != nil {
+		var partial binaryPartial
+		if err := t.Get("binary_partials", key, &partial); err == nil {
+			return problem("conflict", "file has a partial upload; use chunked upload")
+		} else if !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
-		count = len(rows)
-		for _, b := range rows {
-			used += b.Size
-		}
-		return nil
+		var err error
+		usage, err = retainedBinaryUsage(t)
+		return err
 	})
 	if err == nil && found {
 		info, statErr := os.Stat(s.filename(key))
@@ -99,22 +95,7 @@ func (c *Core) putBinary(ctx context.Context, r binaryRecord, body io.Reader, va
 		return r.BlobMetadata, err
 	}
 	if err == nil {
-		var pending int64
-		for _, n := range s.uploading {
-			pending += n
-		}
-		if r.Size > binaryQuota-used-pending || count+len(s.uploading) >= binaryCount {
-			err = problem("capacity", "binary transfer storage capacity exhausted")
-		}
-		if err == nil {
-			err = os.MkdirAll(s.root, 0700)
-		}
-		if err == nil {
-			// Leave filesystem space for the orchestration database and logs.
-			if free, diskErr := transferFreeBytes(s.root); diskErr == nil && uint64(r.Size+pending+(128<<20)) > free {
-				err = problem("capacity", "insufficient free storage for binary transfer")
-			}
-		}
+		err = s.checkCapacity(r.Size, usage)
 		if err == nil {
 			s.uploading[key] = r.Size
 		}
@@ -320,6 +301,35 @@ func (c *Core) reclaimBinary(ctx context.Context) error {
 				remove = append(remove, filename)
 			}
 		}
+		partials, err := store.List[binaryPartial](t, "binary_partials")
+		if err != nil {
+			return err
+		}
+		for _, p := range partials {
+			_, active := s.uploading[p.key()]
+			live := c.now().Before(p.UpdatedAt.Add(uploadRetention))
+			if p.Kind == "artifact" {
+				var req artifactRequest
+				e := t.Get("artifact_requests", p.ID, &req)
+				if e != nil && !errors.Is(e, store.ErrNotFound) {
+					return e
+				}
+				live = live && e == nil && c.now().Before(req.CreatedAt.Add(requestRetention))
+			}
+			names := []string{s.partialFilename(p.key()), s.filename(p.key())}
+			if active || live {
+				// The final name may already exist if the process crashed
+				// between the rename and its metadata transaction.
+				for _, name := range names {
+					keep[filepath.Base(name)] = true
+				}
+			} else {
+				if err := t.Delete("binary_partials", p.key()); err != nil {
+					return err
+				}
+				remove = append(remove, names...)
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -347,7 +357,7 @@ func (c *Core) reclaimBinary(ctx context.Context) error {
 		}
 		// Only remove files owned by this binary store, including orphaned
 		// temporary uploads after a crash. Never follow symlinks.
-		if _, err := hex.DecodeString(name[:64]); err == nil && (strings.HasSuffix(name, ".blob") || strings.HasSuffix(name, ".part")) {
+		if _, err := hex.DecodeString(name[:64]); err == nil && (strings.HasSuffix(name, ".blob") || strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".partial")) {
 			_ = os.Remove(filepath.Join(s.root, name))
 		}
 	}

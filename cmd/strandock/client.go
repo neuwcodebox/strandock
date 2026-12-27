@@ -79,6 +79,9 @@ func clientCmd(ctx context.Context, group string, args []string) error {
 	if token == "" {
 		return errors.New("set STRANDOCK_TOKEN; administrative commands accept STRANDOCK_ADMIN_TOKEN")
 	}
+	if op == "thread wait" {
+		return waitClient(ctx, o.base, token, req, o)
+	}
 	if op == "thread start" && len(o.attachments) > 0 {
 		uploads, err := prepareUploads(ctx, o.attachments, o.requestID)
 		if err != nil {
@@ -177,6 +180,10 @@ func clientFlags(op string) (*flag.FlagSet, *clientOptions, string, string) {
 		page()
 		f.StringVar(&o.deliveryAfter, "delivery-after", "", "notification delivery cursor")
 		summary, example = "Read a thread, its outcome, pending questions and event history.", "thread read --id THREAD_ID --after 0 --limit 30"
+	case "thread wait":
+		id("thread")
+		execution()
+		summary, example = "Wait until the selected execution finishes or needs input; Ctrl+C only stops waiting.", "thread wait --id THREAD_ID --execution EXEC_ID"
 	case "thread start":
 		f.StringVar(&o.workerID, "worker", "", "target worker ID (required)")
 		f.StringVar(&o.provider, "provider", "codex", "provider name")
@@ -325,6 +332,10 @@ func (o *clientOptions) request(op string, persistent *bool) (clientRequest, err
 		return clientRequest{}, err
 	}
 	switch op {
+	case "thread wait":
+		add("execution_id", o.execution)
+		add("wait_seconds", "25")
+		return get(threadPath), nil
 	case "thread read":
 		add("execution_id", o.execution)
 		if o.after != "" {
@@ -464,4 +475,42 @@ func call(ctx context.Context, base, token string, r clientRequest, rawOut io.Wr
 		return nil, fmt.Errorf("HTTP %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 	return b, nil
+}
+
+// Each HTTP observation is bounded; the CLI continues waiting across
+// observations until the execution reaches an outcome or needs attention.
+func waitClient(ctx context.Context, base, token string, req clientRequest, o *clientOptions) error {
+	for {
+		body, err := call(ctx, base, token, req, nil)
+		if err != nil {
+			return err
+		}
+		var v server.WaitResult
+		if err = json.Unmarshal(body, &v); err != nil {
+			return err
+		}
+		if v.Thread.ID == "" || v.Execution == nil || v.Execution.ID == "" {
+			return errors.New("server did not return a thread execution")
+		}
+		if !v.Waiting {
+			if o.raw {
+				_, err = os.Stdout.Write(body)
+				return err
+			}
+			printThread(os.Stdout, v.ThreadView)
+			return nil
+		}
+		// The first response resolves the execution if --execution was omitted.
+		o.execution = v.Execution.ID
+		req, err = o.request("thread wait", nil)
+		if err != nil {
+			return err
+		}
+		// A saturated wait pool may return immediately. Do not busy-loop.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }

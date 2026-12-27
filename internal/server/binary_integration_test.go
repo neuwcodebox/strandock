@@ -25,6 +25,7 @@ import (
 	"github.com/neuwcodebox/strandock/internal/provider"
 	"github.com/neuwcodebox/strandock/internal/server"
 	"github.com/neuwcodebox/strandock/internal/store"
+	"github.com/neuwcodebox/strandock/internal/transfer"
 	"github.com/neuwcodebox/strandock/internal/worker"
 )
 
@@ -45,7 +46,13 @@ func TestStreamedAttachmentAndArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts.Config.Handler = h
+	ts.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.ContentLength > protocol.MaxTransferChunkBytes {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 	ts.Start()
 	defer ts.Close()
 	raw := func(token, method, p string, b []byte, sum string, headers map[string]string) (int, []byte, http.Header) {
@@ -95,6 +102,25 @@ func TestStreamedAttachmentAndArtifacts(t *testing.T) {
 	if status, _, _ := raw(clientToken, "PUT", "/v1/uploads/input", []byte("other"), strings.Repeat("0", 64), nil); status != 409 {
 		t.Fatalf("upload overwrite: %d", status)
 	}
+	// The deployed reverse proxy may reject a large single request, but
+	// the same bytes must pass through the bounded chunk protocol.
+	large := bytes.Repeat([]byte{17, 31, 7, 19}, protocol.MaxTransferChunkBytes/4+8192)
+	largeHash := sha256.Sum256(large)
+	largeMeta := protocol.BlobMetadata{ID: "large", Size: int64(len(large)), SHA256: hex.EncodeToString(largeHash[:])}
+	if status, _, _ := raw(clientToken, "PUT", "/v1/uploads/large", large, largeMeta.SHA256, nil); status != 413 {
+		t.Fatalf("proxy did not reject oversized request: %d", status)
+	}
+	cl := transfer.Client()
+	defer cl.CloseIdleConnections()
+	if err := transfer.Upload(ctx, cl, bytes.NewReader(large), largeMeta, func(body io.Reader) (*http.Request, error) {
+		req, e := http.NewRequestWithContext(ctx, http.MethodPut, ts.URL+"/v1/uploads/large", body)
+		if e == nil {
+			req.Header.Set("Authorization", "Bearer "+clientToken)
+		}
+		return req, e
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
 	var code map[string]string
 	if status := call(t, ctx, ts.URL, admin, "POST", "/v1/admin/codes", nil, &code); status != 200 {
 		t.Fatal(status)
@@ -132,7 +158,7 @@ func TestStreamedAttachmentAndArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sess.Close()
-	start := protocol.Start{WorkerID: cfg.ID, Provider: "codex", Prompt: "binary attachment", RequestID: "binary-start", Files: []protocol.FileInput{{Path: "nested/input.bin", BlobID: meta.ID, Size: meta.Size, SHA256: meta.SHA256}, {Path: "small.txt", Data: []byte("inline")}}}
+	start := protocol.Start{WorkerID: cfg.ID, Provider: "codex", Prompt: "binary attachment", RequestID: "binary-start", Files: []protocol.FileInput{{Path: "nested/input.bin", BlobID: meta.ID, Size: meta.Size, SHA256: meta.SHA256}, {Path: "nested/large.bin", BlobID: largeMeta.ID, Size: largeMeta.Size, SHA256: largeMeta.SHA256}, {Path: "small.txt", Data: []byte("inline")}}}
 	wrong := start
 	wrong.Files = append([]protocol.FileInput{}, start.Files...)
 	wrong.Files[0].SHA256 = strings.Repeat("0", 64)
@@ -155,6 +181,9 @@ func TestStreamedAttachmentAndArtifacts(t *testing.T) {
 	if err != nil || !bytes.Equal(file, input) {
 		t.Fatalf("large attachment mismatch: %v", err)
 	}
+	if got, err := os.ReadFile(filepath.Join(cfg.WorkspaceRoot, ret.ThreadID, "nested", "large.bin")); err != nil || !bytes.Equal(got, large) {
+		t.Fatalf("chunked input mismatch: %v", err)
+	}
 	if bytes, err := os.ReadFile(filepath.Join(cfg.WorkspaceRoot, ret.ThreadID, "small.txt")); err != nil || string(bytes) != "inline" {
 		t.Fatalf("legacy attachment mismatch: %v", err)
 	}
@@ -168,14 +197,18 @@ func TestStreamedAttachmentAndArtifacts(t *testing.T) {
 		t.Fatalf("upload bound twice: %d", status)
 	}
 	// Request binary results through the official MCP tool, without embedding bytes.
-	for _, ctl := range []protocol.Control{{ThreadID: ret.ThreadID, RequestID: "file-result", FilePath: "nested/input.bin", ArtifactMode: "download"}, {ThreadID: ret.ThreadID, RequestID: "folder-result", FilePath: "nested", ArtifactMode: "archive"}, {ThreadID: ret.ThreadID, RequestID: "workspace-result", FilePath: ".", ArtifactMode: "archive"}} {
+	for _, ctl := range []protocol.Control{{ThreadID: ret.ThreadID, RequestID: "file-result", FilePath: "nested/large.bin", ArtifactMode: "download"}, {ThreadID: ret.ThreadID, RequestID: "folder-result", FilePath: "nested", ArtifactMode: "archive"}, {ThreadID: ret.ThreadID, RequestID: "workspace-result", FilePath: ".", ArtifactMode: "archive"}} {
 		result, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "request_artifact", Arguments: ctl})
 		if err != nil || result.IsError {
 			t.Fatalf("artifact request failed: %+v %v", result, err)
 		}
 		var artevent protocol.Event
 		until(t, ctx, func() bool {
-			return call(t, ctx, ts.URL, clientToken, "GET", "/v1/artifacts/"+ctl.RequestID, nil, &artevent) == 200 && artevent.Type == "thread.artifact_ready"
+			status := call(t, ctx, ts.URL, clientToken, "GET", "/v1/artifacts/"+ctl.RequestID, nil, &artevent)
+			if artevent.Type == "thread.artifact_failed" {
+				t.Fatalf("artifact failed: %s", artevent.Data)
+			}
+			return status == 200 && artevent.Type == "thread.artifact_ready"
 		})
 		var response struct {
 			Streamed    bool
@@ -204,11 +237,11 @@ func TestStreamedAttachmentAndArtifacts(t *testing.T) {
 			t.Fatalf("binary result %d %d", status, len(b))
 		}
 		if ctl.ArtifactMode == "download" {
-			if !bytes.Equal(b, input) {
+			if !bytes.Equal(b, large) {
 				t.Fatal("artifact bytes mismatch")
 			}
 			status, part, _ := raw(clientToken, "GET", "/v1/artifacts/"+ctl.RequestID+"/content", nil, "", map[string]string{"Range": "bytes=1-5"})
-			if status != 206 || !bytes.Equal(part, input[1:6]) {
+			if status != 206 || !bytes.Equal(part, large[1:6]) {
 				t.Fatalf("range download %d", status)
 			}
 		} else {
@@ -229,7 +262,7 @@ func TestStreamedAttachmentAndArtifacts(t *testing.T) {
 					t.Fatal("archive includes staging debris")
 				}
 			}
-			if file == nil || ctl.FilePath != "." && len(zr.File) != 1 {
+			if file == nil || ctl.FilePath != "." && len(zr.File) != 2 {
 				t.Fatalf("unexpected archive files: %+v", zr.File)
 			}
 			f, err := file.Open()
@@ -246,7 +279,7 @@ func TestStreamedAttachmentAndArtifacts(t *testing.T) {
 	// Browser users get an authenticated download page rather than a leaked
 	// bearer token or public file URL.
 	status, page, _ := raw("", "GET", "/download/file-result?file=1", nil, "", nil)
-	if status != 200 || !bytes.Contains(page, []byte("Sign in")) || bytes.Equal(page, input) {
+	if status != 200 || !bytes.Contains(page, []byte("Sign in")) || bytes.Equal(page, large) {
 		t.Fatalf("unauthenticated file download %d", status)
 	}
 	jar, _ := cookiejar.New(nil)
@@ -273,7 +306,7 @@ func TestStreamedAttachmentAndArtifacts(t *testing.T) {
 	}
 	downloaded, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || resp.StatusCode != 200 || !bytes.Equal(downloaded, input) {
+	if err != nil || resp.StatusCode != 200 || !bytes.Equal(downloaded, large) {
 		t.Fatalf("operator binary download: %d %v", resp.StatusCode, err)
 	}
 }

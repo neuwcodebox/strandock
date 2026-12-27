@@ -46,6 +46,11 @@ func init() {
 	recoveredNewTurn := os.Getenv("STRANDOCK_FAKE_RECOVERED_NEW_TURN") == "1"
 	childFailure := os.Getenv("STRANDOCK_FAKE_CHILD_FAILURE") == "1"
 	nestedRecovery := os.Getenv("STRANDOCK_FAKE_NESTED_RECOVERY") == "1"
+	lostStartAck := os.Getenv("STRANDOCK_FAKE_LOST_START_ACK")
+	prelaunch := os.Getenv("STRANDOCK_FAKE_PRELAUNCH")
+	usageLimit := os.Getenv("STRANDOCK_FAKE_USAGE_LIMIT")
+	usageReads := 0
+	usageResumed := false
 	grandchildPolls := 0
 	turnNo := 0
 	var cwd string
@@ -77,12 +82,53 @@ func init() {
 				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "configured model/effort missing"}})
 				continue
 			}
-			if nestedRecovery {
+			if nestedRecovery || lostStartAck != "" || prelaunch != "" {
 				cwd = params.CWD
 			}
-			reply(m.ID, map[string]any{"thread": map[string]string{"id": "native"}, "model": "example", "reasoningEffort": "medium"})
+			thread := map[string]any{"id": "native"}
+			if prelaunch == "foreign-active" {
+				thread["status"] = map[string]string{"type": "active"}
+			}
+			reply(m.ID, map[string]any{"thread": thread, "model": "example", "reasoningEffort": "medium"})
 		case "thread/read":
-			if recoveredNewTurn {
+			if prelaunch != "" {
+				th := map[string]any{"status": map[string]string{"type": "idle"}}
+				if prelaunch != "omitted" {
+					th["turns"] = []any{}
+				}
+				if prelaunch == "previous" || prelaunch == "foreign-active" {
+					turns := []map[string]any{{"id": "previous-turn", "status": "completed", "itemsView": "full", "items": []map[string]string{{"type": "userMessage", "id": "previous-input", "clientId": "previous-execution"}}}}
+					if prelaunch == "foreign-active" {
+						th["status"] = map[string]string{"type": "active"}
+						turns = append(turns, map[string]any{"id": "foreign-turn", "status": "inProgress", "itemsView": "full", "items": []map[string]string{{"type": "userMessage", "id": "foreign-input", "clientId": "foreign-execution"}}})
+					}
+					th["turns"] = turns
+				}
+				reply(m.ID, map[string]any{"thread": th})
+			} else if lostStartAck != "" {
+				id, _ := os.ReadFile(filepath.Join(cwd, "accepted-input"))
+				clientID := string(id)
+				if lostStartAck == "unattributed" || lostStartAck == "native-chain" {
+					clientID = "previous-execution"
+				} else if lostStartAck == "continuation" {
+					clientID += ":continuation-id"
+				}
+				status := "completed"
+				if lostStartAck == "interrupted" {
+					status = "interrupted"
+				}
+				items := []map[string]any{
+					{"id": "input", "type": "userMessage", "clientId": clientID},
+					{"id": "report", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"committed once","evidence":"fixture file","retained_background":false}`},
+				}
+				latest := map[string]any{"id": "unknown-to-worker", "status": status, "items": items}
+				turns := []map[string]any{latest}
+				if lostStartAck == "native-chain" {
+					latest["rootTurnId"] = "root-turn"
+					turns = append([]map[string]any{{"id": "root-turn", "status": "completed", "items": []map[string]string{{"type": "userMessage", "id": "input", "clientId": string(id)}}}}, latest)
+				}
+				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "idle"}, "turns": turns}})
+			} else if recoveredNewTurn {
 				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "active"}, "turns": []map[string]string{{"id": "old-turn", "status": "completed"}, {"id": "new-turn", "status": "inProgress"}}}})
 				event("turn/started", map[string]any{"threadId": "native", "turn": map[string]string{"id": "new-turn"}})
 				_ = enc.Encode(map[string]any{"id": 78, "method": "item/tool/requestUserInput", "params": map[string]any{"threadId": "native", "turnId": "new-turn", "questions": []map[string]string{{"id": "q", "question": "Continue?"}}}})
@@ -131,6 +177,55 @@ func init() {
 				reply(m.ID, map[string]any{"thread": map[string]any{"status": map[string]string{"type": "idle"}}})
 			}
 		case "turn/start":
+			if prelaunch != "" {
+				var params struct {
+					ClientID string              `json:"clientUserMessageId"`
+					Input    []map[string]string `json:"input"`
+				}
+				_ = json.Unmarshal(m.Params, &params)
+				if prelaunch == "foreign-active" || prelaunch == "omitted" || params.ClientID != "new-execution" || !strings.Contains(params.Input[0]["text"], "original input") {
+					os.Exit(1)
+				}
+				if _, err := os.Stat(filepath.Join(cwd, "launch-intent")); err != nil {
+					os.Exit(1)
+				}
+				file, err := os.OpenFile(filepath.Join(cwd, "dispatched"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+				if err != nil {
+					os.Exit(1)
+				}
+				_, _ = file.WriteString(params.ClientID)
+				_ = file.Close()
+				reply(m.ID, map[string]any{"turn": map[string]string{"id": "new-turn", "status": "inProgress"}})
+				event("item/completed", map[string]any{"threadId": "native", "turnId": "new-turn", "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"launched after recovery","evidence":"fixture","retained_background":false}`}})
+				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": "new-turn", "status": "completed"}})
+				continue
+			}
+			if usageLimit != "" {
+				if turnNo != 0 {
+					os.Exit(1)
+				}
+				turnNo++
+				reply(m.ID, map[string]any{"turn": map[string]string{"id": "limited-turn", "status": "inProgress"}})
+				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": "limited-turn", "status": "failed"}})
+				event("thread/goal/updated", map[string]any{"threadId": "native", "goal": map[string]string{"status": "usageLimited"}})
+				continue
+			}
+			if lostStartAck != "" {
+				var params struct {
+					ClientID string `json:"clientUserMessageId"`
+				}
+				_ = json.Unmarshal(m.Params, &params)
+				file := filepath.Join(cwd, "accepted-input")
+				f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+				if err != nil {
+					_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "original request was replayed"}})
+					continue
+				}
+				_, _ = f.WriteString(params.ClientID)
+				_ = f.Close()
+				// The native Turn and its effect were committed before the pipe died.
+				os.Exit(0)
+			}
 			turnNo++
 			if nestedRecovery || recoveredNewTurn || cancelOnlyRecovery {
 				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "recovery must not start an original turn"}})
@@ -188,6 +283,15 @@ func init() {
 				continue
 			}
 			if followup {
+				if turnNo > 1 {
+					var params struct {
+						ClientID string `json:"clientUserMessageId"`
+					}
+					_ = json.Unmarshal(m.Params, &params)
+					if !strings.HasPrefix(params.ClientID, "exec:") || len(params.ClientID) == len("exec:") {
+						os.Exit(1)
+					}
+				}
 				id := fmt.Sprintf("turn-%d", turnNo)
 				bg = 0
 				status := "incomplete"
@@ -224,13 +328,47 @@ func init() {
 				}
 				event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": "turn-1", "status": "completed"}})
 			}
+		case "account/rateLimits/read":
+			usageReads++
+			if usageLimit == "recover" && usageReads == 1 {
+				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32000, "message": "temporary usage read failure"}})
+				continue
+			}
+			allowed := usageLimit == "recover" && usageReads >= 3
+			reset := time.Now().Add(-time.Minute).Unix()
+			if usageLimit == "future" {
+				reset = time.Now().Add(time.Hour).Unix()
+			}
+			reply(m.ID, map[string]any{"ordinaryUsageAllowed": allowed, "rateLimits": map[string]any{
+				"primary":   map[string]any{"usedPercent": 20, "resetsAt": time.Now().Add(time.Minute).Unix()},
+				"secondary": map[string]any{"usedPercent": 100, "resetsAt": reset},
+			}})
+		case "thread/goal/set":
+			if usageLimit != "recover" || usageReads < 3 {
+				os.Exit(1)
+			}
+			usageResumed = true
+			reply(m.ID, map[string]any{})
+			event("turn/started", map[string]any{"threadId": "native", "turn": map[string]string{"id": "resumed-turn"}})
+			event("item/completed", map[string]any{"threadId": "native", "turnId": "resumed-turn", "item": map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": `{"status":"completed","summary":"continued after confirmed reset","evidence":"fixture","retained_background":false}`}})
+			event("turn/completed", map[string]any{"threadId": "native", "turn": map[string]string{"id": "resumed-turn", "status": "completed"}})
 		case "thread/goal/get":
-			if blockedGoal {
+			if usageLimit != "" {
+				status := "usageLimited"
+				if usageResumed {
+					status = "completed"
+				}
+				reply(m.ID, map[string]any{"goal": map[string]string{"status": status}})
+			} else if blockedGoal {
 				reply(m.ID, map[string]any{"goal": map[string]string{"status": "blocked"}})
 			} else {
 				reply(m.ID, map[string]any{"goal": nil})
 			}
 		case "turn/interrupt":
+			if prelaunch != "" {
+				_ = os.WriteFile(filepath.Join(cwd, "unowned-control"), nil, 0600)
+				os.Exit(1)
+			}
 			if recoveredCancel {
 				if !strings.Contains(string(m.Params), "\"turn-1\"") {
 					os.Exit(1)
@@ -243,6 +381,10 @@ func init() {
 				reply(m.ID, map[string]any{})
 			}
 		case "thread/goal/clear":
+			if prelaunch != "" {
+				_ = os.WriteFile(filepath.Join(cwd, "unowned-control"), nil, 0600)
+				os.Exit(1)
+			}
 			reply(m.ID, map[string]any{})
 		case "thread/backgroundTerminals/terminate":
 			if cancelOnlyRecovery && os.Getenv("STRANDOCK_FAKE_STOP_UNCONFIRMED") == "1" {
@@ -268,7 +410,9 @@ func init() {
 			reply(m.ID, map[string]bool{"terminated": true})
 		case "thread/backgroundTerminals/list":
 			bg++
-			if nestedRecovery {
+			if lostStartAck != "" || usageLimit != "" || prelaunch != "" {
+				reply(m.ID, map[string]any{"data": []any{}})
+			} else if nestedRecovery {
 				var params struct {
 					ThreadID string `json:"threadId"`
 				}
@@ -1132,5 +1276,238 @@ func TestRejectedConditionalStopObservesExistingNewTurnWithoutReopen(t *testing.
 	})
 	if err != nil || !rejected || !completed {
 		t.Fatalf("could not observe recovered turn after rejected stop: %v %v %v", err, rejected, completed)
+	}
+}
+
+func TestRecoverCompletedTurnAfterLostStartResponse(t *testing.T) {
+	for _, mode := range []string{"completed", "interrupted", "continuation", "native-chain", "unattributed"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+			t.Setenv("STRANDOCK_FAKE_LOST_START_ACK", mode)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			eng := Engine{Binary: exe, Model: "example", Effort: "medium"}
+			run := provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "this-execution", Model: "example", Effort: "medium"}, Prompt: "commit once", Dir: t.TempDir()}
+			first, err := eng.Open(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = first.Run(ctx, run, func(kind, turn string, payload any) error {
+				if kind == "thread.execution.started" {
+					run.Thread.NativeID = payload.(map[string]string)["native_id"]
+				}
+				if kind == "turn.started" {
+					t.Error("start response unexpectedly delivered")
+				}
+				return nil
+			})
+			_ = first.Close()
+			if !errors.Is(err, provider.ErrSessionLost) || run.Thread.NativeID == "" {
+				t.Fatalf("missing lost-reply failure: %v", err)
+			}
+			run.Recovery = true
+			second, err := eng.Open(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer second.Close()
+			var terminal string
+			var startSeen bool
+			err = second.Run(ctx, run, func(kind, turn string, payload any) error {
+				switch kind {
+				case "turn.started":
+					if turn != "unknown-to-worker" {
+						return fmt.Errorf("incorrect recovered turn %q", turn)
+					}
+					startSeen = true
+				case "thread.execution.completed", "thread.execution.interrupted":
+					if !startSeen || turn != "unknown-to-worker" {
+						return errors.New("result preceded durable recovered turn")
+					}
+					terminal = kind
+					if kind == "thread.execution.completed" && !strings.Contains(payload.(map[string]string)["result"], "committed once") {
+						return errors.New("lost actual result")
+					}
+				}
+				return nil
+			})
+			if mode == "unattributed" {
+				if err == nil || !strings.Contains(err.Error(), "could not be attributed safely") || terminal != "" {
+					t.Fatalf("ambiguous previous execution was reused: %v, %s", err, terminal)
+				}
+			} else {
+				expected := "thread.execution.completed"
+				if mode == "interrupted" {
+					expected = "thread.execution.interrupted"
+				}
+				if err != nil || terminal != expected {
+					t.Fatalf("recovery failed: %v, %s", err, terminal)
+				}
+			}
+			if b, err := os.ReadFile(filepath.Join(run.Dir, "accepted-input")); err != nil || string(b) != run.Thread.ExecutionID {
+				t.Fatalf("committed input changed: %q, %v", b, err)
+			}
+		})
+	}
+}
+
+func TestUsageLimitedGoalResumesOnlyAfterProviderConfirms(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_USAGE_LIMIT", "recover")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	waits := 0
+	completed := false
+	err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "execution"}, Dir: t.TempDir(), Prompt: "finish"}, func(kind, turn string, p any) error {
+		switch kind {
+		case "thread.execution.retry_wait":
+			waits++
+		case "thread.execution.blocked", "thread.execution.failed":
+			return errors.New("transient quota check ended the request")
+		case "thread.execution.completed":
+			completed = turn == "resumed-turn" && strings.Contains(p.(map[string]string)["result"], "confirmed reset")
+		}
+		return nil
+	})
+	if err != nil || !completed || waits != 2 {
+		t.Fatalf("usage recovery: %v, completed=%v waits=%d", err, completed, waits)
+	}
+}
+
+func TestUsageLimitedGoalUsesExhaustedSecondaryWindow(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_USAGE_LIMIT", "future")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	observed := false
+	err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "execution"}, Dir: t.TempDir(), Prompt: "finish"}, func(kind, turn string, p any) error {
+		if kind != "thread.execution.retry_wait" {
+			return nil
+		}
+		reset, err := time.Parse(time.RFC3339, p.(map[string]string)["reset_at"])
+		if err != nil || time.Until(reset) < 50*time.Minute {
+			return fmt.Errorf("wrong exhausted window: %s %v", reset, err)
+		}
+		observed = true
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || !observed {
+		t.Fatalf("secondary quota wait: %v observed=%v", err, observed)
+	}
+}
+
+func TestRecoverProvenPrelaunchWithoutReplayingPreviousWork(t *testing.T) {
+	cases := []struct {
+		name, mode, previous                 string
+		marker, stop, cancelOnly, wantLaunch bool
+	}{
+		{name: "explicit-empty-legacy", mode: "empty", wantLaunch: true},
+		{name: "previous-before-dispatch", mode: "previous", previous: "previous-turn", marker: true, wantLaunch: true},
+		{name: "previous-dispatch-uncertain", mode: "previous", previous: "previous-turn"},
+		{name: "omitted-history", mode: "omitted"},
+		{name: "unowned-active", mode: "foreign-active", previous: "previous-turn"},
+		{name: "unowned-active-stop", mode: "foreign-active", previous: "previous-turn", cancelOnly: true},
+		{name: "cancel-before-dispatch", mode: "previous", previous: "previous-turn", marker: true, stop: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+			t.Setenv("STRANDOCK_FAKE_PRELAUNCH", tc.mode)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			dir := t.TempDir()
+			launched := 0
+			completed, interrupted := false, false
+			run := provider.Run{Recovery: true, CancelOnly: tc.cancelOnly, LaunchNotAttempted: tc.marker, PreviousTurnID: tc.previous, Thread: protocol.Thread{ID: "thread", ExecutionID: "new-execution", NativeID: "native", Model: "example", Effort: "medium"}, Prompt: "original input", Dir: dir, BeforeLaunch: func() error {
+				launched++
+				return os.WriteFile(filepath.Join(dir, "launch-intent"), []byte("persisted"), 0600)
+			}}
+			err = s.Run(ctx, run, func(kind, turn string, p any) error {
+				if kind == "thread.execution.started" && tc.stop {
+					return s.InterruptExecution(ctx, protocol.Command{Kind: "interrupt", Control: protocol.Control{Scope: "execution"}}, func() error { return nil })
+				}
+				if kind == "thread.execution.completed" {
+					completed = turn == "new-turn"
+				}
+				if kind == "thread.execution.interrupted" {
+					interrupted = true
+				}
+				return nil
+			})
+			if tc.wantLaunch {
+				if err != nil || !completed || launched != 1 {
+					t.Fatalf("safe prelaunch recovery failed: %v completed=%v launches=%d", err, completed, launched)
+				}
+			} else if tc.stop {
+				if err != nil || !interrupted || launched != 0 {
+					t.Fatalf("prelaunch cancellation failed: %v interrupted=%v launches=%d", err, interrupted, launched)
+				}
+			} else if err == nil || completed || interrupted || launched != 0 {
+				t.Fatalf("ambiguous work accepted: %v completed=%v interrupted=%v launches=%d", err, completed, interrupted, launched)
+			}
+			if tc.wantLaunch {
+				if b, e := os.ReadFile(filepath.Join(dir, "dispatched")); e != nil || string(b) != "new-execution" {
+					t.Fatalf("wrong native dispatch: %q %v", b, e)
+				}
+			} else if _, e := os.Stat(filepath.Join(dir, "dispatched")); !errors.Is(e, os.ErrNotExist) {
+				t.Fatalf("unexpected native dispatch: %v", e)
+			}
+			if _, e := os.Stat(filepath.Join(dir, "unowned-control")); !errors.Is(e, os.ErrNotExist) {
+				t.Fatalf("unowned native control: %v", e)
+			}
+		})
+	}
+}
+
+func TestResumeCannotInjectNewExecutionIntoForeignActiveTurn(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	t.Setenv("STRANDOCK_FAKE_PRELAUNCH", "foreign-active")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	attempted := false
+	err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "new-execution", NativeID: "native", Model: "example", Effort: "medium"}, Prompt: "original input", Dir: t.TempDir(), BeforeLaunch: func() error { attempted = true; return nil }}, func(string, string, any) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "already has an active Turn") || attempted {
+		t.Fatalf("foreign native Turn accepted new execution: %v attempted=%v", err, attempted)
 	}
 }

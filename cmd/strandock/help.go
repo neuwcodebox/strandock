@@ -79,6 +79,7 @@ Commands:
   list          List or search threads
   start         Start a new thread
   read          Inspect status, result, questions and event history
+  wait          Wait for the result or a pending question
   resume        Continue an existing thread
   steer         Add instructions to the active turn
   interrupt     Interrupt an execution or a turn
@@ -92,6 +93,7 @@ Examples:
   strandock thread workers
   strandock thread start --worker WORKER_ID --prompt "Run tests"
   strandock thread read --id THREAD_ID
+  strandock thread wait --id THREAD_ID
   strandock thread resume --id THREAD_ID --prompt "Fix failures"
 
 Run strandock thread <command> --help for options. Use --json for the raw API response.
