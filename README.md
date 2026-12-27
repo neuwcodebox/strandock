@@ -80,11 +80,11 @@ strandock worker service status
 ```sh
 strandock thread workers
 strandock thread start --worker WORKER_ID --provider codex --prompt "Check the health of this server"
-strandock thread read --id THREAD_ID
+strandock thread wait --id THREAD_ID
 strandock thread resume --id THREAD_ID --prompt "Investigate any problems you found"
 ```
 
-Use the returned Thread ID to resume on the original worker and the Execution ID to track a particular request. To retrieve a file from an inactive thread, run `strandock thread request-file --id THREAD_ID --file result.txt`, then `strandock thread read-file --id ARTIFACT_ID --output result.txt` when it is ready. Use `--help` for options and `--json` for automation. If a turn leaves background work running, check its status and end it before starting another execution on that thread.
+Use the returned Thread ID to resume on the original worker and the Execution ID to track a particular request. Waiting stops when the execution finishes or requires attention; cancelling the wait does not stop the execution. Use `thread read` to inspect progress and event history. To retrieve a file from an inactive thread, run `strandock thread request-file --id THREAD_ID --file result.txt`, then `strandock thread read-file --id ARTIFACT_ID --output result.txt` when it is ready. Use `--help` for options and `--json` for automation. If a turn leaves background work running, check its status and end it before starting another execution on that thread.
 
 ## Operations
 

@@ -11,13 +11,13 @@ import (
 	"github.com/neuwcodebox/strandock/internal/protocol"
 )
 
-type empty struct{}
-type readArgs struct {
-	ThreadID      string `json:"thread_id"`
-	ExecutionID   string `json:"execution_id,omitempty"`
-	After         int64  `json:"after,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
-	DeliveryAfter string `json:"delivery_after,omitempty"`
+type workerArgs struct {
+	WorkerID string `json:"worker_id,omitempty"`
+	Models   string `json:"models,omitempty"`
+}
+type threadListArgs struct {
+	ListFilter
+	IncludeDetails bool `json:"include_details,omitempty"`
 }
 type draftArgs struct {
 	Start  *protocol.Start   `json:"start,omitempty"`
@@ -25,6 +25,10 @@ type draftArgs struct {
 }
 type draftRead struct {
 	ID string `json:"id"`
+}
+type draftStatusArgs struct {
+	ID             string `json:"id"`
+	IncludeDetails bool   `json:"include_details,omitempty"`
 }
 
 func tool[In, Out any](s *mcp.Server, name, desc string, fn func(context.Context, In) (Out, error)) {
@@ -54,18 +58,61 @@ func tool[In, Out any](s *mcp.Server, name, desc string, fn func(context.Context
 }
 func (h *HTTP) mcp(draftOnly bool) http.Handler {
 	s := mcp.NewServer(&mcp.Implementation{Name: "strandock", Version: "0.1.0"}, nil)
-	tool(s, "list_workers", "List registered workers and available providers, models and effort", func(ctx context.Context, _ empty) ([]protocol.Worker, error) { return h.core.workers(ctx) })
-	tool(s, "list_threads", "List threads and execution status", h.core.threads)
-	tool(s, "read_thread", "Get thread, execution outcome, pending requests and paginated events", func(ctx context.Context, in readArgs) (ThreadView, error) {
-		v, e := h.core.readWithDeliveries(ctx, in.ThreadID, in.ExecutionID, in.After, in.Limit, in.DeliveryAfter)
-		h.prepareThreadView(&v, draftOnly)
-		return v, e
+	tool(s, "list_workers", "List registered workers and available providers, latest models by series, and reasoning options. Set models=all for older versions or models=none for status only; optionally select worker_id.", func(ctx context.Context, in workerArgs) ([]protocol.Worker, error) {
+		switch in.Models {
+		case "", "latest", "all", "none":
+		default:
+			return nil, problem("invalid", "models must be latest, all or none")
+		}
+		workers, err := h.core.workers(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]protocol.Worker, 0, len(workers))
+		for _, worker := range workers {
+			if in.WorkerID != "" && worker.ID != in.WorkerID {
+				continue
+			}
+			for i := range worker.Providers {
+				switch in.Models {
+				case "none":
+					worker.Providers[i].Models = nil
+				case "", "latest":
+					worker.Providers[i].Models = latestModels(worker.Providers[i])
+				}
+			}
+			out = append(out, worker)
+		}
+		return out, nil
+	})
+	tool(s, "list_threads", "List or search thread summaries; set include_details to include results and questions.", func(ctx context.Context, in threadListArgs) (ListResult, error) {
+		result, err := h.core.threads(ctx, in.ListFilter)
+		if !in.IncludeDetails {
+			for i := range result.Threads {
+				result.Threads[i].Result = ""
+				result.Threads[i].Questions = nil
+				result.Threads[i].NativeID = ""
+			}
+		}
+		return result, err
+	})
+	tool(s, "read_thread", "Get thread status, selected execution outcome and pending requests. Set wait_seconds (0–25) to wait for an outcome or attention; include_events or cursor/limit for history, include_deliveries for notification attempts.", func(ctx context.Context, in readArgs) (readResult, error) {
+		return h.readThread(ctx, in, draftOnly)
 	})
 	tool(s, "create_thread_draft", "Prepare inert start or resume draft for operator review; never executes", func(ctx context.Context, in draftArgs) (map[string]any, error) {
 		v, e := h.core.createDraft(ctx, Draft{Start: in.Start, Resume: in.Resume})
+		// The caller just supplied this request. Return its review
+		// reference rather than echoing the prompt and attachment bytes.
+		v.Start, v.Resume = nil, nil
 		return map[string]any{"draft": v, "review_url": h.operator.publicURL() + "/approve/" + v.ID}, e
 	})
-	tool(s, "read_thread_draft", "Read draft and execution linkage", func(ctx context.Context, in draftRead) (Draft, error) { return h.core.draft(ctx, in.ID, false) })
+	tool(s, "read_thread_draft", "Read draft state and execution linkage; set include_details to inspect the original request.", func(ctx context.Context, in draftStatusArgs) (Draft, error) {
+		d, err := h.core.draft(ctx, in.ID, false)
+		if !in.IncludeDetails {
+			d.Start, d.Resume = nil, nil
+		}
+		return d, err
+	})
 	if !draftOnly {
 		tool(s, "request_artifact", "Request retrieval of a relative regular file from an inactive thread (1 MiB max)", func(ctx context.Context, in protocol.Control) (map[string]string, error) {
 			e := h.core.Control(ctx, "artifact", in, false)
