@@ -69,6 +69,30 @@ strandock worker doctor
 strandock worker service status
 ```
 
+#### Separate the Codex session history (optional)
+
+To keep delegated conversations out of your normal Codex desktop history, give the worker its own Codex state directory. Use the worker's OS account to sign in to that directory first, then configure it:
+
+**Linux**
+```sh
+private_home="$HOME/.config/strandock/codex"
+mkdir -p "$private_home"
+CODEX_HOME="$private_home" CODEX_SQLITE_HOME="$private_home" codex login
+strandock worker configure provider --provider codex --codex-home "$private_home"
+```
+
+**Windows (new PowerShell session; close it when done)**
+```powershell
+$privateHome = Join-Path $env:APPDATA 'strandock\codex'
+New-Item -ItemType Directory -Force $privateHome | Out-Null
+$env:CODEX_HOME = $privateHome
+$env:CODEX_SQLITE_HOME = $privateHome
+codex login
+strandock worker configure provider --provider codex --codex-home $privateHome
+```
+
+Use a fresh, dedicated directory; its Codex authentication, settings, and session history are independent. Do not copy credential stores or point the private home at your desktop's sessions or SQLite databases. The worker checks the new provider's readiness before switching and applies the configuration after active work finishes. New threads persist normally in the private home; old threads in the previous home are not migrated and cannot resume while the private home is selected. Use `--codex-home=""` to restore the inherited home. The worker's own identity and configuration do not change.
+
 ### 3. Connect your AI
 
 **MCP.** Add `https://your-server.example/mcp` as a Streamable HTTP server. For ChatGPT, choose OAuth and run `docker compose exec strandock strandock admin mcp-code`. Enter the one-time code on the authorization screen. Other clients can connect with a bearer token and the permissions assigned to it.

@@ -34,11 +34,11 @@ func prompt(r *bufio.Reader, label string) string {
 }
 
 type workerOptions struct {
-	home, serverURL, name, description, workspaceRoot, key string
-	providerName, model, effort, binary, threadID          string
-	slots, retention                                       int
-	capacity                                               int64
-	pin, installService, raw                               bool
+	home, serverURL, name, description, workspaceRoot, key   string
+	providerName, model, effort, binary, threadID, codexHome string
+	slots, retention                                         int
+	capacity                                                 int64
+	pin, installService, raw                                 bool
 }
 
 func workerCmd(ctx context.Context, args []string) error {
@@ -92,6 +92,7 @@ func workerCmd(ctx context.Context, args []string) error {
 		f.StringVar(&o.model, "model", "", "default model (empty resets the default)")
 		f.StringVar(&o.effort, "effort", "", "default reasoning effort (empty resets the default)")
 		f.StringVar(&o.binary, "binary", "", "Codex executable or Claude bridge script")
+		f.StringVar(&o.codexHome, "codex-home", "", "separate Codex state directory (absolute path; empty restores inherited home)")
 		summary, example = "Configure or enable a local AI provider; apply automatically when current work finishes.", "worker configure provider --provider codex --model MODEL_ID --effort high"
 	case "worker pin":
 		f.StringVar(&o.threadID, "thread-id", "", "thread ID (required)")
@@ -242,6 +243,15 @@ func workerCmd(ctx context.Context, args []string) error {
 				return errors.New("provider must be codex or claude")
 			}
 			p := cfg.Providers[o.providerName]
+			if changed["codex-home"] {
+				if o.providerName != "codex" {
+					return errors.New("--codex-home applies only to Codex")
+				}
+				if o.codexHome != "" && !filepath.IsAbs(o.codexHome) {
+					return errors.New("--codex-home must be an absolute path")
+				}
+				p.CodexHome = o.codexHome
+			}
 			if o.binary != "" {
 				p.Binary = o.binary
 			}
@@ -259,6 +269,16 @@ func workerCmd(ctx context.Context, args []string) error {
 			}
 			if cfg.Providers == nil {
 				cfg.Providers = make(map[string]config.Provider)
+			}
+			if changed["codex-home"] && p.CodexHome != "" {
+				// A separate home has separate credentials and settings. Do not
+				// replace a healthy worker configuration with an unready account.
+				probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				probe := (codex.Engine{Binary: p.Binary, Model: p.Model, Effort: p.Effort, Home: p.CodexHome}).Probe(probeCtx)
+				cancel()
+				if !probe.Ready {
+					return fmt.Errorf("private Codex home not ready: %s; sign in to Codex with CODEX_HOME set to that directory before switching", probe.Reason)
+				}
 			}
 			cfg.Providers[o.providerName] = p
 		} else if sub != "worker" {
@@ -325,7 +345,7 @@ func workerCmd(ctx context.Context, args []string) error {
 		engines := map[string]provider.Engine{}
 		for n, p := range cfg.Providers {
 			if n == "codex" {
-				engines[n] = codex.Engine{Binary: p.Binary, Model: p.Model, Effort: p.Effort}
+				engines[n] = codex.Engine{Binary: p.Binary, Model: p.Model, Effort: p.Effort, Home: p.CodexHome}
 			} else if n == "claude" {
 				engines[n] = claude.Engine{Bridge: p.Binary, Model: p.Model, Effort: p.Effort}
 			}

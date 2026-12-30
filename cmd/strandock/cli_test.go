@@ -431,3 +431,27 @@ func TestCLIWaitPinsExecutionAndReturnsOnlyFinalResult(t *testing.T) {
 		t.Fatalf("wait: %s %v calls=%d", out, err, calls)
 	}
 }
+
+func TestPrivateCodexHomeDoesNotReplaceWorkingConfigurationWhenNotReady(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Defaults(home)
+	cfg.Server, cfg.ID, cfg.Token, cfg.Name, cfg.Description = "https://example.com", "worker-id", "secret-token", "home-pc", "test"
+	cfg.Providers["codex"] = config.Provider{Binary: filepath.Join(home, "no-such-codex"), Model: "test-model", Effort: "medium"}
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"--provider", "codex", "--codex-home", "relative"},
+		{"--provider", "claude", "--codex-home", filepath.Join(home, "private")},
+		{"--provider", "codex", "--codex-home", filepath.Join(home, "private")},
+	} {
+		_, _, err := captureRun(t, append([]string{"worker", "configure", "provider", "--home", home}, args...)...)
+		if err == nil {
+			t.Fatalf("accepted invalid or unready provider home: %v", args)
+		}
+		got, err := config.Load(home)
+		if err != nil || got.Providers["codex"] != cfg.Providers["codex"] {
+			t.Fatalf("existing configuration changed: %v", err)
+		}
+	}
+}

@@ -69,6 +69,30 @@ strandock worker doctor
 strandock worker service status
 ```
 
+#### Codex 대화 기록 분리 (선택)
+
+일반 Codex 대화 목록과 위임 작업을 분리하려면 워커 전용 Codex 상태 디렉터리를 설정합니다. 워커의 OS 계정에서 해당 디렉터리를 지정해 먼저 별도로 로그인합니다.
+
+**Linux**
+```sh
+private_home="$HOME/.config/strandock/codex"
+mkdir -p "$private_home"
+CODEX_HOME="$private_home" CODEX_SQLITE_HOME="$private_home" codex login
+strandock worker configure provider --provider codex --codex-home "$private_home"
+```
+
+**Windows (새 PowerShell 창에서 실행한 뒤 창을 닫습니다)**
+```powershell
+$privateHome = Join-Path $env:APPDATA 'strandock\codex'
+New-Item -ItemType Directory -Force $privateHome | Out-Null
+$env:CODEX_HOME = $privateHome
+$env:CODEX_SQLITE_HOME = $privateHome
+codex login
+strandock worker configure provider --provider codex --codex-home $privateHome
+```
+
+새 전용 디렉터리에는 Codex의 인증·설정·대화 이력을 독립적으로 유지합니다. 기존 인증 저장소를 복사하거나 일반 Codex의 세션 및 SQLite DB를 공유하지 않습니다. 워커는 전환 전에 Provider의 준비 상태를 확인하고 진행 중인 작업이 모두 끝난 뒤 설정을 적용합니다. 새 스레드는 전용 저장소에서 정상적으로 재개할 수 있지만 이전 저장소의 스레드는 이관하지 않으므로 전환 중에는 재개할 수 없습니다. `--codex-home=""`으로 기본 동작을 복원할 수 있습니다. 워커의 등록 정보와 기본 모델 설정은 유지됩니다.
+
 ### 3. AI 연결
 
 **MCP.** `https://your-server.example/mcp`를 Streamable HTTP 서버로 추가합니다. ChatGPT에서는 OAuth를 선택하고 `docker compose exec strandock strandock admin mcp-code`를 실행합니다. 인증 화면에 일회용 코드를 입력합니다. 다른 클라이언트는 부여받은 권한의 Bearer 토큰으로 연결할 수 있습니다.
