@@ -9,7 +9,6 @@ import (
 	"github.com/neuwcodebox/strandock/internal/process"
 	"github.com/neuwcodebox/strandock/internal/provider"
 	"io"
-	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -44,13 +43,8 @@ type rpc struct {
 
 func openRPC(ctx context.Context, binary, home string) (*rpc, error) {
 	cmd := process.CommandContext(ctx, binary, "app-server", "--listen", "stdio://")
-	if home != "" {
-		if err := os.MkdirAll(home, 0700); err != nil {
-			return nil, fmt.Errorf("create Codex home: %w", err)
-		}
-		// Keep all native session and SQLite state in the provider's own home.
-		// os/exec uses the last value for duplicate keys, including on Windows.
-		cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home, "CODEX_SQLITE_HOME="+home)
+	if err := setPrivateHome(cmd, home); err != nil {
+		return nil, err
 	}
 	in, e := cmd.StdinPipe()
 	if e != nil {

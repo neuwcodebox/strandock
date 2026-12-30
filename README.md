@@ -71,27 +71,15 @@ strandock worker service status
 
 #### Separate the Codex session history (optional)
 
-To keep delegated conversations out of your normal Codex desktop history, give the worker its own Codex state directory. Use the worker's OS account to sign in to that directory first, then configure it:
+To keep delegated conversations out of your normal Codex desktop history, run the following command on the registered worker under its OS user account:
 
-**Linux**
 ```sh
-private_home="$HOME/.config/strandock/codex"
-mkdir -p "$private_home"
-CODEX_HOME="$private_home" CODEX_SQLITE_HOME="$private_home" codex login
-strandock worker configure provider --provider codex --codex-home "$private_home"
+strandock worker login
 ```
 
-**Windows (new PowerShell session; close it when done)**
-```powershell
-$privateHome = Join-Path $env:APPDATA 'strandock\codex'
-New-Item -ItemType Directory -Force $privateHome | Out-Null
-$env:CODEX_HOME = $privateHome
-$env:CODEX_SQLITE_HOME = $privateHome
-codex login
-strandock worker configure provider --provider codex --codex-home $privateHome
-```
+On a headless worker use `strandock worker login --device-auth` (if device-code login is enabled for your ChatGPT account). The command uses the configured private Codex home or creates `codex` under the worker data directory, normally `%APPDATA%\strandock\codex` on Windows or `~/.config/strandock/codex` on Linux. Use `--codex-home ABSOLUTE_PATH` to choose another directory. It opens the native Codex login flow, checks readiness, and saves the new setting only after successful login. Active work finishes before the worker switches.
 
-Use a fresh, dedicated directory; its Codex authentication, settings, and session history are independent. Do not copy credential stores or point the private home at your desktop's sessions or SQLite databases. The worker checks the new provider's readiness before switching and applies the configuration after active work finishes. New threads persist normally in the private home; old threads in the previous home are not migrated and cannot resume while the private home is selected. Use `--codex-home=""` to restore the inherited home. The worker's own identity and configuration do not change.
+The private home has independent authentication, settings and history. Do not copy credential stores or share session or SQLite databases; duplicating rotating ChatGPT refresh tokens can invalidate one login. New threads can resume in the selected home; old threads in the previous home are not migrated. If a private home is already authenticated, select it without a new login with `strandock worker configure provider --provider codex --codex-home ABSOLUTE_PATH`. Set `--codex-home=""` on that configuration command to restore the inherited home. The worker's registration and model defaults are unchanged.
 
 ### 3. Connect your AI
 

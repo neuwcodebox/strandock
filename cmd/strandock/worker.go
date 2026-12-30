@@ -38,7 +38,7 @@ type workerOptions struct {
 	providerName, model, effort, binary, threadID, codexHome string
 	slots, retention                                         int
 	capacity                                                 int64
-	pin, installService, raw                                 bool
+	pin, installService, raw, deviceAuth                     bool
 }
 
 func workerCmd(ctx context.Context, args []string) error {
@@ -94,6 +94,10 @@ func workerCmd(ctx context.Context, args []string) error {
 		f.StringVar(&o.binary, "binary", "", "Codex executable or Claude bridge script")
 		f.StringVar(&o.codexHome, "codex-home", "", "separate Codex state directory (absolute path; empty restores inherited home)")
 		summary, example = "Configure or enable a local AI provider; apply automatically when current work finishes.", "worker configure provider --provider codex --model MODEL_ID --effort high"
+	case "worker login":
+		f.StringVar(&o.codexHome, "codex-home", "", "private Codex state directory (default: configured home or worker data directory/codex)")
+		f.BoolVar(&o.deviceAuth, "device-auth", false, "use Codex device-code login for a headless worker")
+		summary, example = "Sign in to the worker's private Codex home and apply it after readiness is verified.", "worker login --device-auth"
 	case "worker pin":
 		f.StringVar(&o.threadID, "thread-id", "", "thread ID (required)")
 		f.BoolVar(&o.pin, "pin", true, "preserve thread files; use --pin=false to unpin")
@@ -273,11 +277,8 @@ func workerCmd(ctx context.Context, args []string) error {
 			if changed["codex-home"] && p.CodexHome != "" {
 				// A separate home has separate credentials and settings. Do not
 				// replace a healthy worker configuration with an unready account.
-				probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-				probe := (codex.Engine{Binary: p.Binary, Model: p.Model, Effort: p.Effort, Home: p.CodexHome}).Probe(probeCtx)
-				cancel()
-				if !probe.Ready {
-					return fmt.Errorf("private Codex home not ready: %s; sign in to Codex with CODEX_HOME set to that directory before switching", probe.Reason)
+				if err := checkPrivateCodexHome(ctx, p); err != nil {
+					return err
 				}
 			}
 			cfg.Providers[o.providerName] = p
@@ -289,6 +290,8 @@ func workerCmd(ctx context.Context, args []string) error {
 		}
 		fmt.Println("Worker settings saved. Running Worker will apply changes automatically after active work finishes.")
 		return nil
+	case "login":
+		return loginPrivateCodex(ctx, o)
 	case "service":
 		if sub == "restart" {
 			if _, e := config.Load(o.home); e != nil {
@@ -373,6 +376,63 @@ func workerCmd(ctx context.Context, args []string) error {
 		return e
 	}
 	return unknownCommand(" worker", strings.TrimSpace(op+" "+sub))
+}
+
+// Login uses the worker's existing configured provider and only switches
+// its state directory after the native login and readiness check succeed.
+func loginPrivateCodex(ctx context.Context, o workerOptions) error {
+	cfg, err := config.Load(o.home)
+	if err != nil {
+		return err
+	}
+	p := cfg.Providers["codex"]
+	if p.Binary == "" {
+		return errors.New("Codex provider is not configured")
+	}
+	old := p
+	if o.codexHome != "" {
+		p.CodexHome = o.codexHome
+	} else if p.CodexHome == "" {
+		p.CodexHome = filepath.Join(o.home, "codex")
+	}
+	if !filepath.IsAbs(p.CodexHome) {
+		return errors.New("--codex-home must be an absolute path")
+	}
+	fmt.Printf("Signing in to private Codex home: %s\n", terminalText(p.CodexHome))
+	engine := codex.Engine{Binary: p.Binary, Model: p.Model, Effort: p.Effort, Home: p.CodexHome}
+	if err := engine.Login(ctx, o.deviceAuth, os.Stdin, os.Stdout, os.Stderr); err != nil {
+		return fmt.Errorf("Codex login did not complete; worker configuration unchanged: %w", err)
+	}
+	if err := checkPrivateCodexHome(ctx, p); err != nil {
+		return err
+	}
+	// Interactive sign-in may take a while. Re-read settings to preserve
+	// unrelated configuration changes made during login.
+	cfg, err = config.Load(o.home)
+	if err != nil {
+		return err
+	}
+	current := cfg.Providers["codex"]
+	if current.Binary != old.Binary || (current.CodexHome != old.CodexHome && current.CodexHome != p.CodexHome) {
+		return errors.New("Codex provider changed during login; worker configuration unchanged")
+	}
+	current.CodexHome = p.CodexHome
+	cfg.Providers["codex"] = current
+	if err := config.Save(o.home, cfg); err != nil {
+		return err
+	}
+	fmt.Println("Private Codex home configured. Running Worker will apply it after active work finishes.")
+	return nil
+}
+
+func checkPrivateCodexHome(ctx context.Context, p config.Provider) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	probe := (codex.Engine{Binary: p.Binary, Model: p.Model, Effort: p.Effort, Home: p.CodexHome}).Probe(probeCtx)
+	if !probe.Ready {
+		return fmt.Errorf("private Codex home not ready: %s; use strandock worker login to sign in before switching", probe.Reason)
+	}
+	return nil
 }
 
 // diagnose retains provider probe JSON as an opt-in output format and treats

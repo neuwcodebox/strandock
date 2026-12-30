@@ -71,27 +71,15 @@ strandock worker service status
 
 #### Codex 대화 기록 분리 (선택)
 
-일반 Codex 대화 목록과 위임 작업을 분리하려면 워커 전용 Codex 상태 디렉터리를 설정합니다. 워커의 OS 계정에서 해당 디렉터리를 지정해 먼저 별도로 로그인합니다.
+일반 Codex 대화 목록과 위임 작업을 분리하려면 등록된 워커의 OS 계정에서 다음 명령을 실행합니다.
 
-**Linux**
 ```sh
-private_home="$HOME/.config/strandock/codex"
-mkdir -p "$private_home"
-CODEX_HOME="$private_home" CODEX_SQLITE_HOME="$private_home" codex login
-strandock worker configure provider --provider codex --codex-home "$private_home"
+strandock worker login
 ```
 
-**Windows (새 PowerShell 창에서 실행한 뒤 창을 닫습니다)**
-```powershell
-$privateHome = Join-Path $env:APPDATA 'strandock\codex'
-New-Item -ItemType Directory -Force $privateHome | Out-Null
-$env:CODEX_HOME = $privateHome
-$env:CODEX_SQLITE_HOME = $privateHome
-codex login
-strandock worker configure provider --provider codex --codex-home $privateHome
-```
+브라우저가 없는 워커는 ChatGPT 계정의 디바이스 코드 인증을 활성화한 뒤 `strandock worker login --device-auth`를 사용합니다. 기존 전용 디렉터리가 설정되어 있으면 그 위치를 사용하고, 아니면 워커 데이터 디렉터리의 `codex`를 사용합니다. 기본 경로는 Windows의 `%APPDATA%\strandock\codex`, Linux의 `~/.config/strandock/codex`이며 `--codex-home ABSOLUTE_PATH`로 달리 지정할 수 있습니다. 네이티브 Codex 로그인과 준비 상태 확인에 성공한 뒤에만 설정을 저장하며 진행 중인 작업이 끝나면 적용합니다.
 
-새 전용 디렉터리에는 Codex의 인증·설정·대화 이력을 독립적으로 유지합니다. 기존 인증 저장소를 복사하거나 일반 Codex의 세션 및 SQLite DB를 공유하지 않습니다. 워커는 전환 전에 Provider의 준비 상태를 확인하고 진행 중인 작업이 모두 끝난 뒤 설정을 적용합니다. 새 스레드는 전용 저장소에서 정상적으로 재개할 수 있지만 이전 저장소의 스레드는 이관하지 않으므로 전환 중에는 재개할 수 없습니다. `--codex-home=""`으로 기본 동작을 복원할 수 있습니다. 워커의 등록 정보와 기본 모델 설정은 유지됩니다.
+전용 디렉터리의 인증·설정·대화 이력은 독립적입니다. 회전하는 ChatGPT 인증 토큰의 복제는 한쪽 로그인을 무효화할 수 있으므로 기존 인증 저장소를 복사하거나 세션 및 SQLite DB를 공유하지 않습니다. 새 스레드는 재개할 수 있지만 이전 저장소의 세션은 자동 이관하지 않습니다. 이미 인증된 디렉터리를 새 로그인 없이 선택하려면 `strandock worker configure provider --provider codex --codex-home ABSOLUTE_PATH`를, 기본 동작을 복원하려면 구성 명령에 `--codex-home=""`을 사용합니다. 워커 등록 정보와 기본 모델 설정은 유지됩니다.
 
 ### 3. AI 연결
 
