@@ -17,7 +17,7 @@ import (
 	"github.com/neuwcodebox/strandock/internal/provider"
 )
 
-type Engine struct{ Binary, Model, Effort string }
+type Engine struct{ Binary, Model, Effort, Home string }
 
 func (e Engine) Probe(ctx context.Context) protocol.Provider {
 	p := protocol.Provider{Name: "codex", DefaultModel: e.Model, DefaultEffort: e.Effort, Capabilities: []string{"resume", "steer", "interrupt", "questions", "approvals", "background_status"}}
@@ -96,7 +96,7 @@ func (e Engine) Open(ctx context.Context) (provider.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := openRPC(ctx, binary)
+	r, err := openRPC(ctx, binary, e.Home)
 	if err != nil {
 		return nil, err
 	}

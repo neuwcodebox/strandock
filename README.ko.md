@@ -69,6 +69,18 @@ strandock worker doctor
 strandock worker service status
 ```
 
+#### Codex 대화 기록 분리 (선택)
+
+일반 Codex 대화 목록과 위임 작업을 분리하려면 등록된 워커의 OS 계정에서 다음 명령을 실행합니다.
+
+```sh
+strandock worker login
+```
+
+브라우저가 없는 워커는 ChatGPT 계정의 디바이스 코드 인증을 활성화한 뒤 `strandock worker login --device-auth`를 사용합니다. 기존 전용 디렉터리가 설정되어 있으면 그 위치를 사용하고, 아니면 워커 데이터 디렉터리의 `codex`를 사용합니다. 기본 경로는 Windows의 `%APPDATA%\strandock\codex`, Linux의 `~/.config/strandock/codex`이며 `--codex-home ABSOLUTE_PATH`로 달리 지정할 수 있습니다. 네이티브 Codex 로그인과 준비 상태 확인에 성공한 뒤에만 설정을 저장하며 진행 중인 작업이 끝나면 적용합니다.
+
+전용 디렉터리의 인증·설정·대화 이력은 독립적입니다. 회전하는 ChatGPT 인증 토큰의 복제는 한쪽 로그인을 무효화할 수 있으므로 기존 인증 저장소를 복사하거나 세션 및 SQLite DB를 공유하지 않습니다. 새 스레드는 재개할 수 있지만 이전 저장소의 세션은 자동 이관하지 않습니다. 이미 인증된 디렉터리를 새 로그인 없이 선택하려면 `strandock worker configure provider --provider codex --codex-home ABSOLUTE_PATH`를, 기본 동작을 복원하려면 구성 명령에 `--codex-home=""`을 사용합니다. 워커 등록 정보와 기본 모델 설정은 유지됩니다.
+
 ### 3. AI 연결
 
 **MCP.** `https://your-server.example/mcp`를 Streamable HTTP 서버로 추가합니다. ChatGPT에서는 OAuth를 선택하고 `docker compose exec strandock strandock admin mcp-code`를 실행합니다. 인증 화면에 일회용 코드를 입력합니다. 다른 클라이언트는 부여받은 권한의 Bearer 토큰으로 연결할 수 있습니다.

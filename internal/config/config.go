@@ -15,9 +15,10 @@ import (
 const RestartRequest = "restart-request"
 
 type Provider struct {
-	Binary string `json:"binary"`
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
+	Binary    string `json:"binary"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+	CodexHome string `json:"codex_home,omitempty"`
 }
 type Worker struct {
 	Server           string              `json:"server"`
@@ -64,6 +65,11 @@ func (w Worker) Validate() error {
 	}
 	if w.ID == "" || w.Token == "" || w.Name == "" || len(w.Name) > 80 || w.Description == "" || len(w.Description) > 1000 || w.Slots <= 0 || w.Slots > protocol.MaxWorkerSlots || w.CapacityBytes <= 0 || w.RetentionDays <= 0 || !filepath.IsAbs(w.WorkspaceRoot) {
 		return errors.New("invalid/incomplete worker configuration")
+	}
+	for name, provider := range w.Providers {
+		if provider.CodexHome != "" && (name != "codex" || !filepath.IsAbs(provider.CodexHome)) {
+			return errors.New("codex_home must be an absolute directory for the Codex provider")
+		}
 	}
 	return nil
 }

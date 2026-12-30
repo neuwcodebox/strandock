@@ -61,6 +61,11 @@ func init() {
 		_ = json.Unmarshal(scan.Bytes(), &m)
 		switch m.Method {
 		case "initialize":
+			if home := os.Getenv("STRANDOCK_FAKE_EXPECT_CODEX_HOME"); home != "" &&
+				(os.Getenv("CODEX_HOME") != home || os.Getenv("CODEX_SQLITE_HOME") != home) {
+				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "incorrect Codex state directory"}})
+				continue
+			}
 			reply(m.ID, map[string]string{"userAgent": "fake"})
 		case "initialized":
 		case "model/list":
@@ -1509,5 +1514,44 @@ func TestResumeCannotInjectNewExecutionIntoForeignActiveTurn(t *testing.T) {
 	err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "new-execution", NativeID: "native", Model: "example", Effort: "medium"}, Prompt: "original input", Dir: t.TempDir(), BeforeLaunch: func() error { attempted = true; return nil }}, func(string, string, any) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "already has an active Turn") || attempted {
 		t.Fatalf("foreign native Turn accepted new execution: %v attempted=%v", err, attempted)
+	}
+}
+
+// Both readiness and the runtime session must launch with the same private
+// state location, without changing the environment of the worker itself.
+func TestPrivateCodexHome(t *testing.T) {
+	t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+	parent := filepath.Join(t.TempDir(), "ordinary")
+	private := filepath.Join(t.TempDir(), "private")
+	t.Setenv("CODEX_HOME", parent)
+	t.Setenv("CODEX_SQLITE_HOME", parent)
+	t.Setenv("STRANDOCK_FAKE_EXPECT_CODEX_HOME", private)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := Engine{Binary: binary, Home: private, Model: "example", Effort: "medium"}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if p := e.Probe(ctx); !p.Ready {
+		t.Fatalf("private probe failed: %s", p.Reason)
+	}
+	session, err := e.Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(private); err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("CODEX_HOME") != parent || os.Getenv("CODEX_SQLITE_HOME") != parent {
+		t.Fatal("worker environment changed")
+	}
+	t.Setenv("STRANDOCK_FAKE_EXPECT_CODEX_HOME", parent)
+	e.Home = ""
+	if p := e.Probe(ctx); !p.Ready {
+		t.Fatalf("inherited probe failed: %s", p.Reason)
 	}
 }

@@ -69,6 +69,18 @@ strandock worker doctor
 strandock worker service status
 ```
 
+#### Separate the Codex session history (optional)
+
+To keep delegated conversations out of your normal Codex desktop history, run the following command on the registered worker under its OS user account:
+
+```sh
+strandock worker login
+```
+
+On a headless worker use `strandock worker login --device-auth` (if device-code login is enabled for your ChatGPT account). The command uses the configured private Codex home or creates `codex` under the worker data directory, normally `%APPDATA%\strandock\codex` on Windows or `~/.config/strandock/codex` on Linux. Use `--codex-home ABSOLUTE_PATH` to choose another directory. It opens the native Codex login flow, checks readiness, and saves the new setting only after successful login. Active work finishes before the worker switches.
+
+The private home has independent authentication, settings and history. Do not copy credential stores or share session or SQLite databases; duplicating rotating ChatGPT refresh tokens can invalidate one login. New threads can resume in the selected home; old threads in the previous home are not migrated. If a private home is already authenticated, select it without a new login with `strandock worker configure provider --provider codex --codex-home ABSOLUTE_PATH`. Set `--codex-home=""` on that configuration command to restore the inherited home. The worker's registration and model defaults are unchanged.
+
 ### 3. Connect your AI
 
 **MCP.** Add `https://your-server.example/mcp` as a Streamable HTTP server. For ChatGPT, choose OAuth and run `docker compose exec strandock strandock admin mcp-code`. Enter the one-time code on the authorization screen. Other clients can connect with a bearer token and the permissions assigned to it.

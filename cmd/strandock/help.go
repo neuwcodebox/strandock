@@ -29,9 +29,10 @@ Usage: strandock worker <command> [options]
 Commands:
   register            Register with a one-time code
   doctor              Check server reachability and provider readiness
+  login               Sign in to a private Codex home and configure it
   start               Run the supervised worker in the foreground
   configure worker    Set worker metadata, capacity or retention
-  configure provider  Set a provider binary and model defaults
+  configure provider  Set provider binary, model defaults or private Codex home
   service install     Install and start the user autostart service
   service restart     Restart after active work finishes
   service status      Check the autostart service status
@@ -42,6 +43,7 @@ Commands:
 Examples:
   strandock worker register --server https://strandock.example.com --name home-pc --description "Development PC" --service
   strandock worker doctor
+  strandock worker login
   strandock worker configure worker --slots 16
   strandock worker service status
 

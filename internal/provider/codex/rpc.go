@@ -41,8 +41,11 @@ type rpc struct {
 	closeOnce sync.Once
 }
 
-func openRPC(ctx context.Context, binary string) (*rpc, error) {
+func openRPC(ctx context.Context, binary, home string) (*rpc, error) {
 	cmd := process.CommandContext(ctx, binary, "app-server", "--listen", "stdio://")
+	if err := setPrivateHome(cmd, home); err != nil {
+		return nil, err
+	}
 	in, e := cmd.StdinPipe()
 	if e != nil {
 		return nil, e

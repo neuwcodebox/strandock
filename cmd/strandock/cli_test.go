@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -60,7 +61,7 @@ func TestCLIHelpIncludesCommandsAndExamples(t *testing.T) {
 		want []string
 	}{
 		{"", []string{"server", "worker", "admin", "thread", "release", "version"}},
-		{"worker", []string{"register", "doctor", "configure worker", "configure provider", "service install", "service restart", "service status", "service uninstall", "pin", "start", "run"}},
+		{"worker", []string{"register", "doctor", "login", "configure worker", "configure provider", "service install", "service restart", "service status", "service uninstall", "pin", "start", "run"}},
 		{"admin", []string{"code", "mcp-code", "revoke", "hook", "deliveries", "approve"}},
 		{"thread", []string{"workers", "list", "start", "read", "wait", "resume", "steer", "interrupt", "answer", "request-file", "read-file"}},
 		{"release", []string{"keygen", "public-key", "manifest"}},
@@ -80,7 +81,7 @@ func TestCLIHelpIncludesCommandsAndExamples(t *testing.T) {
 		})
 	}
 	for _, cmd := range []string{
-		"server", "worker register", "worker doctor", "worker configure worker",
+		"server", "worker register", "worker doctor", "worker login", "worker configure worker",
 		"worker configure provider", "worker service install", "worker service restart", "worker service status",
 		"worker service uninstall", "worker pin", "worker start", "worker run",
 		"admin code", "admin mcp-code", "admin revoke", "admin hook", "admin deliveries", "admin approve",
@@ -429,5 +430,149 @@ func TestCLIWaitPinsExecutionAndReturnsOnlyFinalResult(t *testing.T) {
 	out, _, err := captureRun(t, "thread", "wait", "--id", "thread1", "--json")
 	if err != nil || calls != 2 || !json.Valid([]byte(out)) || !strings.Contains(out, `"result":"done"`) {
 		t.Fatalf("wait: %s %v calls=%d", out, err, calls)
+	}
+}
+
+func TestPrivateCodexHomeDoesNotReplaceWorkingConfigurationWhenNotReady(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Defaults(home)
+	cfg.Server, cfg.ID, cfg.Token, cfg.Name, cfg.Description = "https://example.com", "worker-id", "secret-token", "home-pc", "test"
+	cfg.Providers["codex"] = config.Provider{Binary: filepath.Join(home, "no-such-codex"), Model: "test-model", Effort: "medium"}
+	if err := config.Save(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"--provider", "codex", "--codex-home", "relative"},
+		{"--provider", "claude", "--codex-home", filepath.Join(home, "private")},
+		{"--provider", "codex", "--codex-home", filepath.Join(home, "private")},
+	} {
+		_, _, err := captureRun(t, append([]string{"worker", "configure", "provider", "--home", home}, args...)...)
+		if err == nil {
+			t.Fatalf("accepted invalid or unready provider home: %v", args)
+		}
+		got, err := config.Load(home)
+		if err != nil || got.Providers["codex"] != cfg.Providers["codex"] {
+			t.Fatalf("existing configuration changed: %v", err)
+		}
+	}
+}
+
+// Fake the native Codex login and App Server at the executable boundary. No
+// real account, network request, or credential file is used by this test.
+func init() {
+	mode := os.Getenv("STRANDOCK_CLI_FAKE_LOGIN")
+	if mode == "" || len(os.Args) < 2 {
+		return
+	}
+	switch os.Args[1] {
+	case "--version":
+		_, _ = os.Stdout.WriteString("codex-cli fixture\n")
+		os.Exit(0)
+	case "login", "app-server":
+	default:
+		return
+	}
+	home := os.Getenv("STRANDOCK_CLI_EXPECT_HOME")
+	if home == "" || os.Getenv("CODEX_HOME") != home || os.Getenv("CODEX_SQLITE_HOME") != home {
+		os.Exit(9)
+	}
+	if os.Args[1] == "login" {
+		isDevice := len(os.Args) == 3 && os.Args[2] == "--device-auth"
+		if (os.Getenv("STRANDOCK_CLI_EXPECT_DEVICE") == "1") != isDevice || mode == "failed-login" {
+			os.Exit(8)
+		}
+		os.Exit(0)
+	}
+	scan := bufio.NewScanner(os.Stdin)
+	out := json.NewEncoder(os.Stdout)
+	for scan.Scan() {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(scan.Bytes(), &m) != nil || len(m.ID) == 0 {
+			continue
+		}
+		var result any = map[string]any{}
+		switch m.Method {
+		case "initialize":
+			result = map[string]any{"userAgent": "fixture"}
+		case "model/list":
+			result = map[string]any{"data": []map[string]any{{"id": "test-model", "model": "test-model"}}}
+		case "account/read":
+			var account any = map[string]string{"type": "chatgpt"}
+			if mode == "unready" {
+				account = nil
+			}
+			result = map[string]any{"requiresOpenaiAuth": true, "account": account}
+		}
+		_ = out.Encode(map[string]any{"id": m.ID, "result": result})
+	}
+	os.Exit(0)
+}
+
+func TestWorkerLoginPrivateHome(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, mode, existingHome  string
+		explicit, device, success bool
+	}{
+		{"default", "success", "", false, false, true},
+		{"headless-custom", "success", "", true, true, true},
+		{"existing-home", "success", "existing", false, false, true},
+		{"failed-login", "failed-login", "", false, false, false},
+		{"unready", "unready", "", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			cfg := config.Defaults(home)
+			cfg.Server, cfg.ID, cfg.Token, cfg.Name, cfg.Description = "https://example.com", "worker-id", "secret-token", "home-pc", "test"
+			p := config.Provider{Binary: binary, Model: "test-model", Effort: "medium"}
+			if tc.existingHome != "" {
+				p.CodexHome = filepath.Join(home, tc.existingHome)
+			}
+			cfg.Providers["codex"] = p
+			if err := config.Save(home, cfg); err != nil {
+				t.Fatal(err)
+			}
+			expected := filepath.Join(home, "codex")
+			if p.CodexHome != "" {
+				expected = p.CodexHome
+			}
+			args := []string{"worker", "login", "--home", home}
+			if tc.explicit {
+				expected = filepath.Join(home, "custom private")
+				args = append(args, "--codex-home", expected)
+			}
+			if tc.device {
+				args = append(args, "--device-auth")
+				t.Setenv("STRANDOCK_CLI_EXPECT_DEVICE", "1")
+			} else {
+				t.Setenv("STRANDOCK_CLI_EXPECT_DEVICE", "")
+			}
+			t.Setenv("STRANDOCK_CLI_FAKE_LOGIN", tc.mode)
+			t.Setenv("STRANDOCK_CLI_EXPECT_HOME", expected)
+			ordinary := filepath.Join(home, "ordinary")
+			t.Setenv("CODEX_HOME", ordinary)
+			t.Setenv("CODEX_SQLITE_HOME", ordinary)
+			out, logs, err := captureRun(t, args...)
+			if tc.success != (err == nil) {
+				t.Fatalf("login result: %v; output %s %s", err, out, logs)
+			}
+			got, err := config.Load(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.success {
+				p.CodexHome = expected
+			}
+			if got.Providers["codex"] != p || got.ID != cfg.ID || got.Token != cfg.Token ||
+				os.Getenv("CODEX_HOME") != ordinary || os.Getenv("CODEX_SQLITE_HOME") != ordinary {
+				t.Fatal("settings or parent environment changed unexpectedly")
+			}
+		})
 	}
 }
