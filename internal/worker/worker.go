@@ -827,6 +827,7 @@ func (w *Worker) run(ctx context.Context, x *running) {
 	th.Questions = nil
 	th.Model = cmd.Thread.Model
 	th.Effort = cmd.Thread.Effort
+	th.CodexPermissions = cmd.Thread.CodexPermissions
 	th.Persistent = cmd.Thread.Persistent
 	if err = w.db.Update(ctx, func(t *store.Tx) error {
 		if cmd.Thread.Provider == "codex" && !cmd.Recovery && loc.Thread.ExecutionID != cmd.ExecutionID {

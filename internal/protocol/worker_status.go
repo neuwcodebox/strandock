@@ -20,7 +20,7 @@ func ValidateWorkerStatus(w Worker) error {
 	}
 	for _, p := range w.Providers {
 		if len(p.Name) > 128 || len(p.Version) > 128 || len(p.Reason) > 4096 ||
-			len(p.DefaultModel) > 512 || len(p.DefaultEffort) > 64 ||
+			len(p.DefaultModel) > 512 || len(p.DefaultEffort) > 64 || len(p.PermissionPreset) > 64 ||
 			len(p.Capabilities) > 64 || len(p.Models) > 256 {
 			return errors.New("worker provider status exceeds limits")
 		}

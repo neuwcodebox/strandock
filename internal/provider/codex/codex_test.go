@@ -74,9 +74,12 @@ func init() {
 			reply(m.ID, map[string]any{"account": map[string]string{"type": "chatgpt"}})
 		case "thread/start", "thread/resume":
 			var params struct {
-				Model  string         `json:"model"`
-				CWD    string         `json:"cwd"`
-				Config map[string]any `json:"config"`
+				Model             string         `json:"model"`
+				CWD               string         `json:"cwd"`
+				Config            map[string]any `json:"config"`
+				ApprovalPolicy    string         `json:"approvalPolicy"`
+				ApprovalsReviewer string         `json:"approvalsReviewer"`
+				Sandbox           string         `json:"sandbox"`
 			}
 			_ = json.Unmarshal(m.Params, &params)
 			if _, overridden := params.Config["projects"]; overridden || params.CWD == "" {
@@ -94,7 +97,23 @@ func init() {
 			if prelaunch == "foreign-active" {
 				thread["status"] = map[string]string{"type": "active"}
 			}
-			reply(m.ID, map[string]any{"thread": thread, "model": "example", "reasoningEffort": "medium"})
+			response := map[string]any{"thread": thread, "model": "example", "reasoningEffort": "medium"}
+			if mode := os.Getenv("STRANDOCK_FAKE_PERMISSION_PRESET"); mode != "" {
+				if params.ApprovalPolicy != "on-request" || params.ApprovalsReviewer != "auto_review" || params.Sandbox != "workspace-write" {
+					_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "incorrect explicit permission preset"}})
+					continue
+				}
+				response["approvalPolicy"] = "on-request"
+				response["approvalsReviewer"] = "auto_review"
+				response["sandbox"] = map[string]string{"type": "workspaceWrite"}
+				if mode == "ignored" {
+					response["approvalsReviewer"] = "user"
+				}
+			} else if params.ApprovalPolicy != "" || params.ApprovalsReviewer != "" || params.Sandbox != "" {
+				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "native permissions were overridden"}})
+				continue
+			}
+			reply(m.ID, response)
 		case "thread/read":
 			if prelaunch != "" {
 				th := map[string]any{"status": map[string]string{"type": "idle"}}
@@ -1553,5 +1572,44 @@ func TestPrivateCodexHome(t *testing.T) {
 	e.Home = ""
 	if p := e.Probe(ctx); !p.Ready {
 		t.Fatalf("inherited probe failed: %s", p.Reason)
+	}
+}
+
+func TestPermissionPresetAtStartAndResume(t *testing.T) {
+	for _, tc := range []struct {
+		name, native, preset, fixture string
+		expectLaunch                  bool
+	}{
+		{"native-default", "", "", "", true},
+		{"managed-start", "", protocol.CodexPermissionsApproveForMe, "applied", true},
+		{"managed-resume", "native", protocol.CodexPermissionsApproveForMe, "applied", true},
+		{"ignored-start", "", protocol.CodexPermissionsApproveForMe, "ignored", false},
+		{"ignored-resume", "native", protocol.CodexPermissionsApproveForMe, "ignored", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+			t.Setenv("STRANDOCK_FAKE_PERMISSION_PRESET", tc.fixture)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			s, err := (Engine{Binary: exe, Model: "example", Effort: "medium"}).Open(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			launch := errors.New("fixture stops before native turn")
+			attempted := false
+			err = s.Run(ctx, provider.Run{Thread: protocol.Thread{ID: "thread", ExecutionID: "execution", NativeID: tc.native, Model: "example", Effort: "medium", CodexPermissions: tc.preset}, Prompt: "test", Dir: t.TempDir(), BeforeLaunch: func() error { attempted = true; return launch }}, func(string, string, any) error { return nil })
+			if tc.expectLaunch {
+				if !attempted || !errors.Is(err, launch) {
+					t.Fatalf("preset did not reach native turn boundary: %v", err)
+				}
+			} else if attempted || err == nil || !strings.Contains(err.Error(), "did not apply") {
+				t.Fatalf("unapplied preset launched turn: %v attempted=%v", err, attempted)
+			}
+		})
 	}
 }

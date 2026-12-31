@@ -65,6 +65,9 @@ func printProvider(out io.Writer, indent string, p protocol.Provider) {
 	if p.DefaultEffort != "" {
 		fmt.Fprintf(out, "%s  Default effort: %s\n", indent, oneLine(p.DefaultEffort))
 	}
+	if p.PermissionPreset != "" {
+		fmt.Fprintf(out, "%s  Permissions: %s\n", indent, oneLine(p.PermissionPreset))
+	}
 	if len(p.Capabilities) > 0 {
 		fmt.Fprintf(out, "%s  Capabilities: %s\n", indent, oneLine(strings.Join(p.Capabilities, ", ")))
 	}

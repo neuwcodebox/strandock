@@ -74,6 +74,7 @@ func serve(ctx context.Context, args []string) error {
 	data := f.String("data", env("STRANDOCK_DATA", "data"), "persistent data path")
 	public := f.String("public-url", env("STRANDOCK_PUBLIC_URL", "http://127.0.0.1:8080"), "external URL")
 	relDir := f.String("releases", os.Getenv("STRANDOCK_RELEASES"), "signed release manifest directory")
+	codexPermissions := f.String("codex-permissions", env("STRANDOCK_CODEX_PERMISSIONS", protocol.CodexPermissionsNative), "Codex permissions preset: native or approve-for-me")
 	if e := parseFlags(f, args, "Start the coordination server (admin, client and draft tokens must be configured).", "server --listen :8080 --data ./data"); e != nil {
 		return e
 	}
@@ -92,6 +93,9 @@ func serve(ctx context.Context, args []string) error {
 	defer db.Close()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	core := server.NewCore(db)
+	if e := core.SetCodexPermissions(*codexPermissions); e != nil {
+		return e
+	}
 	releases, e := release.LoadDirectory(*relDir)
 	if e != nil {
 		return e

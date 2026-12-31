@@ -20,7 +20,7 @@ import (
 type Engine struct{ Binary, Model, Effort, Home string }
 
 func (e Engine) Probe(ctx context.Context) protocol.Provider {
-	p := protocol.Provider{Name: "codex", DefaultModel: e.Model, DefaultEffort: e.Effort, Capabilities: []string{"resume", "steer", "interrupt", "questions", "approvals", "background_status"}}
+	p := protocol.Provider{Name: "codex", DefaultModel: e.Model, DefaultEffort: e.Effort, Capabilities: []string{"resume", "steer", "interrupt", "questions", "approvals", "background_status", protocol.CodexPermissionPresetCapability}}
 	path, err := exec.LookPath(e.Binary)
 	if err != nil {
 		p.Reason = "codex executable not found"
@@ -322,6 +322,11 @@ func (t recoveredTurn) finalText() string {
 }
 
 type rawThread struct {
+	ApprovalPolicy    json.RawMessage `json:"approvalPolicy"`
+	ApprovalsReviewer string          `json:"approvalsReviewer"`
+	Sandbox           struct {
+		Type string `json:"type"`
+	} `json:"sandbox"`
 	Thread struct {
 		ID     string `json:"id"`
 		Status struct {
@@ -330,6 +335,27 @@ type rawThread struct {
 	} `json:"thread"`
 	Model  string `json:"model"`
 	Effort string `json:"reasoningEffort"`
+}
+
+func applyPermissionsPreset(params map[string]any, preset string) error {
+	switch preset {
+	case "", protocol.CodexPermissionsNative:
+		return nil
+	case protocol.CodexPermissionsApproveForMe:
+		params["approvalPolicy"] = "on-request"
+		params["approvalsReviewer"] = "auto_review"
+		params["sandbox"] = "workspace-write"
+		return nil
+	default:
+		return fmt.Errorf("unsupported Codex permissions preset %q", preset)
+	}
+}
+
+func (th rawThread) hasApproveForMe() bool {
+	var approval string
+	return json.Unmarshal(th.ApprovalPolicy, &approval) == nil &&
+		approval == "on-request" && (th.ApprovalsReviewer == "auto_review" || th.ApprovalsReviewer == "guardian_subagent") &&
+		th.Sandbox.Type == "workspaceWrite"
 }
 
 func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) error {
@@ -371,7 +397,13 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	if r.Thread.Effort != "" {
 		overrides["model_reasoning_effort"] = r.Thread.Effort
 	}
-	// Preserve configured native policy. Only the local worker's default working directory is provided.
+	// Use the provider's native policy unless the server operator selected a
+	// preset. The official thread start/resume arguments override only these
+	// three settings, leaving local config, identity and trust unchanged.
+	if err := applyPermissionsPreset(params, r.Thread.CodexPermissions); err != nil {
+		cancel()
+		return err
+	}
 	var th rawThread
 	method := "thread/start"
 	if r.Thread.NativeID != "" {
@@ -383,6 +415,10 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	cancel()
 	if err != nil {
 		return fmt.Errorf("native thread %s: %w", method, err)
+	}
+	if !r.CancelOnly && r.Thread.CodexPermissions == protocol.CodexPermissionsApproveForMe &&
+		!th.hasApproveForMe() {
+		return errors.New("Codex did not apply the configured approve-for-me permissions preset")
 	}
 	if th.Thread.ID == "" {
 		return errors.New("provider did not return thread ID")
@@ -398,7 +434,11 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	s.mu.Lock()
 	s.nativeID = th.Thread.ID
 	s.mu.Unlock()
-	if err = emit("thread.execution.started", "", map[string]string{"native_id": th.Thread.ID, "model": th.Model, "effort": th.Effort}); err != nil {
+	started := map[string]string{"native_id": th.Thread.ID, "model": th.Model, "effort": th.Effort}
+	if r.Thread.CodexPermissions == protocol.CodexPermissionsApproveForMe && th.hasApproveForMe() {
+		started["codex_permissions"] = protocol.CodexPermissionsApproveForMe
+	}
+	if err = emit("thread.execution.started", "", started); err != nil {
 		return err
 	}
 	if r.Recovery && r.Thread.NativeID != "" {
