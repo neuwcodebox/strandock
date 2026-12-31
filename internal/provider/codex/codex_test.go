@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -72,6 +73,29 @@ func init() {
 			reply(m.ID, map[string]any{"data": []map[string]any{{"id": "example", "model": "example", "displayName": "Example", "isDefault": true, "defaultReasoningEffort": "medium", "supportedReasoningEfforts": []map[string]string{{"reasoningEffort": "medium"}}}}})
 		case "account/read":
 			reply(m.ID, map[string]any{"account": map[string]string{"type": "chatgpt"}})
+		case "config/read":
+			// Expose only relevant fixture settings and refuse broad layer requests.
+			var q struct {
+				CWD            string `json:"cwd"`
+				IncludeLayers  bool   `json:"includeLayers"`
+				ExcludeOrigins bool   `json:"excludeOrigins"`
+			}
+			_ = json.Unmarshal(m.Params, &q)
+			if q.CWD == "" || q.IncludeLayers || !q.ExcludeOrigins {
+				_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "unexpected config read scope"}})
+				continue
+			}
+			cfg := map[string]any{}
+			switch os.Getenv("STRANDOCK_FAKE_WINDOWS_BACKEND") {
+			case "elevated", "unelevated", "mxc":
+				cfg["windows"] = map[string]string{"sandbox": os.Getenv("STRANDOCK_FAKE_WINDOWS_BACKEND")}
+			case "legacy":
+				cfg["features"] = map[string]bool{"elevated_windows_sandbox": true}
+			case "legacy-unelevated":
+				cfg["features"] = map[string]bool{"enable_experimental_windows_sandbox": true}
+			}
+			reply(m.ID, map[string]any{"config": cfg})
+
 		case "thread/start", "thread/resume":
 			var params struct {
 				Model             string         `json:"model"`
@@ -102,6 +126,15 @@ func init() {
 				if params.ApprovalPolicy != "on-request" || params.ApprovalsReviewer != "auto_review" || params.Sandbox != "workspace-write" {
 					_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "incorrect explicit permission preset"}})
 					continue
+				}
+				if runtime.GOOS == "windows" {
+					v, exists := params.Config["windows.sandbox"]
+					backend := os.Getenv("STRANDOCK_FAKE_WINDOWS_BACKEND")
+					valid := backend == "" && v == "unelevated" || backend != "" && !exists
+					if !valid {
+						_ = enc.Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32602, "message": "incorrect Windows sandbox default"}})
+						continue
+					}
 				}
 				response["approvalPolicy"] = "on-request"
 				response["approvalsReviewer"] = "auto_review"
@@ -1609,6 +1642,43 @@ func TestPermissionPresetAtStartAndResume(t *testing.T) {
 				}
 			} else if attempted || err == nil || !strings.Contains(err.Error(), "did not apply") {
 				t.Fatalf("unapplied preset launched turn: %v attempted=%v", err, attempted)
+			}
+		})
+	}
+}
+
+func TestPrepareWindowsSandboxUsesNativeDefaultOnlyWhenMissing(t *testing.T) {
+	for _, tc := range []struct {
+		backend     string
+		wantDefault bool
+	}{
+		{"", true}, {"unelevated", false}, {"elevated", false}, {"mxc", false}, {"legacy", false}, {"legacy-unelevated", false},
+	} {
+		name := tc.backend
+		if name == "" {
+			name = "unset"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("STRANDOCK_FAKE_CODEX", "1")
+			t.Setenv("STRANDOCK_FAKE_WINDOWS_BACKEND", tc.backend)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			native, err := (Engine{Binary: exe}).Open(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer native.Close()
+			overrides := map[string]any{"model_reasoning_effort": "medium"}
+			if err := native.(*session).prepareWindowsSandbox(ctx, t.TempDir(), overrides); err != nil {
+				t.Fatal(err)
+			}
+			v, exists := overrides["windows.sandbox"]
+			if exists != tc.wantDefault || (exists && v != "unelevated") || overrides["model_reasoning_effort"] != "medium" {
+				t.Fatalf("unexpected override: %v", overrides)
 			}
 		})
 	}
