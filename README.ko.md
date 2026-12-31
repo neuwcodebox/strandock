@@ -30,7 +30,7 @@ curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/download/str
 | `STRANDOCK_CLIENT_TOKEN` | 직접 실행과 조회. |
 | `STRANDOCK_DRAFT_TOKEN` | 초안 생성과 제한된 조회. |
 
-`approve-for-me`를 선택하면 Codex 공식 App Server의 시작·재개 요청에 `approval_policy = "on-request"`, `approvals_reviewer = "auto_review"`, `sandbox_mode = "workspace-write"`를 적용합니다. 서버에서 한 번 설정하거나 `strandock server --codex-permissions approve-for-me`로 선택하며 워커 재로그인, 개별 설정 파일 편집은 필요 없습니다. 접수된 실행은 재시도·복구에서도 선택된 정책을 유지하고, 이미 실행 중인 작업은 변경하지 않습니다. 이전 버전 워커는 업데이트가 필요하며 자동 심사 대상이 아닌 권한 요청은 기존처럼 운영자에게 전달합니다. 다른 Provider와 일반 Codex 설정은 변경하지 않습니다.
+`approve-for-me`를 선택하면 Codex 공식 App Server의 시작·재개 요청에 `approval_policy = "on-request"`, `approvals_reviewer = "auto_review"`, `sandbox_mode = "workspace-write"`를 적용합니다. 서버에서 한 번 설정하거나 `strandock server --codex-permissions approve-for-me`로 선택하며 워커 재로그인, 개별 설정 파일 편집은 필요 없습니다. 접수된 실행은 재시도·복구에서도 선택된 정책을 유지하고, 이미 실행 중인 작업은 변경하지 않습니다. 이전 버전 워커는 업데이트가 필요하며 자동 심사 대상이 아닌 권한 요청은 기존처럼 운영자에게 전달합니다. 다른 Provider와 일반 Codex 설정은 변경하지 않습니다. Windows 네이티브 샌드박스가 미설정인 경우에만 관리 실행의 `windows.sandbox = "unelevated"`를 지정하여 `workspace-write`가 읽기 전용으로 제한되는 것을 방지하고, 기존 백엔드 선택은 유지합니다.
 
 `openssl rand -hex 32`를 각각 실행하는 등 서로 다른 무작위 값 세 개를 생성합니다. Compose는 서버를 루프백에 바인딩합니다. 앞단에 HTTPS 역방향 프록시를 두고 `STRANDOCK_PUBLIC_URL`에 정확한 외부 주소를 설정합니다. 주소에 경로 접두사가 있으면 프록시에서 제거한 뒤 전달합니다.
 

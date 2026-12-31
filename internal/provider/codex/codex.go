@@ -9,6 +9,7 @@ import (
 	"github.com/neuwcodebox/strandock/internal/process"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -351,6 +352,40 @@ func applyPermissionsPreset(params map[string]any, preset string) error {
 	}
 }
 
+// Codex on Windows projects legacy workspace-write to read-only when no
+// native Windows sandbox is selected. Supply its official non-admin backend
+// only for a managed preset without a configured backend. Preserve existing
+// Windows settings, including the supported legacy opt-in keys. The
+// provider still enforces any managed requirements and reports effective policy.
+type windowsSandboxConfig struct {
+	Windows struct {
+		Sandbox string `json:"sandbox"`
+	} `json:"windows"`
+	Features struct {
+		Elevated         bool `json:"elevated_windows_sandbox"`
+		Unelevated       bool `json:"experimental_windows_sandbox"`
+		LegacyUnelevated bool `json:"enable_experimental_windows_sandbox"`
+	} `json:"features"`
+}
+
+func (c windowsSandboxConfig) hasBackend() bool {
+	return c.Windows.Sandbox != "" || c.Features.Elevated || c.Features.Unelevated || c.Features.LegacyUnelevated
+}
+
+func (s *session) prepareWindowsSandbox(ctx context.Context, workspace string, overrides map[string]any) error {
+	// Decode only the sandbox-selection fields; never expose config contents.
+	var out struct {
+		Config windowsSandboxConfig `json:"config"`
+	}
+	if err := s.rpc.call(ctx, "config/read", map[string]any{"cwd": workspace, "includeLayers": false, "excludeOrigins": true}, &out); err != nil {
+		return fmt.Errorf("read native Windows sandbox selection: %w", err)
+	}
+	if !out.Config.hasBackend() {
+		overrides["windows.sandbox"] = "unelevated"
+	}
+	return nil
+}
+
 func (th rawThread) hasApproveForMe() bool {
 	var approval string
 	return json.Unmarshal(th.ApprovalPolicy, &approval) == nil &&
@@ -404,6 +439,12 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 		cancel()
 		return err
 	}
+	if runtime.GOOS == "windows" && r.Thread.CodexPermissions == protocol.CodexPermissionsApproveForMe {
+		if err := s.prepareWindowsSandbox(setup, workspace, overrides); err != nil {
+			cancel()
+			return err
+		}
+	}
 	var th rawThread
 	method := "thread/start"
 	if r.Thread.NativeID != "" {
@@ -418,7 +459,10 @@ func (s *session) Run(ctx context.Context, r provider.Run, emit provider.Emit) e
 	}
 	if !r.CancelOnly && r.Thread.CodexPermissions == protocol.CodexPermissionsApproveForMe &&
 		!th.hasApproveForMe() {
-		return errors.New("Codex did not apply the configured approve-for-me permissions preset")
+		// Report only the three policy fields, not configuration or credentials.
+		var actualApproval string
+		_ = json.Unmarshal(th.ApprovalPolicy, &actualApproval)
+		return fmt.Errorf("Codex did not apply the configured approve-for-me permissions preset (approvalPolicy=%q, approvalsReviewer=%q, sandbox=%q)", actualApproval, th.ApprovalsReviewer, th.Sandbox.Type)
 	}
 	if th.Thread.ID == "" {
 		return errors.New("provider did not return thread ID")
