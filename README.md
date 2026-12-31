@@ -25,9 +25,12 @@ curl -fsSL https://github.com/neuwcodebox/strandock/releases/latest/download/str
 | --- | --- |
 | `STRANDOCK_VERSION` | Server image tag. Use the matching release for worker installation. |
 | `STRANDOCK_PUBLIC_URL` | External HTTPS URL used by workers and clients. |
+| `STRANDOCK_CODEX_PERMISSIONS` | `native` (default) or `approve-for-me` for all Codex workers. |
 | `STRANDOCK_ADMIN_TOKEN` | Enrollment, administration, and operator access. |
 | `STRANDOCK_CLIENT_TOKEN` | Direct execution and inspection. |
 | `STRANDOCK_DRAFT_TOKEN` | Draft creation and restricted inspection. |
+
+The optional `approve-for-me` preset sets Codex's `approval_policy = "on-request"`, `approvals_reviewer = "auto_review"` and `sandbox_mode = "workspace-write"` using the official App Server on start and resume. Configure it once on the server (or use `strandock server --codex-permissions approve-for-me`); no worker login or config file edits are needed. Each accepted execution retains its selected preset during retries and recovery. Existing active work is not changed, older workers must update, and requests that still need an operator decision are relayed normally. Other providers and local Codex settings remain unaffected.
 
 Generate three independent random credentials, for example by running `openssl rand -hex 32` separately for each. Compose binds the server to loopback. Put an HTTPS reverse proxy in front of it and set the exact public address in `STRANDOCK_PUBLIC_URL`. If that address includes a path prefix, strip the prefix at the proxy before forwarding.
 

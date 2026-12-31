@@ -27,14 +27,43 @@ func (e *Problem) Error() string     { return e.Message }
 func problem(code, msg string) error { return &Problem{code, msg} }
 
 type Core struct {
-	db     *store.DB
-	binary *binaryStore
-	now    func() time.Time
-	limits resourceLimits
+	db               *store.DB
+	binary           *binaryStore
+	now              func() time.Time
+	limits           resourceLimits
+	codexPermissions string
 }
 
 func NewCore(db *store.DB) *Core {
 	return &Core{db: db, binary: newBinaryStore(db), now: func() time.Time { return time.Now().UTC() }, limits: defaultResourceLimits()}
+}
+
+// SetCodexPermissions configures the operator's policy before serving requests.
+// Native is the default; the explicit preset is snapshotted per execution.
+func (c *Core) SetCodexPermissions(preset string) error {
+	switch preset {
+	case "", protocol.CodexPermissionsNative:
+		c.codexPermissions = ""
+	case protocol.CodexPermissionsApproveForMe:
+		c.codexPermissions = preset
+	default:
+		return fmt.Errorf("invalid Codex permissions preset %q: use native or approve-for-me", preset)
+	}
+	return nil
+}
+
+func (c *Core) codexPreset(provider string) string {
+	if provider == "codex" {
+		return c.codexPermissions
+	}
+	return ""
+}
+
+func (c *Core) checkCodexPreset(w protocol.Worker, provider string) error {
+	if c.codexPreset(provider) != "" && !protocol.SupportsCodexPermissionPreset(w) {
+		return problem("unsupported", "worker must be updated for the configured Codex permissions preset")
+	}
+	return nil
 }
 
 type registrationCode struct {
@@ -177,6 +206,17 @@ func (c *Core) workers(ctx context.Context) ([]protocol.Worker, error) {
 			}
 			v := w.Info
 			v.Online = c.now().Sub(v.SeenAt) < 45*time.Second && !v.SeenAt.IsZero()
+			for i := range v.Providers {
+				p := &v.Providers[i]
+				p.PermissionPreset = c.codexPreset(p.Name)
+				if p.Name == "codex" && p.PermissionPreset == "" {
+					p.PermissionPreset = protocol.CodexPermissionsNative
+				}
+				if p.Name == "codex" && c.codexPermissions != "" && !protocol.SupportsCodexPermissionPreset(v) {
+					p.Ready = false
+					p.Reason = "worker must be updated for the configured Codex permissions preset"
+				}
+			}
 			out = append(out, v)
 		}
 		return nil
@@ -253,6 +293,9 @@ func (c *Core) startTxForDraft(t *store.Tx, x protocol.Start, draftID string) (S
 		return StartResult{}, problem("offline", "worker offline; specify offline_until to queue explicitly")
 	}
 	if online && !w.Info.Draining {
+		if e := c.checkCodexPreset(w.Info, x.Provider); e != nil {
+			return StartResult{}, e
+		}
 		var found bool
 		for _, p := range w.Info.Providers {
 			if p.Name != x.Provider {
@@ -338,6 +381,9 @@ func validateModel(p protocol.Provider, model, effort string) error {
 	return nil
 }
 func (c *Core) queue(t *store.Tx, th protocol.Thread, key, fp, prompt, kind string, ctl protocol.Control, notify string, expires *time.Time, files []protocol.FileInput) (StartResult, error) {
+	// Persist the policy of each newly accepted execution and keep it unchanged
+	// for delivery retries and recovery; unrelated providers remain native.
+	th.CodexPermissions = c.codexPreset(th.Provider)
 	if e := c.checkPending(t, th.WorkerID); e != nil {
 		return StartResult{}, e
 	}
@@ -433,6 +479,9 @@ func (c *Core) resumeTx(t *store.Tx, x protocol.Control) (StartResult, error) {
 		if e := t.Get("hooks", x.Notify, &h); e != nil {
 			return StartResult{}, problem("invalid", "notification target not configured")
 		}
+	}
+	if e := c.checkCodexPreset(w.Info, th.Provider); e != nil {
+		return StartResult{}, e
 	}
 	if x.Persistent != nil {
 		th.Persistent = *x.Persistent
@@ -857,6 +906,11 @@ func (c *Core) Poll(ctx context.Context, id, token string, p protocol.Poll) (pro
 				if e = c.expireCommand(t, cmd); e != nil {
 					return e
 				}
+				continue
+			}
+			// A rolling-update worker must not silently ignore an explicit preset.
+			// Preserve the queued request until a compatible worker connects.
+			if (cmd.Kind == "start" || cmd.Kind == "resume") && cmd.Thread.CodexPermissions != "" && !protocol.SupportsCodexPermissionPreset(p.Worker) {
 				continue
 			}
 			if !p.Worker.FileTransfer && requiresFileTransfer(cmd) {

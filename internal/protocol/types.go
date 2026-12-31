@@ -19,6 +19,27 @@ const (
 const MaxMessage = 8 << 20
 const MaxCommandBytes = 5 << 20
 
+// Codex permission presets are selected by the server operator, never by
+// an execution client. Empty/native preserves the provider's own settings.
+const (
+	CodexPermissionsNative          = "native"
+	CodexPermissionsApproveForMe    = "approve-for-me"
+	CodexPermissionPresetCapability = "codex_permission_preset"
+)
+
+func SupportsCodexPermissionPreset(w Worker) bool {
+	for _, p := range w.Providers {
+		if p.Name == "codex" {
+			for _, capability := range p.Capabilities {
+				if capability == CodexPermissionPresetCapability {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func ID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -53,14 +74,16 @@ func ValidThreadID(id string) bool {
 }
 
 type Provider struct {
-	Name          string   `json:"name"`
-	Version       string   `json:"version,omitempty"`
-	Ready         bool     `json:"ready"`
-	Reason        string   `json:"reason,omitempty"`
-	Models        []Model  `json:"models,omitempty"`
-	DefaultModel  string   `json:"default_model,omitempty"`
-	DefaultEffort string   `json:"default_effort,omitempty"`
-	Capabilities  []string `json:"capabilities,omitempty"`
+	// Server-selected policy for new executions; not a worker configuration value.
+	PermissionPreset string   `json:"permission_preset,omitempty"`
+	Name             string   `json:"name"`
+	Version          string   `json:"version,omitempty"`
+	Ready            bool     `json:"ready"`
+	Reason           string   `json:"reason,omitempty"`
+	Models           []Model  `json:"models,omitempty"`
+	DefaultModel     string   `json:"default_model,omitempty"`
+	DefaultEffort    string   `json:"default_effort,omitempty"`
+	Capabilities     []string `json:"capabilities,omitempty"`
 }
 type Model struct {
 	ResolvedID string   `json:"resolved_id,omitempty"`
@@ -134,24 +157,25 @@ type Question struct {
 	Params      json.RawMessage `json:"params"`
 }
 type Thread struct {
-	Persistent     bool       `json:"persistent,omitempty"`
-	ID             string     `json:"id"`
-	WorkerID       string     `json:"worker_id"`
-	Provider       string     `json:"provider"`
-	NativeID       string     `json:"native_id,omitempty"`
-	Title          string     `json:"title"`
-	Model          string     `json:"model,omitempty"`
-	Effort         string     `json:"reasoning_effort,omitempty"`
-	State          string     `json:"state"`
-	ExecutionID    string     `json:"execution_id"`
-	TurnID         string     `json:"turn_id,omitempty"`
-	Result         string     `json:"result,omitempty"`
-	Reason         string     `json:"reason,omitempty"`
-	Background     bool       `json:"background_active,omitempty"`
-	FilesAvailable bool       `json:"files_available"`
-	Questions      []Question `json:"questions,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	CodexPermissions string     `json:"codex_permissions,omitempty"`
+	Persistent       bool       `json:"persistent,omitempty"`
+	ID               string     `json:"id"`
+	WorkerID         string     `json:"worker_id"`
+	Provider         string     `json:"provider"`
+	NativeID         string     `json:"native_id,omitempty"`
+	Title            string     `json:"title"`
+	Model            string     `json:"model,omitempty"`
+	Effort           string     `json:"reasoning_effort,omitempty"`
+	State            string     `json:"state"`
+	ExecutionID      string     `json:"execution_id"`
+	TurnID           string     `json:"turn_id,omitempty"`
+	Result           string     `json:"result,omitempty"`
+	Reason           string     `json:"reason,omitempty"`
+	Background       bool       `json:"background_active,omitempty"`
+	FilesAvailable   bool       `json:"files_available"`
+	Questions        []Question `json:"questions,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 type Execution struct {
 	WorkerID  string    `json:"worker_id"`
